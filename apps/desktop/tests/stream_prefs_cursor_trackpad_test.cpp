@@ -279,6 +279,25 @@ void TestTrackpadScrollPolicyAndPinchState() {
   assert(win_acc.Accumulate(false, 0.4, t0) == 0);   // +0.8 buffered
   assert(win_acc.Accumulate(false, 0.2, t0 + std::chrono::milliseconds(300)) == 0);  // >250ms reset -> +0.4 buffered, no emit
 
+  // Slow individual ticks in Device Manager must arrive as whole notches,
+  // while a precise browser scroll must remain sub-notch.
+  assert(WindowsPixelWheelAccumulator::NeedsWholeNotches(L"SysTreeView32"));
+  assert(!WindowsPixelWheelAccumulator::NeedsWholeNotches(L"Chrome_WidgetWin_1"));
+  win_acc.Reset();
+  for (int i = 0; i < 6; ++i) {
+    const auto now = t0 + std::chrono::milliseconds(400 * i);
+    assert(win_acc.AccumulateForTarget(true, 10, 42, now) == (i == 5 ? 120 : 0));
+    assert(win_acc.AccumulateForTarget(false, -5, 42, now) == 0);
+  }
+  auto next = t0 + std::chrono::milliseconds(2050);
+  assert(win_acc.AccumulateForTarget(false, -30, 42, next) == -120);
+  assert(win_acc.AccumulateForTarget(true, 50, 42, next) == 0);
+  assert(win_acc.AccumulateForTarget(true, 20, 43, next) == 0);
+  assert(win_acc.AccumulateForTarget(true, -60, 43, next) == -120);
+  assert(win_acc.AccumulateForTarget(true, 7, 0, next) == 14);
+  assert(win_acc.AccumulateForTarget(true, 48, 43, next) == 0);
+  assert(win_acc.AccumulateForTarget(true, 12, 43, next + std::chrono::seconds(3)) == 0);
+
   // 3. TrackpadPinchZoomState: Begin/Update/End modifier pairing & accumulation.
   TrackpadPinchZoomState pinch;
   auto b = pinch.Begin();

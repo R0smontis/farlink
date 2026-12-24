@@ -184,14 +184,11 @@ jobs:
           $vc = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           Import-Module "$vc/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vc -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
-          cl /nologo /std:c++17 /EHsc /MT /O2 /utf-8 /I../../libs/wire/include probe.cpp /Fe:MouseProbe.exe user32.lib gdi32.lib winmm.lib
+          rc.exe /nologo mouse.rc
+          cl /nologo /std:c++17 /EHsc /MT /O2 /utf-8 /I../../libs/wire/include probe.cpp window.cpp mouse.res /Fe:MouseProbe.exe user32.lib gdi32.lib winmm.lib shell32.lib comctl32.lib ole32.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
           cl /nologo /std:c++17 /EHsc /MT /utf-8 evidence_test.cpp
           .\evidence_test.exe
-          .\MouseProbe.exe 1 1 125
-          $dir = (Get-ChildItem -Directory -Filter 'Mouse-*').FullName
-          $report = Get-Content -Raw "$dir/summary.json" | ConvertFrom-Json
-          $rows = @(Import-Csv "$dir/samples.csv")
-          if ($rows.Count -lt 1 -or $rows.Count -ne $report.samples -or $null -eq $rows[-1].evidence) { throw 'Incomplete probe report' }
+          .\smoke_test.ps1
 
       - name: Upload standalone mouse diagnostics (no recordings)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -251,7 +248,9 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
-          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test shell_drag_test
+          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test shell_drag_test windows_mouse_packet_test cursor_presentation_test
+          xmake r windows_mouse_packet_test
+          xmake r cursor_presentation_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test

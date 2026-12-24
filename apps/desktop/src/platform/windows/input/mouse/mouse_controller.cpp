@@ -10,6 +10,7 @@
 #include "windows_input_injector.h"
 #include "windows_input_marker.h"
 #include "../pointer_capture_evidence.h"
+#include "../wheel_target.h"
 #include "windows_thread_dpi.h"
 
 namespace crossdesk {
@@ -22,6 +23,7 @@ int PlatformMouseController::Init(std::vector<DisplayInfo> display_info_list) {
   std::lock_guard<std::mutex> lock(display_info_mutex_);
   display_info_list_ = display_info_list;
   wheel_accumulator_.Reset();
+  relative_counts_ = {};
 
   return 0;
 }
@@ -110,98 +112,32 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     return -1;
 
   if (remote_action.m.flag == MouseFlag::move_relative) {
-    // Wire dx/dy are fractions of this display's width/height (the same
-    // resolution-independent unit the absolute x/y uses, remote_action.h:66-74)
-    // — identical to what the macOS host multiplies by its display size in
-    // points (platform/macos/input/mouse/mouse_controller.cpp:169-176). Here
-    // the display size is physical pixels because SendInput relative moves
-    // are pixel units. Nothing depends on the encoded stream's resolution,
-    // so mid-session resolution adaptation cannot change sensitivity.
     if (!std::isfinite(remote_action.m.dx) || !std::isfinite(remote_action.m.dy))
       return -1;
-    // Per-event clamp identical to the macOS accumulator's
-    // (relative_mouse_injection.h:kMaxDeltaPerEvent), applied before the
-    // pixel conversion so sensitivity to display size matches exactly.
-    constexpr double kMaxDeltaPerEvent = 32767.0;
-    const double dx_px = std::clamp(
-        static_cast<double>(remote_action.m.dx) * display.width,
-        -kMaxDeltaPerEvent, kMaxDeltaPerEvent);
-    const double dy_px = std::clamp(
-        static_cast<double>(remote_action.m.dy) * display.height,
-        -kMaxDeltaPerEvent, kMaxDeltaPerEvent);
-    // Injected relative moves do not report their resulting position, so
-    // the tracked anchor is authoritative within a burst and resyncs to the
-    // physical cursor once injection has been idle long enough for local
-    // input devices to have moved it — the macOS anchor rule
-    // (mouse_controller.cpp:143-161). The sub-pixel remainder carries
-    // losslessly in double across events: rounding applies per-event to the
-    // residual, never to the sum, so N fractional moves cannot drift.
-    double base_x = 0, base_y = 0;
-    const auto now = std::chrono::steady_clock::now();
-    if (relative_anchor_valid_ &&
-        now - relative_anchor_time_ < kRelativeAnchorMaxAge) {
-      base_x = relative_anchor_x_;
-      base_y = relative_anchor_y_;
-    } else {
-      POINT cursor{};
-      if (!GetCursorPos(&cursor)) return -1;
-      base_x = cursor.x;
-      base_y = cursor.y;
-      // A fresh anchor must not carry rounding debt from a different frame.
-      relative_carry_x_ = 0;
-      relative_carry_y_ = 0;
-    }
-    relative_carry_x_ += dx_px;
-    relative_carry_y_ += dy_px;
-    const auto move_x = static_cast<LONG>(std::lround(relative_carry_x_));
-    const auto move_y = static_cast<LONG>(std::lround(relative_carry_y_));
-    relative_carry_x_ -= static_cast<double>(move_x);
-    relative_carry_y_ -= static_cast<double>(move_y);
-    if (move_x == 0 && move_y == 0) {
-      relative_anchor_x_ = base_x;
-      relative_anchor_y_ = base_y;
-      relative_anchor_time_ = now;
-      relative_anchor_valid_ = true;
-      return 0;
-    }
+    const auto [move_x, move_y] = relative_counts_.Consume(
+        remote_action.m.dx, remote_action.m.dy, display.width, display.height);
+    if (!move_x && !move_y) return 0;
     ip.type = INPUT_MOUSE;
     ip.mi.dx = move_x;
     ip.mi.dy = move_y;
-    // MOUSEEVENTF_MOVE without MOUSEEVENTF_ABSOLUTE: dx/dy are relative
-    // pixel units, no virtual-desk normalization. Games consuming raw input
-    // read the same relative motion through the HID path; the desktop
-    // cursor moves by the same amount and is clamped by Windows itself at
-    // the virtual screen edge, exactly like a physical mouse.
-    ip.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
+    // Use a plain relative report with no extra motion flags. Allow
+    // WM_MOUSEMOVE coalescing independently of raw input processing.
+    ip.mi.dwFlags = MOUSEEVENTF_MOVE;
     ip.mi.dwExtraInfo = kInjectedMouseInputMarker;
     const UINT rel_sent = SendInputOnUserDesktop(ip);
     if (rel_sent != 1) {
       const DWORD error = GetLastError();
-      relative_anchor_valid_ = false;
-      relative_carry_x_ = 0;
-      relative_carry_y_ = 0;
+      relative_counts_ = {};
       LOG_WARN("SendInput failed for relative mouse dx={}, dy={}, err={}",
                move_x, move_y, error);
       SetLastError(error);
       return -1;
     }
-    relative_anchor_x_ = base_x + static_cast<double>(move_x);
-    relative_anchor_y_ = base_y + static_cast<double>(move_y);
-    relative_anchor_time_ = now;
-    relative_anchor_valid_ = true;
     return 0;
   }
-  // An absolute move ends relative positioning; clicks and the wheel keep
-  // whatever mode the most recent move established. Only the absolute move
-  // invalidates the tracked anchor: it repositions through the physical
-  // cursor, so the next relative burst must resync from it — same rule as
-  // the macOS host (mouse_controller.cpp:194-203).
   if (remote_action.m.flag == MouseFlag::move ||
-      remote_action.m.position == MousePosition::absolute) {
-    relative_anchor_valid_ = false;
-    relative_carry_x_ = 0;
-    relative_carry_y_ = 0;
-  }
+      remote_action.m.position == MousePosition::absolute)
+    relative_counts_ = {};
 
   ip.type = INPUT_MOUSE;
 
@@ -238,7 +174,9 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         const bool vertical =
             remote_action.m.flag == MouseFlag::wheel_vertical;
         const double px = vertical ? remote_action.m.dy : remote_action.m.dx;
-        const int units = wheel_accumulator_.Accumulate(vertical, px);
+        POINT cursor{};
+        const auto target = GetCursorPos(&cursor) ? WheelNotchTarget(cursor) : 0;
+        const int units = wheel_accumulator_.AccumulateForTarget(vertical, px, target);
         if (units == 0) return 0;
         ip.mi.dwFlags =
             vertical ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;
@@ -279,8 +217,9 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     };
     ip.mi.dx = to_absolute(remote_action.m.x, display.width, display.left, virtual_left, virtual_width);
     ip.mi.dy = to_absolute(remote_action.m.y, display.height, display.top, virtual_top, virtual_height);
-    ip.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK |
-                     MOUSEEVENTF_MOVE_NOCOALESCE;
+    // Preserve button edges, but let Explorer coalesce pending WM_MOUSEMOVE
+    // messages when selection or resizing is slower than the input rate.
+    ip.mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
   }
   ip.mi.dwExtraInfo = kInjectedMouseInputMarker;
   const UINT sent = SendInputOnUserDesktop(ip);
@@ -292,7 +231,9 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
     SetLastError(error);
     return -1;
   }
-  if (remote_action.m.flag == MouseFlag::move && (ip.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) {
+  if ((remote_action.m.position == MousePosition::absolute ||
+       remote_action.m.flag == MouseFlag::move) &&
+      (ip.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) {
     const auto pixel = [](float value, int origin, int extent) {
       return origin + static_cast<int>(std::lround(std::clamp(value, 0.0f, 1.0f) * (extent - 1)));
     };

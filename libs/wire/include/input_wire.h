@@ -623,10 +623,21 @@ class Decoder {
   // applied sequence are dropped as duplicates/reorders. An epoch change
   // resynchronizes the counters without injecting the clamped jump.
   RelativeDelta ConsumeRelative(uint32_t seq, int32_t cum_dx, int32_t cum_dy,
-                                uint32_t epoch) {
+                                uint32_t epoch, bool button_epoch = false) {
     RelativeDelta result;
     if (!AdvancePointer(seq)) return result;
-    if (!seen_rel_ || epoch != last_epoch_) {
+    // Motion has a full 32-bit epoch, while clicks only carry the low byte.
+    // After 255 recaptures, comparing them directly would replay the cumulative
+    // displacement at every click and again on the next motion.
+    const bool same_epoch = seen_rel_ &&
+        ((button_epoch || last_epoch_truncated_)
+             ? (epoch & 0xffu) == (last_epoch_ & 0xffu)
+             : epoch == last_epoch_);
+    if (!button_epoch || !same_epoch) {
+      last_epoch_ = epoch;
+      last_epoch_truncated_ = button_epoch;
+    }
+    if (!same_epoch) {
       // First contact or a sender restart: adopt the counters as the new
       // baseline. Injecting the full cumulative displacement here would
       // re-apply motion from before the epoch boundary, so only the clamped
@@ -635,7 +646,6 @@ class Decoder {
       // motion since that reset.
       last_cum_dx_ = cum_dx;
       last_cum_dy_ = cum_dy;
-      last_epoch_ = epoch;
       seen_rel_ = true;
       result.accepted = true;
       const int32_t clamped_dx =
@@ -669,7 +679,7 @@ class Decoder {
                                        int32_t cum_dy, uint32_t epoch) {
     // The button shares the sender's single sequence space, so the same
     // gate arithmetic applies; stale buttons simply carry no new motion.
-    return ConsumeRelative(seq, cum_dx, cum_dy, epoch);
+    return ConsumeRelative(seq, cum_dx, cum_dy, epoch, true);
   }
 
  private:
@@ -681,6 +691,7 @@ class Decoder {
   }
   bool seen_pointer_ = false;
   bool seen_rel_ = false;
+  bool last_epoch_truncated_ = false;
   uint32_t pointer_seq_ = 0;
   uint32_t last_epoch_ = 0;
   int32_t last_cum_dx_ = 0;

@@ -96,6 +96,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _autoLockEscaped = false;
   int _lockGeneration = 0;
   bool _altPointer = false;
+  bool _invertGameY = false;
+  Timer? _resumeGamePointer;
   final _altButtons = <int>{};
   (String, int?, bool)? _sentCapture;
 
@@ -112,8 +114,25 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         return;
       }
     }
+    _cancelGameResume();
+    if (!active && !_autoLockEscaped && _canFocusViewport &&
+        defaultTargetPlatform == TargetPlatform.macOS &&
+        ref.read(farlinkControllerProvider).activeSession?.platform == 'windows') {
+      // The host may still be showing the last Alt-menu sample. Keep the
+      // pointer relative for the two 60 ms polls plus one frame of slack,
+      // instead of sending the old absolute menu point into the camera.
+      _resumeGamePointer = Timer(const Duration(milliseconds: 180), () {
+        _resumeGamePointer = null;
+        if (mounted) _syncPointerLockAndCursor();
+      });
+    }
     setState(() => _altPointer = active);
     _syncPointerLockAndCursor();
+  }
+
+  void _cancelGameResume() {
+    _resumeGamePointer?.cancel();
+    _resumeGamePointer = null;
   }
 
   DateTime _lastLocalPointerActiveAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -179,6 +198,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         !session.watchOnly &&
         !session.viewOnlyLocked;
     final hostCursor = session?.cursor ?? RemoteCursorState.initial;
+    if (!interactive || !_canFocusViewport || _annotating || _autoLockEscaped) {
+      _cancelGameResume();
+    }
     final cursor = _altPointer && hostCursor.hiddenByHost
         ? const RemoteCursorState(visible: true)
         : hostCursor;
@@ -230,7 +252,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         !_altHeld &&
         session.supportsRelativeMouse &&
         !_autoLockEscaped &&
-        hostCursor.hiddenByHost &&
+        (hostCursor.hiddenByHost || _resumeGamePointer != null) &&
         (_pointerInsideSurface || _pointerLocked) &&
         !_idleAutoHideSuppressed;
 
@@ -517,6 +539,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _togglePinnedToolbar() => setState(() => _pinToolbar = !_pinToolbar);
 
   void _releaseInput() {
+    _cancelGameResume();
     _suspendedModifiers.clear();
     _remoteKeys.clear();
     _altPointer = false;
@@ -864,7 +887,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
             _focusNode.requestFocus();
           }
-          _controller.sendRelativeMouse(dx: dx, dy: dy);
+          _controller.sendRelativeMouse(dx: dx, dy: _invertGameY ? -dy : dy);
         },
         onPointerLockChanged: (locked) {
           if (!mounted) return;
@@ -1189,6 +1212,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_controller.mounted) {
       _controller.setSessionClosePromptHandler(null);
     }
+    _cancelGameResume();
     FarlinkNativeBridge.setPointerLockHandlers();
     FarlinkNativeBridge.setSystemKeyCaptureHandler(null);
     if (_systemKeyCaptureActive) {
@@ -1494,6 +1518,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _sentCapture = null;
         _altButtons.clear();
         _altPointer = false;
+        _cancelGameResume();
+        if (previous?.routedId != next.routedId || previous?.binding != next.binding) {
+          _invertGameY = false;
+        }
         ++_lockGeneration;
         if (_pointerLockRequested || _pointerLocked) {
           _pointerLockRequested = _pointerLocked = false;
@@ -2125,6 +2153,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   Positioned.fill(
                     child: ControlCenterMenu(
                       anchor: anchor,
+                      invertGameY: _invertGameY,
+                      onToggleGameY: () => setState(() => _invertGameY = !_invertGameY),
                       fromBall: _menuFromBall,
                       dragBarHeight: !state.fullscreen && !state.mobileViewer && showTopBar ? barHeight : 0,
                       onClose: _closeControlCenter,

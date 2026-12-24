@@ -1307,6 +1307,17 @@ function setup_targets()
         add_files("apps/desktop/tests/windows_mouse_controller_safety_test.cpp")
 
     if is_os("windows") then
+        target("windows_mouse_packet_test")
+            set_kind("binary")
+            set_default(false)
+            add_deps("rd_log", "crossdesk_wire")
+            add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+                "apps/desktop/src/device_controller", "apps/desktop/src/common",
+                "apps/desktop/src/platform/windows", "apps/desktop/src/platform/windows/input")
+            add_files("apps/desktop/tests/windows_mouse_packet_test.cpp",
+                "apps/desktop/src/platform/windows/input/mouse/mouse_controller.cpp")
+            add_syslinks("user32")
+
         target("windows_keyboard_capturer_test")
             set_kind("binary")
             set_default(false)

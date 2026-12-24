@@ -38,7 +38,7 @@ class _KeyboardController extends FarlinkController {
   final pointer = <(int, int)>[];
   bool get fullscreen => state.fullscreen;
 
-  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1, bool auto = false}) {
+  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1, bool auto = false, bool menu = false}) {
     final peer = RemoteSessionState(
       remoteId: id,
       displayName: 'Windows test fixture',
@@ -49,7 +49,7 @@ class _KeyboardController extends FarlinkController {
       ctrlCommandSwap: swap,
       watchOnly: watch,
       supportsRelativeMouse: auto,
-      cursor: auto
+      cursor: auto && !menu
           ? const RemoteCursorState(visible: false, hiddenByHost: true)
           : RemoteCursorState.initial,
       media: SessionMediaState(binding: binding),
@@ -164,6 +164,36 @@ void main() {
     await tester.sendEventToBinding(mouse.up());
     await tester.pump();
     expect(ctrl.capture.last, isTrue);
+  });
+
+  testWidgets('Alt up cannot send stale absolute menu coordinates into a game', variant: mac, (tester) async {
+    const channel = MethodChannel('cn.farlink.app/native');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async =>
+        call.method == 'setPointerLock' ? true : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final ctrl = _KeyboardController()..show(auto: true);
+    await _mount(tester, ctrl);
+    final mouse = TestPointer(72, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(mouse.hover(const Offset(410, 344)));
+    await tester.pump();
+    expect(ctrl.capture.last, isTrue);
+    await tester.sendKeyDownEvent(_option);
+    ctrl.show(auto: true, menu: true);
+    await tester.pump();
+    await tester.sendEventToBinding(mouse.hover(const Offset(810, 500)));
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendKeyUpEvent(_option);
+    await tester.pump();
+    expect(ctrl.capture.last, isTrue);
+    ctrl.pointer.clear();
+    await tester.sendEventToBinding(mouse.hover(const Offset(840, 520)));
+    expect(ctrl.pointer, isEmpty);
+    // A genuine menu that remains visible must regain absolute control.
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(ctrl.capture.last, isFalse);
+    await tester.sendEventToBinding(mouse.hover(const Offset(880, 520)));
+    expect(ctrl.pointer.last.$1, 0);
   });
 
   testWidgets('rapid Alt release survives a delayed unlock in auto mode', variant: mac, (tester) async {

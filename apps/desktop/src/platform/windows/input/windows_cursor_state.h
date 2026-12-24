@@ -87,16 +87,23 @@ class WindowsCursorState {
           GetClientRect(fg_root, &client) && !IsRectEmpty(&client);
       POINT center{client.right / 2, client.bottom / 2};
       const bool located = eligible && ClientToScreen(fg_root, &center);
+      GUITHREADINFO gui{};
+      gui.cbSize = sizeof(gui);
+      const bool owns_capture = located &&
+          GetGUIThreadInfo(GetWindowThreadProcessId(fg_root, nullptr), &gui) &&
+          gui.hwndCapture == fg_root;
       const bool captured = evidence_.Observe(
           located ? reinterpret_cast<uintptr_t>(fg_root) : 0,
           confined, info.ptScreenPos.x, info.ptScreenPos.y, center.x, center.y,
-          GetTickCount64(), RemotePointerDestinations().Latest());
+          GetTickCount64(), RemotePointerDestinations().Latest(), owns_capture);
       state->hidden_reason = suppressed ? CursorHiddenReason::system_suppressed
                              : captured ? CursorHiddenReason::system_hidden
                              : NoPointingDevice() ? CursorHiddenReason::no_pointing_device
                                                   : CursorHiddenReason::unspecified;
     } else {
-      evidence_ = {};
+      RemotePointerDestinations().ClearWarp();
+      evidence_.Shown(reinterpret_cast<uintptr_t>(GetForegroundWindow()),
+                      info.ptScreenPos.x, info.ptScreenPos.y, GetTickCount64());
     }
     // The controller owns position, not appearance. Even stock shapes can
     // be themed; keep the semantic shape as fallback for older viewers.

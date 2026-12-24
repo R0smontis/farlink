@@ -34,6 +34,7 @@
 #include "platform/windows/input/windows_touchpad.h"
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/input/pointer_capture_evidence.h"
+#include "platform/windows/input/relative_mouse_counts.h"
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
 #endif
@@ -61,6 +62,31 @@ namespace {
 #if _WIN32
 constexpr uint32_t kSecureDesktopInputLogIntervalMs = 2000;
 
+// Check only binary absolute commands. Legacy peers do not necessarily know
+// how to take over with relative motion. Avoid WindowFromPoint on this path:
+// a busy target can block that call in its window procedure.
+bool HostRecenteredPointer(const Mouse& mouse) {
+  if (mouse.position != MousePosition::absolute) return false;
+  CURSORINFO cursor{};
+  cursor.cbSize = sizeof(cursor);
+  if (!GetCursorInfo(&cursor) ||
+      (cursor.flags & (CURSOR_SHOWING | CURSOR_SUPPRESSED))) return false;
+  const HWND foreground = GetForegroundWindow();
+  RECT client{};
+  if (!foreground || !GetClientRect(foreground, &client) || IsRectEmpty(&client))
+    return false;
+  POINT center{client.right / 2, client.bottom / 2};
+  if (!ClientToScreen(foreground, &center)) return false;
+  GUITHREADINFO gui{};
+  gui.cbSize = sizeof(gui);
+  const bool owns_capture = std::abs(cursor.ptScreenPos.x - center.x) <= 2 &&
+      std::abs(cursor.ptScreenPos.y - center.y) <= 2 &&
+      GetGUIThreadInfo(GetWindowThreadProcessId(foreground, nullptr), &gui) &&
+      gui.hwndCapture == foreground;
+  return RemotePointerDestinations().Recentered(
+      reinterpret_cast<uintptr_t>(foreground), cursor.ptScreenPos.x,
+      cursor.ptScreenPos.y, center.x, center.y, GetTickCount64(), owns_capture);
+}
 
 void LogSecureDesktopInputBlocked(uint32_t *last_tick, const char *side,
                                   const char *stage) {
@@ -1503,15 +1529,31 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   return InputOutcome::ignored;
 }
 
-InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
+InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& incoming,
                                           int display) {
 #if _WIN32
   {
     // The foreground can still be the previous window when the first button
     // edge arrives. Hit-test the physical destination before choosing a route.
     ScopedWindowsPhysicalCoordinates physical_coordinates;
+    std::optional<RemoteAction> anchored;
+    if (HostRecenteredPointer(incoming.m)) {
+      if (incoming.m.flag == MouseFlag::move) return InputOutcome::ignored;
+      // Button edges (especially the up after a focus click) must still be
+      // delivered, but at the game's cursor rather than the old menu point.
+      anchored.emplace();
+      anchored->type = ControlType::mouse;
+      anchored->m = incoming.m;
+      anchored->m.position = MousePosition::current;
+    }
+    const RemoteAction& remote_action = anchored ? *anchored : incoming;
     std::optional<POINT> target_pt;
     const auto& mouse = remote_action.m;
+    // The input dispatcher executes on one worker, with a separate carry
+    // from the normal desktop controller.
+    static thread_local RelativeMouseCounts service_counts;
+    if (mouse.flag == MouseFlag::move || mouse.position == MousePosition::absolute)
+      service_counts = {};
     const bool motion = mouse.flag == MouseFlag::move || mouse.flag == MouseFlag::move_relative;
     if (mouse.flag != MouseFlag::move_relative && mouse.position != MousePosition::current) {
       const auto bounds = devices_.DisplayBoundsAt(display);
@@ -1554,13 +1596,9 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
             const int width = bounds.right - bounds.left;
             const int height = bounds.bottom - bounds.top;
             if (width <= 0 || height <= 0) return {};
-            constexpr double kMaxDeltaPerEvent = 32767.0;
-            service_x = static_cast<int>(std::lround(std::clamp(
-                static_cast<double>(mouse.dx) * width,
-                -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
-            service_y = static_cast<int>(std::lround(std::clamp(
-                static_cast<double>(mouse.dy) * height,
-                -kMaxDeltaPerEvent, kMaxDeltaPerEvent)));
+            const auto counts = service_counts.Consume(mouse.dx, mouse.dy, width, height);
+            service_x = counts.first;
+            service_y = counts.second;
             if (service_x == 0 && service_y == 0) return {true, false, false};
           } else if (mouse.position == MousePosition::current &&
                      (!target_pt || !IsCurrentSessionUserDesktopActive())) {
@@ -1578,7 +1616,8 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
               remote_action.m.dy);
           auto json = nlohmann::json::parse(response, nullptr, false);
           const bool sent = json.is_object() && json.value("ok", false);
-          if (sent && mouse.flag == MouseFlag::move && target_pt)
+          if (sent && (mouse.position == MousePosition::absolute ||
+                       mouse.flag == MouseFlag::move) && target_pt)
             RemotePointerDestinations().Sent(GetTickCount64(), service_x, service_y);
           static thread_local bool logged_service_input = false;
           if (sent && !logged_service_input) {
@@ -1605,7 +1644,7 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const RemoteAction& remote_action,
     return delivered ? InputOutcome::applied : InputOutcome::failed;
   }
 #else
-  return devices_.SendMouseCommand(remote_action, display)
+  return devices_.SendMouseCommand(incoming, display)
       ? InputOutcome::applied : InputOutcome::failed;
 #endif
 }

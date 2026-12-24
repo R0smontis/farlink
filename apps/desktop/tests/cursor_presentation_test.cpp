@@ -5,6 +5,7 @@
 
 #include "runtime/cursor_presentation.h"
 #include "../src/platform/windows/input/pointer_capture_evidence.h"
+#include "../src/platform/windows/input/relative_mouse_counts.h"
 
 #include <iostream>
 
@@ -63,11 +64,12 @@ int main() {
   moves.Sent(5750, 1050, 540);
   ok &= hidden(5760, 960) && hidden(5770, 1020) && !hidden(5780, 960, 2);
   ok &= hidden(5790, 1020, 2, true) && !hidden(5800, 960, 0);
-  // A raw-input game can let the system pointer move without ever warping.
+  // In the Cyberpunk menu the system cursor is hidden but follows every
+  // destination, even through long runs of uninterrupted movement.
   for (int i = 0; i <= 10; ++i) {
     moves.Sent(6000 + i * 100, 1320 + i, 540);
     const bool locked = hidden(6010 + i * 100, 1320 + i);
-    if (i == 10) ok &= locked;
+    ok &= !locked;
   }
   // A windowed game warps to its old off-center menu point. Three real
   // destinations are needed; duplicate samples do not count.
@@ -83,7 +85,55 @@ int main() {
     moves.Sent(7500 + i * 80, 600 + i * 10, 540);
     ok &= !hidden(7510 + i * 80, 601 + i * 10, 4);
   }
+  // Endfield / ZZZ: a single warp, then the engine holds within one pixel.
+  evidence.Shown(4, 342, 130, 8200);
+  ok &= evidence.Observe(4, false, 959, 539, 960, 540, 8260, {});
+  ok &= evidence.Observe(4, false, 960, 540, 960, 540, 8400, {});
+  evidence.Shown(4, 960, 540, 8500);
+  ok &= !evidence.Observe(4, false, 960, 540, 960, 540, 8560, {});
+  evidence.Shown(4, 300, 150, 8700);
+  ok &= !evidence.Observe(5, false, 960, 540, 960, 540, 8760, {});
+  // A real request to move to the center is not a host warp.
+  evidence.Shown(4, 300, 150, 8800);
+  moves.Sent(8840, 960, 540);
+  ok &= !hidden(8860, 960, 4);
+  // WW returns between polls. Late positions must not move it back out.
+  moves.Sent(8900, 1640, 980);
+  ok &= !moves.Recentered(4, 1640, 980, 960, 540, 8904);
+  ok &= moves.Recentered(4, 960, 540, 960, 540, 8910);
+  ok &= moves.Recentered(4, 962, 552, 960, 540, 8960);
+  ok &= hidden(8960, 962, 4);
+  ok &= !moves.Recentered(4, 960, 540, 960, 540, 9150);
+  moves.ClearWarp();
+  ok &= !moves.Latest().AtWarp(4, 8960);
+  // Sampling can start *after* a focus change. Exact center held at idle
+  // remains free; oscillation between the two center pixels is different.
+  evidence = {};
+  ok &= !evidence.Observe(4, false, 960, 540, 960, 540, 9200, {});
+  ok &= !evidence.Observe(4, false, 959, 540, 960, 540, 9260, {});
+  ok &= evidence.Observe(4, false, 959, 539, 960, 540, 9320, {});
+  ok &= !evidence.Observe(0, false, 960, 540, 960, 540, 9380, {}, true);
+  ok &= evidence.Observe(5, false, 960, 540, 960, 540, 9440, {}, true);
+  ok &= moves.Recentered(5, 960, 540, 960, 540, 9440, true);
+  ok &= !moves.Recentered(5, 960, 540, 960, 540, 9740, true);
   if (!ok) std::cerr << "hidden cursor evidence confused player idle and game input\n";
+  {
+    crossdesk::RelativeMouseCounts counts;
+    using namespace std::chrono;
+    const auto t = steady_clock::now();
+    int x = 0, y = 0;
+    for (int i = 0; i < 100; ++i) {
+      auto step = counts.Consume(0.25 / 3840, -0.125 / 2160, 3840, 2160, t);
+      x += step.first;
+      y += step.second;
+    }
+    ok &= x == 25 && y == -13;
+    ok &= counts.Consume(0.001, 0, 3840, 2160, t).second == 0;
+    ok &= counts.Consume(0, 0.3 / 2160, 3840, 2160, t + seconds(1)).second == 0;
+    ok &= counts.Consume(0, 0.3 / 1080, 1920, 1080, t + seconds(1)).second == 0;
+    ok &= counts.Consume(1000, -1000, 1920, 1080, t + seconds(1)) ==
+          std::make_pair(32767, -32767);
+  }
   ok &= Expect(resolve(0), Shape::default_cursor, "Startup must have a locator");
   cursor.Observe(Sample(Mode::separate, Shape::text), 100);
   ok &= Expect(resolve(100), Shape::text, "Fresh separate frames use the current shape");

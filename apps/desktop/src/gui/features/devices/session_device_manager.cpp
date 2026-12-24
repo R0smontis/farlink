@@ -43,6 +43,7 @@
 #include "platform/windows/screen_capturer/display_label.h"
 #include "platform/windows/screen_capturer/screen_capturer_win.h"
 #include "service_host.h"
+#include "platform/windows/input/wheel_target.h"
 #endif
 
 namespace crossdesk {
@@ -781,12 +782,14 @@ std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
                                                          int wheel, int flag,
                                                          float dx, float dy) {
   std::lock_guard lock(service_mouse_mutex_);
-  service_mouse_x_ = x;
-  service_mouse_y_ = y;
+  if (flag != MouseFlag::move_relative) {
+    service_mouse_x_ = x;
+    service_mouse_y_ = y;
+  }
   if ((flag == 7 || flag == 8) && (dx != 0.0f || dy != 0.0f)) {
     const bool vertical = flag == 7;
-    const int wheel_units = service_wheel_accumulator_.Accumulate(
-        vertical, vertical ? dy : dx);
+    const int wheel_units = service_wheel_accumulator_.AccumulateForTarget(
+        vertical, vertical ? dy : dx, WheelNotchTarget({x, y}));
     if (wheel_units == 0)
       return R"({"ok":true,"injected":"wheel_accumulated"})";
     return SendCrossDeskSecureDesktopMouseInputWithWheelUnits(

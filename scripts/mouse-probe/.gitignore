@@ -1,0 +1,9 @@
+# Local captures and Windows build products
+/Mouse-*/
+/Records/
+/*.zip
+/*.zip.partial
+/*.obj
+/*.res
+/*.exe
+/*.exe.manifest

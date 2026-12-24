@@ -924,6 +924,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private var cursorHiddenForLock = false
   private lazy var trackpad = RemoteTrackpad(channel)
   private var pointerLockMonitor: Any?
+  private var pointerWarp: (time: TimeInterval, dx: Double, dy: Double)?
   private var savedMouseCoalescing: Bool?
   private var pointerEscapeMonitor: Any?
   private var pointerLockObservers: [NSObjectProtocol] = []
@@ -1553,7 +1554,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     // AppKit uses the primary screen's bottom left. Quartz uses its top left,
     // even for windows on a secondary display. Clicks stay at this position.
     let center = CGPoint(x: cocoa.x, y: primary.frame.maxY - cocoa.y)
-    return CGWarpMouseCursorPosition(center) == .success
+    let old = win.convertPoint(toScreen: win.mouseLocationOutsideOfEventStream)
+    guard CGWarpMouseCursorPosition(center) == .success else { return false }
+    pointerWarp = (ProcessInfo.processInfo.systemUptime, cocoa.x - old.x, old.y - cocoa.y)
+    return true
   }
 
   private func lockPointer() -> Bool {
@@ -1572,18 +1576,29 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
             event.window == nil || event.window === win else {
         return event
       }
-      // Send device counts while locked, not the local desktop's velocity
-      // curve. Trackpads and synthetic events may lack the raw fields.
+      // Ignore moves queued before the warp, and a synthesized jump to the
+      // lock point. A genuine first small delta must not be discarded.
+      let pointX = Double(event.deltaX), pointY = Double(event.deltaY)
+      if let warp = self.pointerWarp {
+        if event.timestamp < warp.time { return nil }
+        self.pointerWarp = nil
+        if event.timestamp - warp.time < 0.05, max(abs(warp.dx), abs(warp.dy)) >= 24,
+           abs(pointX - warp.dx) < 4, abs(pointY - warp.dy) < 4 { return nil }
+      }
+      // Use device counts for magnitude. NSEvent mouse deltas are in
+      // screen direction (positive down), unlike AppKit window positions.
       let cg = event.cgEvent
-      let rawX = CGEventField(rawValue: 170).flatMap { cg?.getDoubleValueField($0) } ?? 0
-      let rawY = CGEventField(rawValue: 171).flatMap { cg?.getDoubleValueField($0) } ?? 0
+      let rawX = cg?.getDoubleValueField(.eventUnacceleratedPointerMovementX) ?? 0
+      let rawY = cg?.getDoubleValueField(.eventUnacceleratedPointerMovementY) ?? 0
       let raw = rawX != 0 || rawY != 0
-      let dx = raw ? rawX : Double(event.deltaX)
-      let dy = raw ? rawY : Double(event.deltaY)
-      if dx != 0 || dy != 0 {
+      let dx = raw ? rawX : pointX
+      let dy = raw ? (pointY == 0 ? rawY : copysign(rawY, pointY)) : pointY
+      if dx.isFinite, dy.isFinite, dx != 0 || dy != 0 {
         self.channel.invokeMethod("onRelativeMouseDelta", arguments: ["dx": dx, "dy": dy])
       }
-      return event
+      // The locked movement is already forwarded. Do not ask Flutter to
+      // hit-test it a second time as a stationary absolute hover/drag.
+      return nil
     }) else {
       CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
       return false
@@ -1625,6 +1640,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private func unlockPointer(notify: Bool = true) {
     guard pointerLocked else { return }
     pointerLocked = false
+    pointerWarp = nil
     if let monitor = pointerLockMonitor {
       NSEvent.removeMonitor(monitor)
       pointerLockMonitor = nil

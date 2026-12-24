@@ -337,6 +337,23 @@ void TestEpochReset() {
         "epoch reset never re-applies old motion");
 }
 
+void TestManyRecaptures() {
+  crossdesk::input_wire::Decoder decoder;
+  uint32_t seq = 0;
+  for (uint32_t epoch = 1; epoch <= 520; ++epoch) {
+    auto first = decoder.ConsumeRelative(++seq, 800, -400, epoch);
+    auto click = decoder.FlushRelativeForButton(++seq, 800, -400, epoch & 255u);
+    auto next = decoder.ConsumeRelative(++seq, 800, -400, epoch);
+    Check(first.accepted && first.dx > 0 && first.dy < 0, "recapture resets counters");
+    Check(click.accepted && !click.dx && !click.dy, "click must not replay motion");
+    Check(next.accepted && !next.dx && !next.dy, "post-click motion stays at rest");
+  }
+  const auto first = decoder.FlushRelativeForButton(++seq, 1200, 400, 521 & 255u);
+  const auto motion = decoder.ConsumeRelative(++seq, 1200, 400, 521);
+  Check(first.accepted && first.dx > 0 && motion.accepted && !motion.dx && !motion.dy,
+        "first reliable click recovers a missing move once");
+}
+
 void TestFirstContactClamp() {
   // A corrupt or hostile first frame must not teleport the cursor: the
   // first-contact injection is clamped to kCumulativeResetClamp wire units.
@@ -629,6 +646,7 @@ int main() {
   TestMoveRelLossRecovery();
   TestMoveRelOutOfOrderRecovery();
   TestEpochReset();
+  TestManyRecaptures();
   TestFirstContactClamp();
   TestClickBatchBoundary();
   TestMalformedRejection();

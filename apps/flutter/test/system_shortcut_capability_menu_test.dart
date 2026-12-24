@@ -18,6 +18,7 @@ class _Fixture extends FarlinkController {
       width: 1280,
       height: 720,
       platform: 'windows',
+      supportsRelativeMouse: supported,
       ctrlCommandSwap: supported ? false : null,
       watchOnly: watchOnly,
     );
@@ -96,6 +97,15 @@ Future<void> _mount(WidgetTester tester, _Fixture fixture, double width) async {
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
   const swap = '交换 Ctrl 与 Command';
+  testWidgets('game axis preference is available for a relative Windows session', variant: mac, (tester) async {
+    await _mount(tester, _Fixture(supported: true), 1000);
+    const invert = '反转游戏视角 Y 轴';
+    expect(_check(invert), findsNothing);
+    await tester.ensureVisible(find.text(invert));
+    await tester.tap(find.text(invert));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(_check(invert), findsOneWidget);
+  });
   for (final width in [1000.0, 480.0]) {
     testWidgets('system shortcuts are captured natively, not sent from a menu row, at $width', variant: mac, (tester) async {
       final fixture = _Fixture(supported: true, watchOnly: width < 500);

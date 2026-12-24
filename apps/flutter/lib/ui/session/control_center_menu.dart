@@ -276,6 +276,8 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     this.onRequestDisconnect,
     this.onToggleAspect,
     this.onNativeSize,
+    this.invertGameY = false,
+    this.onToggleGameY,
     this.fromBall = false,
     this.dragBarHeight = 0,
   });
@@ -292,6 +294,8 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final VoidCallback? onRequestDisconnect;
   final VoidCallback? onToggleAspect;
   final VoidCallback? onNativeSize;
+  final bool invertGameY;
+  final VoidCallback? onToggleGameY;
   final bool fromBall;
   final double dragBarHeight;
 
@@ -1538,6 +1542,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           divider(),
           section('鼠标'),
           subGroupRow('鼠标模式', _SubGroup.mouseMode, icon: LucideIcons.mouse),
+          if (platform == TargetPlatform.macOS && session.platform == 'windows' &&
+              session.supportsRelativeMouse && widget.onToggleGameY != null)
+            row(
+              '反转游戏视角 Y 轴',
+              watch ? null : widget.onToggleGameY,
+              checked: widget.invertGameY,
+              subtitle: '仅在本次连接的鼠标吸附期间生效。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
           if (platform == TargetPlatform.macOS && session.platform == 'windows')
             row(
               switch (session.trackpadBackend) {
