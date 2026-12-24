@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show PlatformDispatcher;
+import 'dart:ui' show PlatformDispatcher, Rect;
 
 import 'package:flutter/services.dart';
 
@@ -489,9 +489,13 @@ class FarlinkNativeBridge {
   static Future<int> macHdrStatus(int texture, int viewId) =>
       _hdrViewport({'texture': texture, 'viewId': viewId});
 
-  static Future<int> hdrViewport(int texture, int x, int y, int width, int height, bool visible) =>
+  static Future<int> hdrViewport(int texture, int x, int y, int width, int height, bool visible, {Rect? hud}) =>
       _hdrViewport({
         'texture': texture, 'x': x, 'y': y, 'width': width, 'height': height, 'visible': visible,
+        if (hud != null) ...{
+          'hudLeft': hud.left.floor(), 'hudTop': hud.top.floor(),
+          'hudRight': hud.right.ceil(), 'hudBottom': hud.bottom.ceil(),
+        },
       });
 
   static Future<int> _hdrViewport(Map<String, Object> args) async {

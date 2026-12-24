@@ -141,6 +141,9 @@ jobs:
           set -euo pipefail
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
           xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test shell_drag_test
+          xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test
+          xmake r mac_virtual_display_policy_test
+          xmake r display_sources_snapshot_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test
           xmake r incoming_sessions_test
@@ -177,13 +180,17 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build and smoke-test standalone mouse diagnostics
+      - name: Test Windows HDR conversion and standalone mouse diagnostics
         working-directory: scripts/mouse-probe
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $vc = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           Import-Module "$vc/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
           Enter-VsDevShell -VsInstallPath $vc -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          cl /nologo /std:c++17 /EHsc /W4 /WX /wd4100 /MT /utf-8 /DNOMINMAX ../../apps/flutter/windows/runner/tests/hdr_conversion_test.cpp /Fe:hdr_conversion_test.exe d3d11.lib dxgi.lib dcomp.lib user32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\hdr_conversion_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rc.exe /nologo mouse.rc
           cl /nologo /std:c++17 /EHsc /MT /O2 /utf-8 /I../../libs/wire/include probe.cpp window.cpp mouse.res /Fe:MouseProbe.exe user32.lib gdi32.lib winmm.lib shell32.lib comctl32.lib ole32.lib /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
           cl /nologo /std:c++17 /EHsc /MT /utf-8 evidence_test.cpp

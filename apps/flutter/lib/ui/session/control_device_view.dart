@@ -54,6 +54,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
+  final _networkHudKey = GlobalKey();
   Rect? _menuAnchor;
   Rect? _safetyAnchor;
   Rect? _networkAnchor;
@@ -1705,8 +1706,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             texture: texture,
             visible: session.hdrInput && (mac ||
                 (!_localDialogOpen && !_annotating && _menuAnchor == null &&
-                 _networkAnchor == null && _safetyAnchor == null && !state.showStatsOverlay &&
+                 _networkAnchor == null && _safetyAnchor == null &&
                  !_actualSize && _zoomScale == 1 && ModalRoute.isCurrentOf(context) != false)),
+            hudKey: state.showStatsOverlay && !state.smallWindowMode ? _networkHudKey : null,
             onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, hdrBinding, shown),
           )
         : null;
@@ -2047,6 +2049,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
           if (!state.mobileViewer)
             SessionNetworkHudOverlay(
+              key: _networkHudKey,
               viewport: constraints.biggest,
               visible: state.showStatsOverlay && !state.smallWindowMode,
               duration: _elapsed,
@@ -2226,7 +2229,8 @@ typedef _RemotePointerDispatch = void Function(
 // A native HDR plane is not a Flutter texture. Publish its physical bounds
 // after layout, and confirm output only after the platform presented a frame.
 class _HdrViewport extends StatefulWidget {
-  const _HdrViewport({super.key, required this.texture, required this.visible, required this.onResult});
+  const _HdrViewport({super.key, required this.texture, required this.visible, required this.onResult, this.hudKey});
+  final GlobalKey? hudKey;
   final int texture;
   final bool visible;
   final ValueChanged<bool> onResult;
@@ -2254,9 +2258,15 @@ class _HdrViewportState extends State<_HdrViewport> {
     } else {
       final origin = box.localToGlobal(Offset.zero);
       final ratio = View.of(context).devicePixelRatio;
+      final overlay = widget.hudKey?.currentContext?.findRenderObject();
+      Rect? hud;
+      if (overlay is RenderBox && overlay.attached && overlay.hasSize && !overlay.size.isEmpty) {
+        final topLeft = overlay.localToGlobal(Offset.zero) * ratio;
+        hud = topLeft & (overlay.size * ratio);
+      }
       status = await FarlinkNativeBridge.hdrViewport(
         widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
-        (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible,
+        (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible, hud: hud,
       );
     }
     if (!mounted || revision != _revision) return;
@@ -2270,7 +2280,7 @@ class _HdrViewportState extends State<_HdrViewport> {
         ..stop()
         ..reset();
     }
-    if (status != 0 && status != _reported) {
+    if (widget.visible && status != 0 && status != _reported) {
       _reported = status;
       widget.onResult(status > 0);
     }

@@ -189,6 +189,36 @@ void main() {
   });
 
   testWidgets(
+    'Windows keeps the HDR plane active around the network HUD',
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    (tester) async {
+      tester.view.physicalSize = const Size(1500, 1110);
+      tester.view.devicePixelRatio = 1.5;
+      addTearDown(tester.view.reset);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const native = MethodChannel('cn.farlink.app/native');
+      final calls = <Map<Object?, Object?>>[];
+      messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method != 'hdrViewport') return null;
+        calls.add(call.arguments as Map<Object?, Object?>);
+        return 1;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+      final controller = _PointerController(false)..showPq();
+      await tester.pumpWidget(ProviderScope(
+        overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+        child: const FarlinkApp(),
+      ));
+      await tester.pumpAndSettle();
+      expect(calls.last['visible'], isTrue);
+      expect(calls.last['hudLeft'] as int, greaterThan(0));
+      expect(calls.last['hudRight'] as int, greaterThan(calls.last['hudLeft'] as int));
+      expect(calls.last['hudBottom'] as int, greaterThan(calls.last['hudTop'] as int));
+      expect(controller.outputs, [('screen', 17, true)]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
     'Mac PQ output stays under the HUD and passes input through the picture',
     variant: const TargetPlatformVariant({TargetPlatform.macOS}),
     (tester) async {

@@ -81,8 +81,8 @@ class VideoTextureState final {
 
   void DisableDxgi() { presenter_.reset(); }
 
-  int LayoutHdr(HWND window, RECT bounds, bool visible) {
-    return presenter_ ? hdr_.Layout(window, bounds, visible) : -1;
+  int LayoutHdr(HWND window, RECT bounds, bool visible, RECT hud) {
+    return presenter_ ? hdr_.Layout(window, bounds, visible, hud) : -1;
   }
 
   bool SubmitGpu(const char* remote_id, const FarlinkD3D11Frame& frame) {
@@ -2237,12 +2237,19 @@ void FarlinkNativePlugin::HandleMethodCall(
     if (map && ReadInt64(*map, "texture", &texture) && ReadBool(*map, "visible", &visible) &&
         ReadInt64(*map, "x", &x) && ReadInt64(*map, "y", &y) &&
         ReadInt64(*map, "width", &width) && ReadInt64(*map, "height", &height)) {
+      int64_t left = 0, top = 0, right = 0, bottom = 0;
+      ReadInt64(*map, "hudLeft", &left);
+      ReadInt64(*map, "hudTop", &top);
+      ReadInt64(*map, "hudRight", &right);
+      ReadInt64(*map, "hudBottom", &bottom);
+      const RECT hud{static_cast<LONG>(left), static_cast<LONG>(top),
+                     static_cast<LONG>(right), static_cast<LONG>(bottom)};
       const RECT bounds{static_cast<LONG>(x), static_cast<LONG>(y),
                         static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
       for (const auto& entry : registrations_) {
         if (entry.second->texture_id != texture) continue;
         status = entry.second->state->LayoutHdr(width && height ? ActiveTargetWindow() : nullptr,
-                                                 bounds, visible);
+                                                 bounds, visible, hud);
         break;
       }
     }
