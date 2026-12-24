@@ -580,6 +580,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jstring app_version, jbyteArray preferences) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   auto action = MakeHostInformation("CrossDesk Android", {}, true, String(env, app_version), HostPlatform::Android);
+  action.i.data_only = preferences == nullptr;
   action.i.supports_video_codec_status = true;
   action.i.supports_high_fps = true;
   if (preferences && env->GetArrayLength(preferences) <= 65536) {

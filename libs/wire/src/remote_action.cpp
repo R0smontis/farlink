@@ -153,6 +153,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_video_codec_status = false;
   info.supports_text_input = false;
   info.supports_deskhub_preview = false;
+  info.data_only = false;
   info.supports_deskhub_resolution = false;
   info.supports_deskhub_fps15 = false;
   info.supports_deskhub_bandwidth = false;
@@ -614,6 +615,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_cursor_modes", action.i.supports_cursor_modes},
           {"supports_cursor_image", action.i.supports_cursor_image}};
       // privacy-sensitive paths never carry a meaningless key.
+      if (action.i.data_only) object["host_info"]["data_only"] = true;
       if (action.i.mac_address[0] != '\0')
         object["host_info"]["mac_address"] = action.i.mac_address;
       if (!action.display_resolutions.empty())
@@ -1123,6 +1125,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_video_settings", false);
         output.i.supports_video_codec_status =
             host_info_object.value("supports_video_codec_status", false);
+        output.i.data_only = host_info_object.value("data_only", false);
         output.i.supports_deskhub_preview =
             host_info_object.value("supports_deskhub_preview", false);
         output.i.supports_deskhub_resolution =

@@ -94,6 +94,43 @@ static bool BrowserPauseRoundTrip() {
   return ok;
 }
 
+static bool BrowserNavigationDuringPreview(const fs::path& dir) {
+  // Hold a system preview job on its worker. Listing a different directory
+  // must still finish. Disconnect before completion must discard its reply.
+  std::promise<void> started, unblock;
+  const auto gate = unblock.get_future().share();
+  std::atomic<int> checks{0};
+  std::atomic<bool> leaked{false};
+  FileBrowser browser([&](const std::string&, const FileBrowser::Json&) {
+    leaked = true;
+    return true;
+  }, {}, {}, {}, [&](const std::string&, uint64_t generation) {
+    if (++checks == 2) {
+      started.set_value();
+      gate.wait();
+    }
+    return generation == 0;
+  });
+  const auto path = dir.u8string();
+  const std::string text(path.begin(), path.end());
+  browser.Handle("a", {{"version", 1}, {"id", 1u}, {"op", "thumbnail"},
+                       {"size", 96}, {"paths", {text}}});
+  const bool running = started.get_future().wait_for(std::chrono::seconds(3)) ==
+                       std::future_status::ready;
+  const auto id = browser.List("a", text, true);
+  bool listed = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (running && !listed && std::chrono::steady_clock::now() < deadline) {
+    for (const auto& event : browser.TakeEvents("a"))
+      if (event.id == id && event.result.value("ok", false)) listed = true;
+    if (!listed) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  browser.Disconnect("a");
+  unblock.set_value();
+  browser.Stop();
+  return running && listed && !leaked;
+}
+
 static bool PauseTransfer(const fs::path& dir, bool cancel) {
   using file_transfer::Session;
   auto now = Session::Clock::now();
@@ -165,7 +202,8 @@ int main() {
   const bool received = download.get();
   const bool ok = sent && received && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
       RoundTrip(dir, 17 * kFileChunkSize + 33) && AwaitFinalAck(dir) &&
-      PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip();
+      PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip() &&
+      BrowserNavigationDuringPreview(dir);
   fs::remove_all(dir);
   if (!ok) std::cerr << "File packet reuse or inline ACK regression\n";
   return ok ? 0 : 1;

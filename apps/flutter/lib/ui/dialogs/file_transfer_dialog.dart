@@ -34,7 +34,7 @@ String _defaultLocalHostName() {
 }
 
 /// Opens the production desktop file engine for an existing session. This does
-/// not create another core or grant consent before the local user accepts.
+/// not create another core. The core verifies the active session and grant.
 Future<void> showFileTransferDialog(
   BuildContext context, {
   required FarlinkController controller,
@@ -192,7 +192,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
               ),
               const SizedBox(height: 12),
               Text(
-                failed ? '文件传输连接失败或已断开' : '正在建立独立文件传输通道…',
+                failed ? '文件传输连接失败或已断开' : '正在打开文件传输…',
                 style: TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w600,
@@ -301,6 +301,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   final _confirmed = <int, int>{};
   FarlinkFileTransferSnapshot? _snapshot;
   bool _consented = false;
+  int _openingRetries = 0;
   bool _grantInvalid = false;
   bool _operationPending = false;
   String? _error;
@@ -422,8 +423,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           : _rememberPaths ? widget.initialLocalPath.trim() : '';
       _local.usedRememberedStartPath = startLocal.isNotEmpty;
       _load(_local, local: true, path: startLocal);
-      _loadRoots(_local, local: true);
-      _loadQuickAccess(_local, local: true);
+      // Let remote enumeration start before invoking Explorer Quick Access.
       if (_browserSupported) {
         final startRemote = _rememberPaths ? widget.initialRemotePath.trim() : '';
         _remote.usedRememberedStartPath = startRemote.isNotEmpty;
@@ -431,8 +431,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         _loadRoots(_remote, local: false);
         _loadQuickAccess(_remote, local: false);
       }
+      _loadRoots(_local, local: true);
+      _loadQuickAccess(_local, local: true);
       _schedulePoll();
     } catch (error) {
+      if (error is FarlinkFileTransferException && error.code == 'session_pending' &&
+          _openingRetries++ < 60) {
+        _pollTimer = Timer(const Duration(milliseconds: 50), _open);
+        return;
+      }
       setState(() => _error = _transferError(error));
     }
   }
@@ -458,21 +465,23 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
   }
 
-  // Batch up to 32 paths per thumbnail request (matching backend cap) and
-  // proactively preload the full directory so thumbnails appear immediately
-  // without waiting for the user to scroll down.
-  static const int _thumbnailBatch = 32;
+  // Short parallel batches let the first visible rows paint independently.
+  static const int _thumbnailBatch = 16;
+  static const int _parallelBatches = 2;
   static const int _thumbnailCacheEntries = 2048;
 
   void _requestThumbnails(_DirectoryPane pane) {
-    // Typed as Object so the capability check promotes to the thumbnail API.
     final Object client = widget.client;
-    if (client is! FarlinkFileThumbnailClient || !_ready || pane.thumbRequestId != 0) {
-      return;
+    if (client is! FarlinkFileThumbnailClient || !_ready || pane.loading) return;
+    while (pane.thumbRequests.length < _parallelBatches) {
+      if (!_startThumbnailBatch(pane, client)) break;
     }
+  }
+
+  bool _startThumbnailBatch(_DirectoryPane pane, FarlinkFileThumbnailClient client) {
     // Only the viewport and shortcuts are queued. Walk the existing directory
     // list once in the background instead of copying all remaining paths for
-    // each 32-item batch.
+    // each batch.
     final prefix = pane.isLocal ? 'L:' : 'R:';
     final pending = <String>[];
     void enqueue(String path) {
@@ -492,13 +501,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       final entry = pane.thumbEntries[pane.thumbIndex++];
       if (entry.directory || !entry.link) enqueue(entry.path);
     }
-    if (pending.isEmpty) return;
+    if (pending.isEmpty) return false;
     final reqId = client.thumbnails(pending, local: pane.isLocal, size: 96);
     if (reqId != null && reqId > 0) {
       _thumbnailRequestLocal[reqId] = pane.isLocal;
-      pane.thumbRequestId = reqId;
+      pane.thumbRequests.add(reqId);
       _schedulePoll();
+      return true;
     }
+    return false;
   }
 
   void _preloadDirectoryThumbnails(_DirectoryPane pane) {
@@ -518,7 +529,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   void _wantThumbnail(_DirectoryPane pane, _FileEntry entry) {
     // Allow Windows special/junction folders (entry.directory && entry.link)
     // so they receive their real Windows system folder icons.
-    if ((!entry.directory && entry.link) ||
+    if (pane.loading || (!entry.directory && entry.link) ||
         pane.path == '@roots' ||
         pane.thumbRequested.contains(entry.path)) {
       return;
@@ -552,7 +563,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   void _selectFiles(_DirectoryPane pane, _Selection how) {
-    if (!_ready || pane.selectableCount == 0) return;
+    if (!_ready || pane.loading || pane.selectableCount == 0) return;
     pane.selectionFocus.requestFocus();
     _clearFileTap();
     setState(() {
@@ -655,7 +666,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       pane.thumbWanted.add(item.path);
       added = true;
     }
-    if (added && pane.thumbRequestId == 0 && !pane.thumbRequestScheduled) {
+    if (added && pane.thumbRequests.length < _parallelBatches && !pane.thumbRequestScheduled) {
       pane.thumbRequestScheduled = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         pane.thumbRequestScheduled = false;
@@ -706,6 +717,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     try {
       _clearFileTap();
       if (pane.requestId != 0) widget.client.cancelList(pane.requestId);
+      for (final id in pane.thumbRequests) {
+        _thumbnailRequestLocal.remove(id);
+      }
+      pane.thumbRequests.clear();
+      pane.thumbWanted.clear();
+      pane.thumbRequested.clear();
+      pane.thumbEntries = const [];
       final requestId = widget.client.list(path, local: local);
       setState(() {
         pane.requestId = requestId;
@@ -714,6 +732,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         pane.pathInput.text = path == '@roots' ? _computerLabel : path;
         pane.submittedPath = pane.pathInput.text;
         pane.clearListing();
+        // Paint the last visit immediately. Enable operations only after
+        // this generation's live listing has passed validation.
+        final cached = pane.recent[path];
+        if (cached != null) {
+          pane.rawEntries = cached;
+          pane.sortEntries();
+        }
         pane.error = null;
         _error = null;
       });
@@ -762,10 +787,20 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   void _applyListing(_DirectoryPane pane, Map<String, dynamic> result) {
-    if (result['loading'] == true) return;
+    if (result['loading'] == true) {
+      final first = result['entries'];
+      if (first is List && pane.entries.isEmpty && result['path'] is String) {
+        pane.rawEntries = first.whereType<Map<String, dynamic>>()
+            .map((row) => _FileEntry.fromJson(result['path'] as String, row)).toList();
+        pane.sortEntries();
+      }
+      return;
+    }
     pane.loading = false;
     pane.requestId = 0;
     if (result['ok'] != true) {
+      pane.clearListing();
+      pane.recent.remove(pane.submittedPath);
       if (pane.usedRememberedStartPath) {
         pane.usedRememberedStartPath = false;
         _load(pane, local: pane.isLocal, path: '');
@@ -789,6 +824,19 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               _FileEntry.fromJson(pane.path, entry as Map<String, dynamic>),
         )
         .toList();
+    final old = pane.recent[resolvedPath];
+    if (old != null) {
+      final byPath = {for (final item in old) item.path: item};
+      final prefix = pane.isLocal ? 'L:' : 'R:';
+      for (final item in entries) {
+        final previous = byPath[item.path];
+        if (previous == null || previous.modifiedMs != item.modifiedMs ||
+            previous.size != item.size || previous.directory != item.directory) {
+          _thumbnailCache.remove(prefix + item.path);
+        }
+      }
+    }
+    pane.rememberDirectory(resolvedPath, entries);
     pane.rawEntries = entries;
     pane.selectableCount = pane.path == '@roots' ? 0 : entries.where((e) => !e.link).length;
     pane.sortEntries();
@@ -800,7 +848,6 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
     pane.thumbRequested.clear();
     pane.thumbWanted.clear();
-    pane.thumbRequestId = 0;
     _preloadDirectoryThumbnails(pane);
     if (pane.nativeQuickAccess.isNotEmpty || pane.quickAccessCtrl.isOpen) {
       _preloadQuickAccessThumbnails(pane);
@@ -819,6 +866,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
 
   void _invalidateGrant(String error) {
     _grantInvalid = true;
+    _thumbnailCache.clear();
+    _thumbnailRequestLocal.clear();
     for (final timer in _cancelling.values) {
       timer.cancel();
     }
@@ -829,6 +878,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     _notice = null;
     _pollTimer?.cancel();
     for (final pane in [_local, _remote]) {
+      pane.recent.clear();
       pane.requestId = 0;
       pane.loading = false;
       pane.path = pane.parent = '';
@@ -846,7 +896,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     // Directory actions should not wait behind the idle progress refresh.
     final busy = _local.loading || _remote.loading || _mkdirRequestIds.isNotEmpty || _operationPending;
     final moving = _snapshot?.tasks.any((t) => t.canCancel && !t.paused) ?? false;
-    final delay = busy ? 40 : _thumbnailRequestLocal.isNotEmpty ? 90 : moving ? 100 : 250;
+    final delay = busy ? 16 : _thumbnailRequestLocal.isNotEmpty ? 24 : moving ? 100 : 250;
     _pollTimer = Timer(Duration(milliseconds: delay), _poll);
   }
 
@@ -917,12 +967,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           } else if (_thumbnailRequestLocal.containsKey(event.id)) {
             final isLocalThumb = _thumbnailRequestLocal.remove(event.id) ?? true;
             final thumbPane = isLocalThumb ? _local : _remote;
-            final applied = _applyThumbnails(isLocalThumb, event.result);
-            // Only the newest request of the current listing continues the
-            // chain; a failed batch ends it instead of retrying forever.
-            if (thumbPane.thumbRequestId == event.id) {
-              thumbPane.thumbRequestId = 0;
-              if (applied) _requestThumbnails(thumbPane);
+            if (thumbPane.thumbRequests.remove(event.id) &&
+                _applyThumbnails(isLocalThumb, event.result)) {
+              _requestThumbnails(thumbPane);
             }
           } else if (_mkdirRequestIds.remove(event.id)) {
             if (event.result['ok'] == true) {
@@ -1217,35 +1264,35 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     if (!_consented) {
-      return ShadDialog(
-        title: const Text('允许本次连接文件互传？'),
-        constraints: const BoxConstraints(maxWidth: 540),
-        description: Text('连接对象：${widget.peerName}'),
-        actions: [
-          ShadButton.outline(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          ShadButton(onPressed: _open, child: const Text('允许本次连接并打开')),
-        ],
+      // Opening was already requested by the user. An admission failure is
+      // not a consent prompt, and local consent cannot grant remote access.
+      final message = _error;
+      return Center(
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text(
-              '继续后，兼容的对方可在本次连接中浏览本机文件，并请求双向传输。'
-              '这不是仅授权所选文件：目录浏览使用当前用户可访问的文件系统。',
-            ),
+            Icon(message == null ? LucideIcons.folderSync : LucideIcons.circleAlert,
+                color: message == null ? tokens.brandBlue : tokens.danger),
             const SizedBox(height: 12),
-            const Text(
-              '本机文件只在你选择并发送，或对方提出请求后传输。'
-              '操作仍受系统文件权限、连接授权和对方版本限制，不会提权或绕过权限。'
-              '关闭窗口不会撤销连接级浏览授权；断开连接可撤回。',
-            ),
-            if (_error != null) ...[
+            Text(message ?? '正在打开文件传输…'),
+            if (message != null) ...[
               const SizedBox(height: 12),
-              Text(_error!, style: TextStyle(color: tokens.danger)),
+              ShadButton.outline(
+                onPressed: () {
+                  setState(() {
+                    _openingRetries = 0;
+                    _error = null;
+                  });
+                  _open();
+                },
+                child: const Text('重试'),
+              ),
             ],
+            if (!widget.standaloneWindow)
+              ShadButton.ghost(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('关闭'),
+              ),
           ],
         ),
       );
@@ -1538,7 +1585,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   void _quickDownloadToDefaultDir() {
-    if (!_ready || _operationPending || _defaultQuickDir.isEmpty) return;
+    if (!_ready || _remote.loading || _operationPending || _defaultQuickDir.isEmpty) return;
     final items = _remote.selected.values.where((e) => !e.link).toList();
     if (items.isEmpty) return;
     try {
@@ -2033,8 +2080,12 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           _buildPaneTableHeader(pane, tokens),
           Container(height: 1, color: tokens.separator),
           Expanded(
-            child: _selectionArea(pane.selectionFocus, (how) => _selectFiles(pane, how),
-                pane.loading
+            child: _selectionArea(
+              pane.selectionFocus,
+              (how) => _selectFiles(pane, how),
+              IgnorePointer(
+                ignoring: pane.loading,
+                child: pane.loading && pane.entries.isEmpty
                 ? Center(
                     child: Text(
                       '正在读取目录…',
@@ -2075,6 +2126,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     tokens: tokens,
                     large: _viewMode == 'large',
                   ),
+              ),
             ),
           ),
         ],
@@ -3177,7 +3229,18 @@ class _DirectoryPane {
   int requestId = 0;
   int rootsRequestId = 0;
   int quickAccessRequestId = 0;
-  int thumbRequestId = 0;
+  final thumbRequests = <int>{};
+  final recent = <String, List<_FileEntry>>{};
+
+  void rememberDirectory(String directory, List<_FileEntry> items) {
+    recent.remove(directory);
+    if (items.isEmpty || items.length > 4096) return;
+    while (recent.length >= 10 ||
+        recent.values.fold<int>(items.length, (n, list) => n + list.length) > 8192) {
+      recent.remove(recent.keys.first);
+    }
+    recent[directory] = items;
+  }
   final quickRevision = ValueNotifier(0);
   int selectableCount = 0;
   String? selectionAnchor;
@@ -3287,7 +3350,7 @@ class _DirectoryPane {
       if (a.directory != b.directory) return a.directory ? -1 : 1;
       final cmp = switch (sortColumn) {
         _SortColumn.name =>
-          a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          a.sortName.compareTo(b.sortName),
         _SortColumn.modified => a.modifiedMs.compareTo(b.modifiedMs),
         _SortColumn.type => a.typeLabel.compareTo(b.typeLabel),
         _SortColumn.size => a.size.compareTo(b.size),
@@ -3299,7 +3362,7 @@ class _DirectoryPane {
 }
 
 class _FileEntry {
-  const _FileEntry({
+  _FileEntry({
     required this.name,
     required this.path,
     required this.directory,
@@ -3309,10 +3372,12 @@ class _FileEntry {
     this.modifiedMs = 0,
   });
 
+  static final _windowsDrive = RegExp(r'^[A-Za-z]:[\\/]');
+
   factory _FileEntry.fromJson(String root, Map<String, dynamic> json) {
     final name = json['name'] as String;
     final windows =
-        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(root) || root.startsWith(r'\\');
+        _windowsDrive.hasMatch(root) || root.startsWith(r'\\');
     final separator = windows ? r'\' : '/';
     final path =
         json['path'] as String? ??
@@ -3335,6 +3400,7 @@ class _FileEntry {
   final bool link;
   final String modified;
   final int modifiedMs;
+  late final String sortName = name.toLowerCase();
 
   String get modifiedDisplay {
     if (modified.isEmpty) return '--';
@@ -3429,6 +3495,7 @@ String _transferError(Object error) {
   if (error is! FarlinkFileTransferException) return '文件操作失败：$error';
   return switch (error.code) {
     'consent_required' => '本次连接尚未授权文件互传。',
+    'session_pending' => '文件传输连接尚未就绪，请稍后重试。',
     'session_not_allowed' => '连接不可用或未获得文件传输权限（仅观看连接不可用）。',
     'core_unavailable' => '远控核心已关闭，请重新连接。',
     'browser_unsupported' => '对方未提供目录浏览和取回接口。',

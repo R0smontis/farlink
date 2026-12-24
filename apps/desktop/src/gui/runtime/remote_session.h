@@ -197,7 +197,7 @@ struct RemoteSession {
   void SetClipboardStreamFocused(bool focused) { last_focused_stream_.store(focused); }
   void RevokeClipboardFileOffer() { ++clipboard_file_generation_; }
   bool ClipboardFileSharingEnabled() const {
-    return !closing_ && connection_status_ == MiniRtcConnectionConnected && stream_window_open_ &&
+    return !closing_ && !media_paused_for_file_only_ && connection_status_ == MiniRtcConnectionConnected && stream_window_open_ &&
            control_mouse_ && !watch_only_ && !view_only_locked_ && clipboard_requested_;
   }
   std::atomic<uint64_t> input_generation_{0};
@@ -256,7 +256,7 @@ struct RemoteSession {
   bool exit_ = false;
   bool signal_connected_ = false;
   MiniRtcSignalStatus signal_status_ = MiniRtcSignalStatus::MiniRtcSignalClosed;
-  bool connection_established_ = false;
+  std::atomic<bool> connection_established_{false};
   std::atomic<bool> was_connected_{false};
   // Transport callbacks publish changes; the UI thread persists history.
   std::atomic<bool> recent_connection_dirty_{false};

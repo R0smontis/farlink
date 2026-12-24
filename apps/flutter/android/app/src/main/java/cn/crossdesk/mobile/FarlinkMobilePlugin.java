@@ -742,6 +742,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     password = resolved;
                     try {
                         session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
+                        session.setDataOnly();
                         session.setConnectionMode(connectionMode);
                         if (direct) session.setLocalDeviceId(deviceId);
                         session.start();

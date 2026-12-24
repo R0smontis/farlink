@@ -488,28 +488,26 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!subscription) return;
     runtime->transfers_.SetControllerWatchOnly(
         remote_id, preview_json.value("watch_only", nlohmann::json{}));
-    {
-      std::unique_lock lock(runtime->connection_status_mutex_);
-      const bool data_only = subscription->fps == 0 && !subscription->audio;
-      runtime->incoming_sessions_.SetDataOnly(remote_id, data_only);
-#ifdef _WIN32
-      if (data_only) trackpad::Release(remote_id);
-#endif
-    }
+    const auto previous = runtime->preview_subscriptions_.Get(remote_id);
+    const auto apply_demand = [&] {
+      runtime->UpdateControllerMedia(remote_id, subscription->fps > 0, subscription->audio);
+    };
     if (runtime->managed_host_frontend_ && !handler->IsDirect()) {
-      runtime->preview_subscriptions_.Set(remote_id, *subscription);
-      if (subscription->audio) runtime->devices_.StartSpeakerCapturer();
+      if (runtime->preview_subscriptions_.Set(remote_id, *subscription)) apply_demand();
       return;  // The persistent host has already applied/acknowledged this.
     }
-    const auto previous = runtime->preview_subscriptions_.Get(remote_id);
+    // Stop feeding this peer immediately, even if the codec is not ready
+    // to apply a pause. Never let a delayed older request reactivate it.
+    if (!subscription->fps && !subscription->audio &&
+        (!previous || subscription->IsNewerThan(*previous))) apply_demand();
     bool accepted = true;
     // Apply encoder quality to this controller only; other controllers retain
     // their own demand. MiniRTC owns per-peer video/audio pause state.
     if (!previous || subscription->IsNewerThan(*previous)) {
       // Apply resolution bounds before any encoder reconfiguration so a single
       // UpdateVideoSettings sees the anchored ceiling immediately.
-      if (!previous || previous->width != subscription->width ||
-          previous->height != subscription->height)
+      if (subscription->fps && (!previous || previous->width != subscription->width ||
+          previous->height != subscription->height))
         accepted = MiniRtcUpdateVideoResolution(bound_peer, wire_id.data(),
                                          wire_id.size(), subscription->width,
                                          subscription->height) == 0;
@@ -524,7 +522,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
                        static_cast<MiniRtcVideoQuality>(subscription->quality),
                        subscription->EffectiveFrameRate(),
                        MiniRtcVideoDegradationPreference::MaintainResolution) == 0;
-      if (accepted && (!previous || previous->max_bitrate_bps.value_or(0) !=
+      if (accepted && subscription->fps && (!previous || previous->max_bitrate_bps.value_or(0) !=
                                        subscription->max_bitrate_bps.value_or(0)))
         accepted = MiniRtcUpdateVideoBitrateLimit(
                        bound_peer, wire_id.data(), wire_id.size(),
@@ -537,11 +535,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
         accepted =
             MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(), wire_id.size(),
                                !subscription->audio) == 0;
-      if (accepted && subscription->audio)
-        runtime->devices_.StartSpeakerCapturer();
     }
-    if (accepted && (!previous || subscription->IsNewerThan(*previous))) {
-      runtime->preview_subscriptions_.Set(remote_id, *subscription);
+    if (accepted && runtime->preview_subscriptions_.Set(remote_id, *subscription)) {
+      apply_demand();
       if (!previous || previous->hdr != subscription->hdr || previous->hdr_main10 != subscription->hdr_main10 ||
           previous->fps != subscription->fps ||
           previous->width != subscription->width || previous->height != subscription->height)
@@ -608,7 +604,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::shared_lock admission(runtime->connection_status_mutex_);
         const auto& entries = runtime->incoming_sessions_.rows();
         const auto row = entries.find(remote_id);
-        if (row == entries.end() || row->second.watch_only || row->second.data_only ||
+        if (row == entries.end() || row->second.watch_only || row->second.data_only() ||
             !gesture.value("kind", nlohmann::json{}).is_string()) return;
         const auto& kind = gesture.at("kind").get_ref<const std::string&>();
         if (kind == "contacts") {
@@ -1281,7 +1277,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const bool was_host_mute_capable = props->host_mute_supported_.load();
         props->host_mute_supported_ = remote_action.i.supports_host_mute;
         if (!remote_action.i.supports_host_mute) props->host_output_mute_ = HostMuteState::unknown;
-        if (props->host_mute_supported_.load() && !was_host_mute_capable &&
+        if (!props->media_paused_for_file_only_ && props->host_mute_supported_.load() && !was_host_mute_capable &&
             props->host_mute_requested_.load() && props->control_mouse_ &&
             !props->watch_only_.load() && !props->view_only_locked_.load()) {
           RemoteAction mute{};
@@ -1297,7 +1293,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_id, remote_action.i.supports_port_forward);
         props->video_settings_supported_ =
             remote_action.i.supports_video_settings;
-        if (first_advertisement && props->video_settings_supported_) {
+        if (first_advertisement && props->video_settings_supported_ && !props->media_paused_for_file_only_) {
           RemoteAction settings{};
           settings.type = ControlType::video_settings;
           // The first request must already be a tier this display can present:
@@ -1375,6 +1371,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // server mode
       std::string host_name(remote_action.i.host_name,
                             remote_action.i.host_name_size);
+      // Legacy viewers have no subscription handshake.
+      if ((source_id == kWebControlStream || source_id == runtime->control_data_label_) &&
+          !remote_action.i.data_only && !remote_action.i.supports_deskhub_preview &&
+          !runtime->preview_subscriptions_.Get(remote_id))
+        runtime->UpdateControllerMedia(remote_id, true, true);
       {
         std::unique_lock lock(runtime->connection_status_mutex_);
         runtime->connection_host_names_[remote_id] = host_name;
@@ -1410,28 +1411,23 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
   } else {
     if (remote_action.type == ControlType::audio_capture) {
-      if (runtime->managed_host_frontend_ && !handler->IsDirect()) {
-        if (remote_action.a) runtime->devices_.StartSpeakerCapturer();
-        return;
-      }
-      // A negotiated subscription remains authoritative if a legacy capture
-      // command arrives after it (e.g. when unmuting an inactive window).
       const auto subscription = runtime->preview_subscriptions_.Get(remote_id);
-      const bool paused = subscription ? !subscription->audio : !remote_action.a;
-      const int ret = MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(),
-                                         wire_id.size(), paused);
-      if (remote_action.a)
-        runtime->devices_.StartSpeakerCapturer();
-      else if (ret != 0)
-        // Legacy/web transports without the per-peer API retain their fallback.
-        runtime->devices_.StopSpeakerCapturer();
+      const bool enabled = subscription ? subscription->audio : remote_action.a;
+      if (!subscription) {
+        std::unique_lock lock(runtime->connection_status_mutex_);
+        if (runtime->incoming_sessions_.WantsVideo(remote_id))
+          runtime->incoming_sessions_.SetMedia(remote_id, true, enabled);
+      }
+      if (!runtime->managed_host_frontend_ || handler->IsDirect())
+        MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(), wire_id.size(), !enabled);
     }
     if (remote_action.type == ControlType::host_mute) {
       // Only an authorized controller may mute this machine's speaker. The
       // mute is reference-counted per controller in the runtime, and the
       // original speaker state restores when the last requester unmutes or
       // disconnects, so a mute can never outlive its session.
-      if (viewer || source_id != runtime->control_data_label_ || !runtime->IsAuthorizedController(remote_id)) return;
+      if (viewer || source_id != runtime->control_data_label_ || !runtime->IsAuthorizedController(remote_id) ||
+          !runtime->ControllerWantsVideo(remote_id)) return;
       runtime->ApplyHostMuteCommand(remote_id, remote_action.a);
     }
   }
@@ -1440,6 +1436,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
 InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
                                   const RemoteAction& remote_action) {
   if (!IsAuthorizedController(remote_id)) return InputOutcome::ignored;
+  const bool power = remote_action.type == ControlType::service_command &&
+      (remote_action.c.flag == ServiceCommandFlag::shutdown ||
+       remote_action.c.flag == ServiceCommandFlag::reboot);
+  if (!power && !ControllerWantsVideo(remote_id)) return InputOutcome::ignored;
   if (remote_action.type == ControlType::text_input) {
     return keyboard_.ApplyRemoteText(remote_id, remote_action.text);
   }

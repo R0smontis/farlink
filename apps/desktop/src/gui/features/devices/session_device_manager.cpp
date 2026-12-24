@@ -110,7 +110,7 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
             frame.data = reinterpret_cast<const char *>(data);
             frame.size = size;
             bool failed = false;
-            for (const auto& id : owner_.ConnectedControllers()) {
+            for (const auto& id : owner_.ConnectedControllers(GuiRuntime::Demand::audio)) {
               const int result = owner_.WithController(
                   id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
                     frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
@@ -308,7 +308,7 @@ bool SessionDeviceManager::RouteSuperScreenCapture(
     return false;
   windows->SetSuperScreenDisplay(device, mode);
   // No physical frame is needed after the final controller disconnects.
-  if (device.empty() && owner_.ConnectedControllers().empty()) return true;
+  if (device.empty() && owner_.ConnectedControllers(GuiRuntime::Demand::video).empty()) return true;
   force_keyframe_on_next_frame_.store(true, std::memory_order_release);
   if (StartScreenCapturer() != 0) return false;
   owner_.screen_capturer_is_started_ = true;
@@ -345,7 +345,7 @@ void SessionDeviceManager::UpdateSuperScreen(
   }
   SetSuperScreenTopologyOwned(status.pending || status.enabled || status.recovery_pending);
   if (super_screen_manager_.NeedsOwner()) {
-    for (const auto& id : owner_.ConnectedControllers()) {
+    for (const auto& id : owner_.ConnectedControllers(GuiRuntime::Demand::video)) {
       if (!owner_active(id)) continue;
       std::shared_lock lock(owner_.connection_status_mutex_);
       const auto& rows = owner_.incoming_sessions_.rows();
@@ -392,12 +392,6 @@ int SessionDeviceManager::InitializeScreenCapturer() {
     LOG_INFO("Local capture disabled by --no-local-capture");
     return -1;
   }
-#ifdef __APPLE__
-  if (!owner_.EnsureMacScreenRecordingPermission()) {
-    return -1;
-  }
-#endif
-
   if (!screen_capturer_) {
     screen_capturer_ =
         static_cast<ScreenCapturer *>(screen_capturer_factory_->Create());
@@ -461,7 +455,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                       .count()
                 : 0;
 
-        const auto connected_remote_ids = owner_.ConnectedControllers();
+        const auto connected_remote_ids = owner_.ConnectedControllers(GuiRuntime::Demand::video);
 
         // Capture can still deliver frames while ICE is gathering or after
         // the final controller disconnects. Do not broadcast those frames to
@@ -697,7 +691,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   ResetCaptureMetrics();
 #if defined(_WIN32) || defined(__APPLE__)
   capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
-  RefreshCaptureChroma(owner_.ConnectedControllers());
+  RefreshCaptureChroma(owner_.ConnectedControllers(GuiRuntime::Demand::video));
 #else
   SetTrueColorEnabled(owner_.config_center_->IsVideoTrueColor444());
 #endif
@@ -1201,7 +1195,13 @@ void SessionDeviceManager::UpdateInteractions() {
   // Consume before sampling so a concurrent connection change stays pending.
   const bool chroma_changed = capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
 #endif
-  auto controllers = owner_.ConnectedControllers();
+  const bool audio_needed = !owner_.unattended_host_ &&
+      !owner_.ConnectedControllers(GuiRuntime::Demand::audio).empty();
+  if (audio_needed != speaker_capture_desired_) {
+    if (audio_needed) StartSpeakerCapturer();
+    else StopSpeakerCapturer();
+  }
+  auto controllers = owner_.ConnectedControllers(GuiRuntime::Demand::video);
   if (owner_.managed_host_frontend_) {
     // The Windows service owns capture for mirrored (non-LAN) controllers.
     controllers.erase(std::remove_if(controllers.begin(), controllers.end(),
@@ -1258,11 +1258,12 @@ void SessionDeviceManager::UpdateInteractions() {
   }
 #endif
 
-  if (owner_.start_mouse_controller_ && !owner_.mouse_controller_is_started_) {
+  const bool mouse_needed = !controllers.empty() && owner_.start_mouse_controller_;
+  if (mouse_needed && !owner_.mouse_controller_is_started_) {
     if (StartMouseController() == 0) {
       owner_.mouse_controller_is_started_ = true;
     }
-  } else if (!owner_.start_mouse_controller_ &&
+  } else if (!mouse_needed &&
              owner_.mouse_controller_is_started_) {
     if (StopMouseController() == 0) owner_.mouse_controller_is_started_ = false;
   }

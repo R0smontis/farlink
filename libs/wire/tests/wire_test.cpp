@@ -156,6 +156,7 @@ int main() {
   std::strcpy(host.i.app_version, "1.5.3-2-20260928");
   std::strcpy(host.i.capture_method, "ScreenCaptureKit");
   host.i.platform = crossdesk::HostPlatform::MacOS;
+  host.i.data_only = true;
   host.i.host_name_size = std::strlen(host.i.host_name);
   host.i.display_list = display_names;
   host.i.display_num = 1;
@@ -165,7 +166,7 @@ int main() {
   host.i.bottom = bottom;
   crossdesk::RemoteAction parsed_host{};
   ok &= Expect(parsed_host.from_json(host.to_json()) &&
-                   parsed_host.i.display_num == 1 &&
+                   parsed_host.i.data_only && parsed_host.i.display_num == 1 &&
                    std::string(parsed_host.i.host_name) == "Test Mac" &&
                    std::string(parsed_host.i.app_version) == "1.5.3-2-20260928" &&
                    std::string(parsed_host.i.capture_method) == "ScreenCaptureKit" &&
@@ -180,7 +181,7 @@ int main() {
   auto advertised = crossdesk::MakeHostInformation("Host", {}, true,
                                                    "1.5.3-20260928");
   ok &= Expect(parsed_host.from_json(advertised.to_json()) &&
-                   std::string(parsed_host.i.app_version) == "1.5.3-20260928",
+                   !parsed_host.i.data_only && std::string(parsed_host.i.app_version) == "1.5.3-20260928",
                "host factory should advertise the app version");
   crossdesk::FreeRemoteAction(parsed_host);
   crossdesk::FreeRemoteAction(advertised);

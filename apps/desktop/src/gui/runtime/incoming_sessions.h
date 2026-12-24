@@ -20,7 +20,10 @@ class IncomingSessions {
     uint64_t clipboard_grant = 0;
     bool clipboard_requested = true;
     bool watch_only = false;
-    bool data_only = false;
+    // Transport admission alone is never a request to capture the desktop.
+    bool video = false;
+    bool audio = false;
+    bool data_only() const { return !video && !audio; }
   };
 
   // Zero means the same transport became ready again, not a new admission.
@@ -31,7 +34,7 @@ class IncomingSessions {
     // must keep both the ticket and any explicit clipboard opt-out intact.
     const auto ticket = ++next_;
     rows_.insert_or_assign(id, Entry{ticket, transport, Clock::now(),
-                                    std::chrono::system_clock::now(), ticket});
+                                    std::chrono::system_clock::now()});
     return ticket;
   }
   // Leave no admission available while the runtime drains the old file work.
@@ -60,11 +63,23 @@ class IncomingSessions {
     UpdateClipboardGrant(it->second);
     return true;
   }
-  bool SetDataOnly(const std::string& id, bool data_only) {
+  bool SetMedia(const std::string& id, bool video, bool audio) {
     auto it = rows_.find(id);
-    if (it == rows_.end() || it->second.data_only == data_only) return false;
-    it->second.data_only = data_only;
+    if (it == rows_.end()) return false;
+    auto& entry = it->second;
+    if (entry.video == video && entry.audio == audio) return false;
+    entry.video = video;
+    entry.audio = audio;
+    UpdateClipboardGrant(entry);
     return true;
+  }
+  bool WantsVideo(const std::string& id) const {
+    const auto it = rows_.find(id);
+    return it != rows_.end() && it->second.video;
+  }
+  bool WantsAudio(const std::string& id) const {
+    const auto it = rows_.find(id);
+    return it != rows_.end() && it->second.audio;
   }
   bool WatchOnly(const std::string& id) const {
     const auto it = rows_.find(id);
@@ -86,7 +101,7 @@ class IncomingSessions {
 
  private:
   void UpdateClipboardGrant(Entry& entry) {
-    const bool enabled = entry.clipboard_requested && !entry.watch_only;
+    const bool enabled = entry.video && entry.clipboard_requested && !entry.watch_only;
     if (enabled != (entry.clipboard_grant != 0)) entry.clipboard_grant = enabled ? ++next_ : 0;
   }
 

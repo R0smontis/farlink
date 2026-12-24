@@ -486,12 +486,14 @@ FileBrowser::FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel can
       cancel_(std::move(cancel)), allow_(std::move(allow)), pause_(std::move(pause)), worker_([this] { Run(); }) {}
 FileBrowser::~FileBrowser() { Stop(); }
 void FileBrowser::Stop() {
-  { std::lock_guard lock(mutex_); stopping_ = true; jobs_.clear();
+  { std::lock_guard lock(mutex_); stopping_ = true; jobs_.clear(); previews_.clear();
     for (const auto& [_, listing] : listings_) listing->cancelled = true;
     listings_.clear();
   }
   wake_.notify_all();
+  preview_wake_.notify_all();
   if (worker_.joinable()) worker_.join();
+  for (auto& thread : preview_workers_) if (thread.joinable()) thread.join();
 }
 void FileBrowser::Post(const std::string& peer, std::function<void()> work) {
   std::lock_guard lock(mutex_);
@@ -657,9 +659,7 @@ uint32_t FileBrowser::Thumbnails(const std::string& peer, const std::vector<std:
   Post(peer, [this, peer, id, paths, size, local] {
     Json request{{"op", "thumbnail"}, {"paths", paths}, {"size", size}};
     if (local) {
-      auto result = RenderThumbnails(peer, request, true);
-      result["op"] = "thumbnail";
-      Publish(peer, id, std::move(result));
+      QueueThumbnails(peer, id, std::move(request), true);
     } else {
       auto batch = std::make_shared<ThumbnailBatch>();
       batch->id = id;
@@ -709,7 +709,59 @@ void FileBrowser::RequestThumbnails(const std::shared_ptr<ThumbnailBatch>& batch
     RequestThumbnails(batch);
   });
 }
-FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const Json& message, bool local) {
+void FileBrowser::RunPreviews() {
+  for (;;) {
+    std::function<void()> work;
+    {
+      std::unique_lock lock(mutex_);
+      preview_wake_.wait(lock, [this] { return stopping_ || !previews_.empty(); });
+      if (stopping_) return;
+      work = std::move(previews_.front());
+      previews_.pop_front();
+    }
+    work();
+  }
+}
+
+void FileBrowser::QueueThumbnails(const std::string& peer, uint32_t id, Json message, bool local) {
+  // Only the browser thread issues replies or changes protocol state. Check
+  // the original generation both while rendering and when handing back work.
+  const auto generation = active_generation_;
+  auto finish = [this, peer, generation, id, local](Json result) {
+    if (generation != active_generation_ || !Current(peer, generation)) return;
+    if (local) {
+      result["op"] = "thumbnail";
+      Publish(peer, id, std::move(result));
+    } else if (!allow_ || allow_(peer, generation)) {
+      result["op"] = "reply";
+      result["id"] = id;
+      SendFrame(peer, std::move(result));
+    }
+  };
+  std::unique_lock lock(mutex_);
+  if (stopping_ || generations_[peer] != generation) return;
+  if (previews_.size() >= 32) {
+    lock.unlock();
+    finish(Failure("busy"));
+    return;
+  }
+  if (preview_workers_.size() < 2)
+    preview_workers_.emplace_back([this] { RunPreviews(); });
+  previews_.push_back([this, peer, generation, message = std::move(message), local, finish] {
+    if (!Current(peer, generation)) return;
+    Json result;
+    try {
+      result = RenderThumbnails(peer, message, local, generation);
+    } catch (...) {
+      result = Failure("invalid_thumbnail");
+    }
+    Post(peer, [finish, result = std::move(result)]() mutable { finish(std::move(result)); });
+  });
+  preview_wake_.notify_one();
+}
+
+FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const Json& message,
+                                                bool local, uint64_t generation) {
   const auto& paths = message.at("paths");
   const auto requested_size = message.value("size", Json(96));
   if (!paths.is_array() || paths.empty() || paths.size() > kThumbnailBatch ||
@@ -722,7 +774,7 @@ FileBrowser::Json FileBrowser::RenderThumbnails(const std::string& peer, const J
   Json items = Json::array();
   size_t bytes = 0;
   for (const auto& value : paths) {
-    if (!Current(peer, active_generation_) || (!local && allow_ && !allow_(peer))) return Failure("disconnected");
+    if (!Current(peer, generation) || (!local && allow_ && !allow_(peer, generation))) return Failure("disconnected");
     if (!value.is_string()) return Failure("invalid_path");
     const auto& text = value.get_ref<const std::string&>();
     if (text.empty() || text.size() > 4096 || text.find('\0') != std::string::npos) return Failure("invalid_path");
@@ -831,7 +883,10 @@ void FileBrowser::ListPage(const std::shared_ptr<Listing>& listing) {
       all.insert(all.end(), entries.begin(), entries.end());
       if (next.empty()) { FinishList(listing, std::move(listing->result)); return; }
       listing->cursor = next;
-      Publish(listing->peer, listing->id, {{"ok", true}, {"loading", true},
+      // Send a bounded first screen while subsequent pages are in flight.
+      // The final validated snapshot replaces it atomically.
+      if (first) Publish(listing->peer, listing->id, {{"ok", true}, {"loading", true},
+          {"path", page.at("path")}, {"parent", page.at("parent")}, {"entries", entries},
           {"loaded", all.size()}, {"total", total}});
       // Yield between pages so newer navigation and transfer work can run.
       Post(listing->peer, [this, listing] { ListPage(listing); });
@@ -870,7 +925,7 @@ void FileBrowser::CancelTransfer(const std::string& peer, uint32_t id, uint32_t 
 }
 void FileBrowser::Handle(const std::string& peer, Json message) {
   Post(peer, [this, peer, message = std::move(message)] {
-    if (allow_ && !allow_(peer)) return;
+    if (allow_ && !allow_(peer, active_generation_)) return;
     try {
       if (message.at("version") != 1 || !message.at("id").is_number_unsigned()) return;
       const auto wide_id = message.at("id").get<uint64_t>();
@@ -899,11 +954,12 @@ FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::fu
     Json entries = Json::array();
     if (value == "@roots") {
 #ifdef _WIN32
+      // Stat'ing every drive can block on disconnected network shares.
+      const DWORD drives = GetLogicalDrives();
       for (char drive = 'A'; drive <= 'Z'; ++drive) {
+        if (!(drives & (1u << (drive - 'A')))) continue;
         const std::string root = std::string(1, drive) + ":\\";
-        std::error_code ec;
-        if (fs::is_directory(PathFromUtf8(root), ec))
-          entries.push_back({{"name", root}, {"path", root}, {"directory", true}, {"size", 0}, {"modified", ""}, {"link", false}});
+        entries.push_back({{"name", root}, {"path", root}, {"directory", true}, {"size", 0}, {"modified", ""}, {"link", false}});
       }
 #else
       entries.push_back({{"name", "/"}, {"path", "/"}, {"directory", true}, {"size", 0}, {"modified", ""}, {"link", false}});
@@ -914,6 +970,8 @@ FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::fu
     std::error_code ec;
     fs::directory_iterator it(path, ec), end;
     if (ec) return Failure("directory_unavailable");
+    struct Row { bool directory; std::string folded; Json entry; };
+    std::vector<Row> rows;
     // Reuse one clock offset for every entry so equal timestamps stay equal.
     const auto file_now = fs::file_time_type::clock::now();
     const auto system_now = std::chrono::system_clock::now();
@@ -948,18 +1006,19 @@ FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::fu
       }
       Json entry{{"name", name}, {"directory", directory}, {"size", size}, {"modified", modified},
           {"modified_ms", modified_ms}, {"link", link}};
-      entries.push_back(std::move(entry));
+      auto folded = name;
+      std::transform(folded.begin(), folded.end(), folded.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+      rows.push_back({directory, std::move(folded), std::move(entry)});
     }
     if (ec) return Failure("directory_unavailable");
-    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-      if (a["directory"] != b["directory"]) return a["directory"] == true;
-      auto first = a["name"].template get<std::string>(), second = b["name"].template get<std::string>();
-      const auto lower = [](unsigned char c) { return std::tolower(c); };
-      auto folded_first = first, folded_second = second;
-      std::transform(folded_first.begin(), folded_first.end(), folded_first.begin(), lower);
-      std::transform(folded_second.begin(), folded_second.end(), folded_second.begin(), lower);
-      return folded_first == folded_second ? first < second : folded_first < folded_second;
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+      if (a.directory != b.directory) return a.directory;
+      return a.folded == b.folded ? a.entry.at("name") < b.entry.at("name") : a.folded < b.folded;
     });
+    auto& out = entries.get_ref<Json::array_t&>();
+    out.reserve(rows.size());
+    for (auto& row : rows) out.push_back(std::move(row.entry));
     return {{"ok", true}, {"path", Utf8(path)}, {"parent", Utf8(path.parent_path())},
             {"entries", std::move(entries)}, {"truncated", false}};
   } catch (...) { return Failure("directory_unavailable"); }
@@ -979,9 +1038,14 @@ FileBrowser::Json FileBrowser::DirectoryPage(const std::string& peer, const Json
     return page;
   }
   const auto generation = active_generation_;
-  auto listing = Directory(Text(message, "path"), [this, &peer, generation] {
-    return !Current(peer, generation) || (allow_ && !allow_(peer));
+  // Checking a host grant can query the active Windows desktop. Bound
+  // revocation latency without doing a desktop query for every file.
+  size_t visited = 0;
+  auto listing = Directory(Text(message, "path"), [this, &peer, generation, &visited] {
+    return !Current(peer, generation) ||
+           (visited++ % 64 == 0 && allow_ && !allow_(peer, generation));
   });
+  if (allow_ && !allow_(peer, generation)) return Failure("disconnected");
   if (!listing.value("ok", false)) return listing;
   const bool paginated = message.value("pagination", Json{}) == 1;
   const auto token = paginated ? std::to_string(next_snapshot_++) : "";
@@ -1001,7 +1065,10 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
   try {
     const auto op = Text(message, "op");
     if (op == "list") result = DirectoryPage(peer, message);
-    else if (op == "thumbnail") result = RenderThumbnails(peer, message, false);
+    else if (op == "thumbnail") {
+      QueueThumbnails(peer, message.at("id").get<uint32_t>(), message, false);
+      return;
+    }
     else if (op == "mkdir") result = CreateFolder(Text(message, "path"), Text(message, "name"));
     else if (op == "list_cancel") {
       const auto [token, _] = ParseCursor(Text(message, "cursor"));
@@ -1012,7 +1079,7 @@ void FileBrowser::Serve(const std::string& peer, const Json& message) {
       auto root = ExistingDirectory(Text(message, "destination"));
       const auto& items = message.at("items");
       const auto allowed = [this, &peer] {
-        return Current(peer, active_generation_) && (!allow_ || allow_(peer));
+        return Current(peer, active_generation_) && (!allow_ || allow_(peer, active_generation_));
       };
       if (!items.is_array() || items.empty() || items.size() > 64) throw std::runtime_error("invalid_request");
       for (const auto& item : items) {
@@ -1072,13 +1139,13 @@ void FileBrowser::Upload(const std::string& peer, const std::vector<std::string>
     };
     // Validate the entire selection before creating remote folders or sending.
     for (const auto& source : paths) {
-      if (!Current(peer, active_generation_) || (allow_ && !allow_(peer))) return;
+      if (!Current(peer, active_generation_) || (allow_ && !allow_(peer, active_generation_))) return;
       auto path = PathFromUtf8(source);
       if (!path.is_absolute() || path.filename().empty()) throw std::runtime_error("invalid_path");
       add(path, path.filename());
       if (fs::is_directory(fs::symlink_status(path))) {
         for (const auto& entry : fs::recursive_directory_iterator(path)) {
-          if (!Current(peer, active_generation_) || (allow_ && !allow_(peer))) return;
+          if (!Current(peer, active_generation_) || (allow_ && !allow_(peer, active_generation_))) return;
           add(entry.path(), entry.path().lexically_relative(path.parent_path()));
         }
       }

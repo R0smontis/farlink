@@ -85,6 +85,20 @@ int main() {
   crossdesk::IncomingSessions sessions;
   const auto admission = sessions.Connected("a", 12);
   sessions.Connected("b", 27);
+  if (sessions.WantsVideo("a") || sessions.WantsAudio("a") || sessions.ClipboardGrant("a") ||
+      sessions.FileTransferTicket("a") != admission || sessions.SetMedia("a", false, false))
+    return EXIT_FAILURE;
+  sessions.SetMedia("a", true, true);
+  sessions.SetMedia("b", true, false);
+  if (!sessions.WantsAudio("a") || sessions.WantsAudio("b") || !sessions.WantsVideo("b"))
+    return EXIT_FAILURE;
+  const auto before_pause = sessions.ClipboardGrant("a");
+  sessions.SetMedia("a", false, false);
+  if (!sessions.rows().at("a").data_only() || sessions.ClipboardGrant("a") ||
+      sessions.FileTransferTicket("a") != admission || sessions.Connected("a", 12) ||
+      sessions.WantsVideo("a") || !sessions.WantsVideo("b")) return EXIT_FAILURE;
+  sessions.SetMedia("a", true, true);
+  if (sessions.ClipboardGrant("a") == before_pause) return EXIT_FAILURE;
   const auto first = sessions.rows().at("a");
   if (!admission || admission != first.ticket) return EXIT_FAILURE;
   const auto first_grant = sessions.ClipboardGrant("a");
@@ -125,6 +139,8 @@ int main() {
   if (sessions.RetireReplaced("a", 12) || !sessions.RetireReplaced("a", 13) ||
       sessions.FileTransferTicket("a") || sessions.Find("a", first.ticket)) return EXIT_FAILURE;
   if (!sessions.Connected("a", 13)) return EXIT_FAILURE;
+  if (sessions.ClipboardGrant("a") || sessions.WantsVideo("a")) return EXIT_FAILURE;
+  sessions.SetMedia("a", true, true);
   if (sessions.SetClipboard("a", first.ticket, false) || !sessions.ClipboardGrant("a") ||
       sessions.ClipboardGrant("a") == grant) return EXIT_FAILURE;
   if (sessions.Find("a", first.ticket) || !sessions.Find("b", second)) return EXIT_FAILURE;

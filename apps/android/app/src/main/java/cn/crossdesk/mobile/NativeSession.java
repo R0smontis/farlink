@@ -79,6 +79,8 @@ final class NativeSession implements AutoCloseable {
     void setConnectionMode(String mode) { connectionMode = mode; }
     private volatile boolean connected, supportsTextInput;
     private volatile boolean watchOnly;
+    private volatile boolean dataOnly;
+    void setDataOnly() { dataOnly = true; }
     final RemotePrivacyScreen privacyScreen = new RemotePrivacyScreen();
     private int signalState;
     private volatile long signalGeneration;
@@ -398,9 +400,12 @@ final class NativeSession implements AutoCloseable {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         connected = true; main.removeCallbacks(timeout);
                         if (watchOnly) nWatchOnly(handle, true);
-                        nReady(handle,appVersion,resolutionStore.load(host,port,remote).toString().getBytes(StandardCharsets.UTF_8));
-                        audio = new AudioPlayer();
-                        nControl(handle, 2, 1);
+                        nReady(handle, appVersion, dataOnly ? null :
+                                resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8));
+                        if (!dataOnly) {
+                            audio = new AudioPlayer();
+                            nControl(handle, 2, 1);
+                        }
                         ui(() -> { listener.connected(); if(!closed){statisticsTick.run();fileTick.run();} });
                     } else if (status == 0 || status == 2) ui(() -> listener.connectionState(status));
                     else if (status == 6) ui(() -> { listener.passwordRejected(L10n.tr("远端密码错误")); close(); });

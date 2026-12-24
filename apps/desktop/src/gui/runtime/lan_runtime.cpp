@@ -210,7 +210,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
                             std::string password, bool remember_password,
                             std::string_view saved_device_id,
                             std::optional<bool> true_color,
-                            const std::string& expected_certificate) {
+                            const std::string& expected_certificate, bool data_only) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
     return;
   try {
@@ -227,6 +227,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     }
     auto props = std::make_shared<RemoteSession>();
     props->remember_password_ = remember_password || used_saved_password;
+    props->media_paused_for_file_only_ = data_only;
     props->true_color_444_ = true_color ? *true_color : config_center_->IsVideoTrueColor444();
     if (lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());
@@ -328,14 +329,22 @@ int GuiRuntime::SendControllerDataUnreliable(const std::string& id,
                                       wire.size());
   });
 }
-std::vector<std::string> GuiRuntime::ConnectedControllers() {
+bool GuiRuntime::ControllerWantsVideo(const std::string& id) {
+  std::shared_lock lock(connection_status_mutex_);
+  return incoming_sessions_.WantsVideo(id);
+}
+std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand) {
   if (!IncomingAssistanceAllowed()) return {};
   std::vector<std::string> ids;
   {
     std::shared_lock lock(connection_status_mutex_);
     ids.reserve(connection_status_.size());
-    for (const auto& [id, status] : connection_status_)
-      if (status == MiniRtcConnectionStatus::MiniRtcConnectionConnected) ids.push_back(id);
+    for (const auto& [id, status] : connection_status_) {
+      if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) continue;
+      if (demand == Demand::video && !incoming_sessions_.WantsVideo(id)) continue;
+      if (demand == Demand::audio && !incoming_sessions_.WantsAudio(id)) continue;
+      ids.push_back(id);
+    }
   }
   std::erase_if(ids, [this](const auto& id) { return !TrustedControllerAllowed(id); });
   return ids;

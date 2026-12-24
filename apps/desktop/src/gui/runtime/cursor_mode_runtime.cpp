@@ -49,7 +49,8 @@ void GuiRuntime::HandleCursorModes() {
   {
     std::shared_lock lock(connection_status_mutex_);
     for (const auto& [remote_id, status] : connection_status_) {
-      if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) continue;
+      if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected ||
+          !incoming_sessions_.WantsVideo(remote_id)) continue;
       // Mirrored IDs use the service's capture pipeline. They cannot negotiate
       // this frontend's LAN capture and must not pin it to separate mode.
       if (managed_host_frontend_ && remote_id.rfind("lan/", 0) != 0) continue;

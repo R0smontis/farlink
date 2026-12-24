@@ -19,6 +19,7 @@ class _FileClient implements FarlinkFileTransferClient {
   int generation = 1;
   int nextId = 1;
   int openCalls = 0;
+  String? openError;
   final listings = <({int id, String path, bool local})>[];
   final events = <FarlinkFileBrowserEvent>[];
   final sent = <String>[];
@@ -32,8 +33,9 @@ class _FileClient implements FarlinkFileTransferClient {
 
   @override
   void open() {
-    authorized = true;
     openCalls++;
+    if (openError != null) throw FarlinkFileTransferException(openError!);
+    authorized = true;
   }
 
   @override
@@ -101,6 +103,7 @@ class _ThumbnailClient extends _FileClient
   @override
   int? thumbnails(List<String> paths, {required bool local, int size = 96}) {
     final id = nextId++;
+    expect(size, 96);
     thumbnailRequests.add((id: id, paths: List.of(paths), local: local));
     return id;
   }
@@ -458,18 +461,18 @@ void main() {
     ]);
     await tester.pump(const Duration(milliseconds: 250));
 
-    // One batch in flight at a time (up to 32 per batch), preloading the whole
+    // Two bounded batches in flight, preloading the whole
     // directory automatically with visible rows prioritized first.
     Future<void> serve(int from) async {
       for (var served = from; served < client.thumbnailRequests.length; served++) {
-        expect(client.thumbnailRequests, hasLength(served + 1));
+        expect(client.thumbnailRequests.length - served, inInclusiveRange(1, 2));
         expect(client.thumbnailRequests[served].paths.length, inInclusiveRange(1, 32));
         client.reply(client.thumbnailRequests[served].id);
         await tester.pump(const Duration(milliseconds: 250));
       }
     }
 
-    expect(client.thumbnailRequests, hasLength(1));
+    expect(client.thumbnailRequests, hasLength(2));
     await serve(0);
     List<String> asked() => [for (final r in client.thumbnailRequests) ...r.paths];
     final all = asked();
@@ -628,10 +631,46 @@ void main() {
       for (var i = 0; i < 40; i++) _file('p$i.png'),
     ]);
     await tester.pump(const Duration(milliseconds: 250));
-    client.reply(client.thumbnailRequests.single.id, ok: false);
+    for (final batch in client.thumbnailRequests) {
+      client.reply(batch.id, ok: false);
+    }
     await tester.pump(const Duration(milliseconds: 250));
     await tester.pump(const Duration(milliseconds: 250));
-    expect(client.thumbnailRequests, hasLength(1));
+    expect(client.thumbnailRequests, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('File window waits for admission without retrying a permission denial', (tester) async {
+    final client = _FileClient()..openError = 'session_pending';
+    await _pumpDialog(tester, client);
+    expect(find.textContaining('允许本次连接'), findsNothing);
+    expect(client.listings, isEmpty);
+    client.openError = null;
+    await tester.pump(const Duration(milliseconds: 55));
+    expect(client.openCalls, 2);
+    expect(client.listings, isNotEmpty);
+    await tester.pumpWidget(const SizedBox());
+    final denied = _FileClient()..openError = 'session_not_allowed';
+    await _pumpDialog(tester, denied);
+    await tester.pump(const Duration(seconds: 2));
+    expect(denied.openCalls, 1);
+    expect(denied.listings, isEmpty);
+    expect(find.textContaining('未获得文件传输权限'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('The first listing page is visible while the final result is pending', (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    final id = client.listings.first.id;
+    client.events.add(FarlinkFileBrowserEvent(id: id, result: {
+      'loading': true, 'path': '/files', 'entries': [_file('first.jpg')],
+    }));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(find.text('first.jpg'), findsOneWidget);
+    client.directory(id, '/files', [_file('first.jpg'), _file('last.jpg')]);
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(find.text('last.jpg'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 

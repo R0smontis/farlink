@@ -113,8 +113,8 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
           for (const auto& info : BrowserTransfers(remote))
             if (!info.receiving && info.file_id == id) return CancelSend(id);
           return false;
-        }, [this](const auto& remote) {
-          return BrowserConnection(remote, browser_.WorkerGeneration()).events != nullptr;
+        }, [this](const auto& remote, uint64_t generation) {
+          return BrowserConnection(remote, generation).events != nullptr;
         }, [this](const auto& remote, uint32_t id, bool paused) {
           const auto peer = BrowserConnection(remote, browser_.WorkerGeneration());
           return peer.events && peer.host_ticket && PauseSend(remote, id, paused, true);

@@ -596,60 +596,11 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   session_display_slot_ = -1;
   native_output_logged_ = false;
 
-  if (@available(macOS 10.15, *)) {
-    bool has_permission = CGPreflightScreenCaptureAccess();
-    if (!has_permission) {
-      LOG_ERROR("Screen recording permission not granted");
-      return -1;
-    }
-  }
-
-  // Initialization may precede a connection. Use online display IDs while
-  // locked or asleep so a stalled SCK prefetch cannot delay Start's wake.
-  const auto main_display = CGMainDisplayID();
+  // Register stream slots from geometry alone. SCK enumeration and the
+  // recording permission check belong to Start, after an explicit video
+  // subscription. LAN file browsing can run without screen access.
   lock_monitor_.Poll();
-  SCShareableContent* content = nil;
-  if (!lock_monitor_.IsLocked() && main_display && !CGDisplayIsAsleep(main_display)) {
-    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-    __block SCShareableContent* result = nil;
-    __block NSError* capture_error = nil;
-    [SCShareableContent getShareableContentWithCompletionHandler:
-        ^(SCShareableContent* value, NSError* error) {
-          result = value;
-          capture_error = error;
-          dispatch_semaphore_signal(sema);
-        }];
-    if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0) {
-      if (CaptureWasDeniedOrStopped(capture_error)) return -1;
-      if (capture_error) LOG_WARN("SCK prefetch failed: {}", NSErrorToString(capture_error));
-      else content = result;
-    }
-  }
-
-  // Seed the retry cache with the startup enumeration while it is fresh.
-  // Startup enumerations complete in ~100ms on an idle process; session-time
-  // enumerations can take seconds, so a session starting shortly after launch
-  // should never pay for another one. The same revision keying and validity
-  // window apply, so privacy cover changes and expiry force re-enumeration
-  // exactly as they do for capture-time seeding.
-  if (content.displays.count) {
-    std::lock_guard<std::mutex> lock(lock_);
-    cached_content_ = content;
-    cached_content_revision_ = GetMacPrivacyCaptureState().revision;
-    cached_content_time_ = Clock::now();
-  }
-
-  std::vector<CGDirectDisplayID> display_ids;
-  display_ids.reserve(content.displays.count);
-  for (SCDisplay *display in content.displays) display_ids.push_back(display.displayID);
-
-  if (display_ids.empty()) {
-    // Sleeping displays can disappear from ScreenCaptureKit before a peer
-    // negotiates its streams. CoreGraphics can still enumerate online outputs.
-    display_ids = GetOnlineCaptureDisplays();
-    LOG_WARN("ScreenCaptureKit display enumeration unavailable; found {} online displays",
-             display_ids.size());
-  }
+  const auto display_ids = GetOnlineCaptureDisplays();
   if (display_ids.empty()) {
     // Reserve Display1 even when WindowServer exposes no physical display.
     // The first successful refresh binds this slot to its real ID and bounds.
@@ -769,7 +720,9 @@ bool ScreenCapturerSckImpl::BindSessionDisplay(uint32_t id, std::string& key) {
       CGDisplayModelNumber(id) != mac_virtual_display_policy::kFarlinkProductID) return false;
   const auto bounds = CGDisplayBounds(id);
   if (CGRectIsEmpty(bounds)) return false;
-  DisplayInfo info(reinterpret_cast<void*>(uintptr_t(id)), GetDisplayName(id), false,
+  auto name = GetDisplayName(id);
+  if (name.empty()) name = "Farlink Virtual Display";
+  DisplayInfo info(reinterpret_cast<void*>(uintptr_t(id)), name, false,
       int(CGRectGetMinX(bounds)), int(CGRectGetMinY(bounds)),
       int(CGRectGetMaxX(bounds)), int(CGRectGetMaxY(bounds)));
   CGDirectDisplayID resolved = 0;

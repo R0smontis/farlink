@@ -44,6 +44,10 @@ void GuiRuntime::SetControllerPrivacySupport(const std::string& remote_id,
     return;
   }
 
+  if (!incoming_sessions_.WantsVideo(remote_id)) {
+    privacy_sessions_.RememberSupport(remote_id, supported);
+    return;
+  }
   const bool automatic_enable =
       privacy_sessions_.SetSupported(remote_id, supported);
   ApplyPrivacyAdmission(automatic_enable &&

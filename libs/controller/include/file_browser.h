@@ -23,7 +23,8 @@
 
 namespace crossdesk {
 
-// Filesystem work is serialized off the UI and RTC threads. The adapter owns
+// Directory and protocol work stays serial. Separate workers handle slow
+// system thumbnail providers off the UI and RTC threads. The adapter owns
 // connection authorization and the existing reliable file transfer engine.
 class FileBrowser {
  public:
@@ -34,7 +35,7 @@ class FileBrowser {
   using Pause = std::function<bool(const std::string&, uint32_t, bool)>;
   using Cancel = std::function<bool(const std::string&, uint32_t)>;
   struct Event { uint32_t id; Json result; };
-  using Allow = std::function<bool(const std::string&)>;
+  using Allow = std::function<bool(const std::string&, uint64_t)>;
   FileBrowser(Send send, Enqueue enqueue, Reserve reserve, Cancel cancel = {},
               Allow allow = {}, Pause pause = {});
   ~FileBrowser();
@@ -105,7 +106,10 @@ class FileBrowser {
   void ReleaseList(const std::string& peer, const std::string& cursor);
   Json DirectoryPage(const std::string& peer, const Json& message);
   void RequestThumbnails(const std::shared_ptr<ThumbnailBatch>& batch);
-  Json RenderThumbnails(const std::string& peer, const Json& message, bool local);
+  void QueueThumbnails(const std::string& peer, uint32_t id, Json message, bool local);
+  void RunPreviews();
+  Json RenderThumbnails(const std::string& peer, const Json& message, bool local,
+                        uint64_t generation);
   void Upload(const std::string& peer, const std::vector<std::string>& paths,
               const std::string& destination, bool notify_peer = false,
               const std::string& transfer_id = {});
@@ -134,6 +138,9 @@ class FileBrowser {
   std::string active_peer_;
   uint64_t active_generation_ = 0;
   std::atomic<uint32_t> next_id_{1};
+  std::condition_variable preview_wake_;
+  std::deque<std::function<void()>> previews_;
+  std::vector<std::thread> preview_workers_;
   std::thread worker_;
 };
 

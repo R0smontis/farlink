@@ -530,8 +530,11 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
               runtime->control_data_label_.c_str());
         }
         {
+          const bool data_only = props->media_paused_for_file_only_.load();
           const auto msg = runtime->BuildHostInformation(true,
-              runtime->config_center_->GetRemoteDisplayPreferences(props->device_preference_key_));
+              data_only ? std::vector<DisplayResolutionPreference>{} :
+                  runtime->config_center_->GetRemoteDisplayPreferences(props->device_preference_key_),
+              false, nullptr, data_only);
           const int ret =
               MiniRtcSendReliableDataFrame(props->peer_, msg.data(), msg.size(),
                                     runtime->control_data_label_.c_str());
@@ -738,11 +741,6 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // ICE can report readiness again on the same transport. The viewer
         // still owns its acknowledged Main10, quality and pause requests.
         if (new_ticket) runtime->preview_subscriptions_.Remove(remote_id);
-        // Local privacy requires explicit desktop capability. Host info may
-        // arrive before Connected; consume that saved capability here.
-        const bool automatic_enable = runtime->privacy_sessions_.Connected(
-            remote_id, runtime->config_center_->IsEnablePrivacyScreen());
-        runtime->ApplyPrivacyAdmission(automatic_enable);
       } else {
         runtime->incoming_sessions_.Remove(remote_id);
 #ifdef _WIN32
@@ -769,42 +767,63 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       if (!runtime->managed_host_frontend_ || handler->IsDirect())
         runtime->AnnounceHostCapabilities(remote_id);
 
-#if defined(__APPLE__) || defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
-      // Windows' service has no user desktop. Its interactive frontend sends
-      // the user's picture through the same per-controller IPC route as input.
-      if (new_ticket && !runtime->unattended_host_) {
-        std::weak_ptr<PeerEventHandler> events = runtime->ControllerEvents(remote_id);
-        wallpaper_preview::Request([events, remote_id, new_ticket](const auto& image) {
-          auto owner = events.lock();
-          if (!owner) return;
-          auto active = owner->EnterCallback();
-          if (!active) return;
-          auto& runtime = owner->owner_;
-          if (!runtime.IsAuthorizedController(remote_id)) return;
-          const auto frames = wallpaper_preview::ChunkMessages(image);
-          if (frames.empty()) return;
-          {
-            std::shared_lock lock(runtime.connection_status_mutex_);
-            if (!runtime.incoming_sessions_.Find(remote_id, new_ticket)) return;
-          }
-          for (const auto& frame : frames) {
-            if (runtime.SendControllerData(remote_id, frame.data(), frame.size(),
-                                           kControlStream) != 0) {
-              break;
-            }
-          }
-
-        });
-      }
-#endif
-
+      if (PrivacySessionPolicy::IsWebController(remote_id))
+        runtime->UpdateControllerMedia(remote_id, true, true);
       runtime->is_server_mode_ = true;
-      runtime->devices_.StartSpeakerCapturer();
       runtime->remote_client_id_ = remote_id;
       if (!runtime->managed_host_frontend_ || handler->IsDirect())
         runtime->start_mouse_controller_ = true;
     }
   }
+}
+
+void GuiRuntime::UpdateControllerMedia(const std::string& remote_id, bool video, bool audio) {
+  uint64_t ticket = 0;
+  {
+    std::unique_lock lock(connection_status_mutex_);
+    const bool was_viewing = incoming_sessions_.WantsVideo(remote_id);
+    if (!incoming_sessions_.SetMedia(remote_id, video, audio)) return;
+    incoming_controllers_changed_ = true;
+    if (video == was_viewing) return;
+    if (!video) {
+      cursor_modes_.RemoveController(remote_id);
+#ifdef _WIN32
+      trackpad::Release(remote_id);
+#endif
+      privacy_sessions_.Disconnected(remote_id);
+      ApplyPrivacyAdmission(false);
+      return;
+    }
+    const bool automatic = privacy_sessions_.Connected(
+        remote_id, config_center_->IsEnablePrivacyScreen());
+    ApplyPrivacyAdmission(automatic);
+    ticket = incoming_sessions_.rows().at(remote_id).ticket;
+  }
+
+  // Wallpaper fallback can capture the wallpaper window on macOS. Delay
+  // the request itself until a video subscriber is actually present.
+#if defined(__APPLE__) || defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+  if (unattended_host_) return;
+  std::weak_ptr<PeerEventHandler> events = ControllerEvents(remote_id);
+  wallpaper_preview::Request([this, events, remote_id, ticket](const auto& image) {
+    auto owner = events.lock();
+    if (!owner) return;
+    auto active = owner->EnterCallback();
+    if (!active) return;
+    if (!IsAuthorizedController(remote_id)) return;
+    const auto frames = wallpaper_preview::ChunkMessages(image);
+    if (frames.empty()) return;
+    {
+      std::shared_lock lock(connection_status_mutex_);
+      if (!incoming_sessions_.Find(remote_id, ticket) || !incoming_sessions_.WantsVideo(remote_id)) return;
+    }
+    for (const auto& frame : frames) {
+      if (SendControllerData(remote_id, frame.data(), frame.size(), kControlStream) != 0) break;
+    }
+  });
+#else
+  (void)ticket;
+#endif
 }
 
 void PeerEventHandler::OnNetStatusReport(
@@ -929,7 +948,7 @@ void PeerEventHandler::OnNetStatusReport(
 }
 std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     const std::vector<DisplayResolutionPreference>& preferences,
-    bool direct_controller, const std::vector<DisplayResolutionInfo>* resolutions) {
+    bool direct_controller, const std::vector<DisplayResolutionInfo>* resolutions, bool data_only) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
   std::snprintf(action.i.capture_method, sizeof(action.i.capture_method), "%s",
@@ -974,6 +993,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_video_codec_status = true;
   action.i.supports_text_input = devices_.SupportsTextInput();
   action.i.supports_deskhub_preview = true;
+  action.i.data_only = data_only;
   action.i.supports_deskhub_resolution = true;
   action.i.supports_deskhub_fps15 = true;
   action.i.supports_deskhub_bandwidth = true;

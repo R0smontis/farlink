@@ -710,6 +710,7 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
 
 uint64_t GuiRuntime::HostClipboardGrant(const std::string& id) {
   std::shared_lock lock(connection_status_mutex_);
+  if (!incoming_sessions_.WantsVideo(id)) return 0;
   if (!per_session_clipboard_) return incoming_sessions_.WatchOnly(id) ? 0 : 1;
   return incoming_sessions_.ClipboardGrant(id);
 }

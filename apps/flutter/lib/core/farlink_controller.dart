@@ -2157,28 +2157,32 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final lanPort = device.preferredLanAddress.isNotEmpty
         ? device.preferredLanPort
         : device.lanPort;
-    String? remoteId;
-    if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
-      remoteId = ffi.connectLan(
-        address: lanAddr,
-        port: lanPort > 0 ? lanPort : 9095,
-        password: password,
-        rememberPassword: rememberPassword,
-        savedDeviceId: device.lanDeviceId,
-        viewOnly: false,
-      );
-    } else {
-      final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
-      final rc = ffi.connect(
-        remoteId: cleaned,
-        password: password,
-        rememberPassword: rememberPassword,
-        viewOnly: false,
-      );
-      if (rc == 0) remoteId = cleaned;
-    }
-    if (remoteId != null) setSessionMediaPaused(remoteId, true);
-    return remoteId;
+    final direct = (device.lan || preferDirect) && lanAddr.isNotEmpty;
+    return _connectData(
+      ffi,
+      direct ? device.lanDeviceId : device.id.replaceAll(RegExp(r'\s+'), ''),
+      password: password,
+      remember: rememberPassword,
+      address: direct ? lanAddr : '',
+      port: lanPort > 0 ? lanPort : 52888,
+    );
+  }
+
+  String? _connectData(
+    FarlinkCoreFfi ffi,
+    String id, {
+    required String password,
+    required bool remember,
+    String address = '',
+    int port = 0,
+  }) {
+    final response = ffi.sessionTool(id, {
+      'op': 'connect_data',
+      'password': password,
+      'remember': remember,
+      if (address.isNotEmpty) ...{'address': address, 'port': port},
+    });
+    return response?['ok'] == true ? response!['remote_id'] as String : null;
   }
 
   RemoteSessionState? _sessionById(String remoteId) =>
@@ -2247,14 +2251,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         ffi.disconnect(activeId);
         _toolConnections.remove(activeId);
         final cleaned = device.id.replaceAll(RegExp(r'\s+'), '');
-        if (ffi.connect(
-              remoteId: cleaned,
-              password: password,
-              rememberPassword: rememberPassword,
-              viewOnly: false,
-            ) ==
-            0) {
-          setSessionMediaPaused(cleaned, true);
+        if (_connectData(ffi, cleaned, password: password, remember: rememberPassword) != null) {
           activeId = cleaned;
           _toolConnections[activeId] = 1;
           connected = await _awaitSessionConnected(activeId);
@@ -3035,12 +3032,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     final ffi = _ffi;
     if (ffi == null) return;
-    final existingRemoteId = state.activeSessionId == device.id
-        ? device.id
-        : state.snapshot.sessions
-              .where((s) => s.remoteId == device.id && s.isConnected)
-              .map((s) => s.remoteId)
-              .firstOrNull;
+    final existing = sessionForDevice(device);
+    if (existing != null && !existing.isFailed &&
+        (existing.watchOnly || existing.viewOnlyLocked)) {
+      emitToast('仅观看连接不能传输文件', isError: true);
+      return;
+    }
+    final existingRemoteId = existing != null && !existing.isFailed
+        ? existing.remoteId
+        : null;
     String targetId = existingRemoteId ?? '';
     if (targetId.isEmpty) {
       final opened = _openDataConnection(

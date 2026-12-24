@@ -53,7 +53,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
   auto props = runtime->FindRemoteSession(remote_id);
   if (!props || props->peer_events_.get() != handler) return;
 
-  if (props->connection_established_) {
+  if (props->connection_established_ && !props->media_paused_for_file_only_) {
     const auto timing_now = VideoLatencyFrame::Clock::now();
     // Pair the clocks before preview conversion so its cost is included.
     const auto local_now_us = MiniRtcGetSystemTimeMicros(
@@ -389,7 +389,7 @@ void PeerEventHandler::OnReceiveAudioBuffer(
       runtime->FindRemoteSession(handler->ConnectionKey(user_id, user_id_size));
   if (!session || session->peer_events_.get() != handler || session->closing_ ||
       session->connection_status_ != MiniRtcConnectionConnected ||
-      !session->audio_capture_button_pressed_.load()) return;
+      session->media_paused_for_file_only_ || !session->audio_capture_button_pressed_.load()) return;
   runtime->audio_buffer_fresh_ = true;
 
   runtime->devices_.PushAudio(session->remote_id_, data, size);

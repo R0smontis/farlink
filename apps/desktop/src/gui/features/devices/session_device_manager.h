@@ -241,7 +241,7 @@ private:
   std::atomic<bool> cursor_capture_dirty_{true};
   std::atomic<bool> cursor_capture_requested_{false};
   SpeakerCaptureController speaker_capture_;
-  bool speaker_capture_desired_ = false;
+  std::atomic<bool> speaker_capture_desired_{false};
   DeviceControllerFactory *device_controller_factory_ = nullptr;
   MouseController *mouse_controller_ = nullptr;
   RemoteMouseButtons remote_mouse_buttons_;

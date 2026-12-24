@@ -243,6 +243,7 @@ struct HostInfo {
   bool supports_video_codec_status;
   bool supports_text_input;
   bool supports_deskhub_preview;
+  bool data_only;
   bool supports_deskhub_resolution;
   bool supports_deskhub_fps15;
   bool supports_deskhub_bandwidth;

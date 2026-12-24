@@ -30,7 +30,7 @@ constexpr auto kSessionVirtualCreateTimeout = std::chrono::seconds(30);
 // Windows retires the output after the helper has closed its device.
 constexpr auto kSessionVirtualReleaseTimeout = std::chrono::seconds(15);
 #elif defined(__APPLE__)
-constexpr auto kSessionVirtualCreateTimeout = std::chrono::seconds(3);
+constexpr auto kSessionVirtualCreateTimeout = std::chrono::seconds(8);
 constexpr auto kSessionVirtualReleaseTimeout = std::chrono::seconds(3);
 #endif
 } // namespace
@@ -85,7 +85,12 @@ bool GuiRuntime::SessionVirtualControllerActive(const PendingSessionVirtualDispl
   if (stopping_ || host_blocked ||
       !source || !source->IsActive() || !source->DataAllowed() ||
       (managed_host_frontend_ && !source->IsDirect()) ||
-      source != ControllerEvents(request.remote_id) || !IsAuthorizedController(request.remote_id)) return false;
+      source != ControllerEvents(request.remote_id) || !IsAuthorizedController(request.remote_id) ||
+      !ControllerWantsVideo(request.remote_id)) return false;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    if (incoming_sessions_.WatchOnly(request.remote_id)) return false;
+  }
   std::lock_guard lock(display_resolution_commands_mutex_);
   const auto startup = initial_display_resolutions_.find(request.remote_id);
   return startup != initial_display_resolutions_.end() && startup->second.generation == request.generation &&
@@ -208,7 +213,7 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   // same signed device on an admitted interactive connection, never a probe.
   if (!shutdown && std::any_of(session_virtual_leases_.begin(), session_virtual_leases_.end(),
                                [](const auto& l) { return l.detached && !l.releasing; })) {
-    for (const auto& id : ConnectedControllers()) {
+    for (const auto& id : ConnectedControllers(Demand::video)) {
       const auto subscription = preview_subscriptions_.Get(id);
       if (!subscription || subscription->fps != 60) continue;
       {
@@ -321,9 +326,9 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
           lease.pending.reset();
         }
         lease.next_probe = now + 2s;
-#ifdef _WIN32
+        // The Mac may have temporarily made this the only active output.
+        // Retry once another desktop is available, just as on Windows.
         devices_.ReleaseSessionVirtualDisplay(lease.native_id);
-#endif
       }
       ++it;
       continue;
@@ -454,7 +459,7 @@ void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
   // failed restoration only while idle, without disrupting an active session.
   if (!disconnected && !force &&
       (now < next_display_resolution_restore_ ||
-       !ConnectedControllers().empty()))
+       !ConnectedControllers(Demand::video).empty()))
     return;
   next_display_resolution_restore_ = now + 2000;
   std::lock_guard lock(native_display_resolution_mutex);
@@ -506,7 +511,7 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     };
     // Connected and metadata callbacks can interleave with this tick. Keep
     // early preferences pending until admission has actually been committed.
-    if (!active()) continue;
+    if (!active() || !ControllerWantsVideo(id)) continue;
     for (const auto &preference : startup.state.preferences) {
       RestoreHostDisplayResolutions();
       if (!active()) break;
@@ -586,7 +591,7 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   if (!display_poll_.valid()) {
     if (now < next_display_resolution_poll_) return;
     next_display_resolution_poll_ = now + 2000;
-    if (ConnectedControllers().empty()) return;
+    if (ConnectedControllers(Demand::video).empty()) return;
     display_poll_epoch_ = display_resolution_epoch_.load();
     display_poll_ = std::async(std::launch::async, [displays = devices_.display_info_list()] {
       std::lock_guard lock(native_display_resolution_mutex);
@@ -602,12 +607,12 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     next_display_resolution_poll_ = 0;
     return;
   }
-  const auto controllers = ConnectedControllers();
+  const auto controllers = ConnectedControllers(Demand::video);
   if (controllers.empty()) return;
 #else
   if (now < next_display_resolution_poll_) return;
   next_display_resolution_poll_ = now + 2000;
-  const auto controllers = ConnectedControllers();
+  const auto controllers = ConnectedControllers(Demand::video);
   if (controllers.empty()) return;
   auto current = QueryHostDisplayResolutions();
 #endif

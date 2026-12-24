@@ -113,7 +113,7 @@ class GuiRuntime : protected gui_detail::GuiState {
                   std::string password, bool remember_password = false,
                   std::string_view saved_device_id = {},
                   std::optional<bool> true_color = std::nullopt,
-                  const std::string& expected_certificate = {});
+                  const std::string& expected_certificate = {}, bool data_only = false);
   int WithController(
       const std::string& id,
       const std::function<int(MiniRtcPeerPtr*, const std::string&)>& operation,
@@ -126,7 +126,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   int SendControllerDataUnreliable(const std::string& id, const char* data,
                                    size_t size, const char* label);
   std::shared_ptr<PeerEventHandler> ControllerEvents(const std::string& id);
-  std::vector<std::string> ConnectedControllers();
+  enum class Demand { any, video, audio };
+  std::vector<std::string> ConnectedControllers(Demand demand = Demand::any);
+  bool ControllerWantsVideo(const std::string& id);
+  void UpdateControllerMedia(const std::string& id, bool video, bool audio);
   bool per_session_clipboard_ = false;
   uint64_t HostClipboardGrant(const std::string& id);
   bool IncomingAssistanceAllowed() const;
@@ -654,7 +657,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::string BuildHostInformation(bool advertise_trust = false,
       const std::vector<DisplayResolutionPreference>& preferences = {},
       bool direct_controller = false,
-      const std::vector<DisplayResolutionInfo>* resolutions = nullptr);
+      const std::vector<DisplayResolutionInfo>* resolutions = nullptr, bool data_only = false);
   void AnnounceHostCapabilities(const std::string& id);
   bool ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
                             shell_drag::Point& point);
