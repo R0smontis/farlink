@@ -1,6 +1,10 @@
 /*
  * Real-hardware smoke test for the macOS virtual display RAII wrapper.
  *
+ * On systems with unreliable object teardown, run with --session to check
+ * the actual park/resume cycle with one display. The original unguarded
+ * lifetime test remains available via --raw-teardown.
+ *
  * This test exercises the create-verify-reconfigure-destroy lifecycle
  * against the live WindowServer. It is intended to be run manually on a
  * real macOS host, NOT in CI.
@@ -81,7 +85,7 @@ void DrainRunloop(int iterations) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   @autoreleasepool {
     std::printf("=== mac_virtual_display smoke test ===\n");
 
@@ -98,6 +102,36 @@ int main() {
     std::printf("[0] teardown reliable: %s\n",
                 teardown_reliable ? "yes (pre-macOS-27)" :
                                     "NO — macOS 27.x defect, displays leak");
+    if (!teardown_reliable && (argc != 2 || std::strcmp(argv[1], "--raw-teardown") != 0)) {
+      if (!crossdesk::MacVirtualDisplay::CanToggleSessionOutput() || !CGMainDisplayID()) {
+        std::fprintf(stderr, "Session display requires a physical desktop and output toggling\n");
+        return 1;
+      }
+      const auto before = SnapshotActiveDisplays();
+      crossdesk::MacVirtualDisplay vd;
+      std::string error;
+      if (!vd.Create({}, &error)) {
+        std::fprintf(stderr, "Cannot create display: %s\n", error.c_str());
+        return 1;
+      }
+      const auto id = vd.display_id();
+      for (int cycle = 0; cycle < 2; ++cycle) {
+        DrainRunloop(20);
+        auto expected = before;
+        expected.insert(id);
+        CHECK(SnapshotActiveDisplays() == expected, "extra display online");
+        CHECK(!CGDisplayIsInMirrorSet(id), "desktop extended");
+        CHECK(vd.SetSessionOutputEnabled(false), "park virtual display");
+        DrainRunloop(20);
+        CHECK(!CGDisplayIsOnline(id) && SnapshotActiveDisplays() == before, "original desktop restored");
+        if (failures || cycle == 1) break;
+        CHECK(vd.SetSessionOutputEnabled(true), "resume owned virtual display");
+      }
+      vd.Destroy();
+      DrainRunloop(20);
+      CHECK(SnapshotActiveDisplays() == before, "release left no desktop");
+      return failures ? 1 : 0;
+    }
     if (!teardown_reliable) {
       std::printf(
           "    WARNING: this test will create displays that persist after\n"

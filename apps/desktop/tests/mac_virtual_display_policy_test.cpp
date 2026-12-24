@@ -340,6 +340,12 @@ void TestLifecycleNoDoubleCreate() {
 }  // namespace
 
 int main() {
+  using crossdesk::mac_virtual_display_policy::SessionOutputSupported;
+  static_assert(SessionOutputSupported("", true, false, true));
+  static_assert(SessionOutputSupported("", true, true, false));
+  static_assert(!SessionOutputSupported("", true, false, false));
+  static_assert(!SessionOutputSupported("0", true, true, true));
+  static_assert(!SessionOutputSupported("1", false, true, true));
   TestAlignEvenDown();
   TestClampSpecEnvelop();
   TestClampSpecEvenAlignment();

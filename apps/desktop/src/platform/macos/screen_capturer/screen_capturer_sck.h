@@ -133,7 +133,10 @@ class ScreenCapturerSck : public ScreenCapturer {
   bool virtual_display_enabled_ = false;
   MacVirtualDisplaySpec virtual_display_spec_;
   MacVirtualDisplayProvisioner virtual_display_;
+  // Keep the CG handle alive while its output is offline on systems
+  // where releasing the object alone may leak a desktop.
   MacVirtualDisplayProvisioner session_virtual_display_;
+  bool session_output_parked_ = false;
 };
 }  // namespace crossdesk
 #endif

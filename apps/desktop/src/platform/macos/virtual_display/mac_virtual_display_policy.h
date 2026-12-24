@@ -31,6 +31,13 @@ namespace mac_virtual_display_policy {
 inline constexpr uint32_t kFarlinkVendorID = 0x4652;
 inline constexpr uint32_t kFarlinkProductID = 0x4C4B;
 
+inline constexpr bool SessionOutputSupported(std::string_view setting, bool runtime,
+                                              bool teardown, bool can_toggle) {
+  // Retain the explicit diagnostic override for OS testing. In normal use
+  // require either object teardown or a way to deactivate the owned output.
+  return setting != "0" && runtime && (teardown || can_toggle || setting == "1");
+}
+
 // Hard envelope supported by CGVirtualDisplay. The lower bound reflects the
 // smallest size WindowServer accepts without complaint (smaller requests get
 // clamped or rejected). The upper bound matches 5K Retina at 2x backing —

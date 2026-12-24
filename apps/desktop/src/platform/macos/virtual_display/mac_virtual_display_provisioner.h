@@ -69,6 +69,9 @@ class MacVirtualDisplayProvisioner {
   // should generally NOT call this in response to session-end events;
   // prefer to keep the display alive for the process lifetime.
   void Release();
+  bool SetSessionOutputEnabled(bool enabled) {
+    return display_.SetSessionOutputEnabled(enabled);
+  }
 
   bool active() const { return display_.active(); }
   uint32_t display_id() const { return display_.display_id(); }

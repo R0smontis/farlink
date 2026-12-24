@@ -145,16 +145,16 @@ bool ScreenCapturerSck::SessionVirtualSupported() {
   static const bool supported = [] {
     const char* setting = std::getenv("FARLINK_SESSION_VIRTUAL_DISPLAY");
     const std::string_view override_value = setting ? setting : "";
-    // Explicit opt-in permits testing releases with unreliable teardown.
-    return override_value != "0" && MacVirtualDisplay::IsRuntimeSupported() &&
-           (override_value == "1" || MacVirtualDisplay::TeardownReliable());
+    return mac_virtual_display_policy::SessionOutputSupported(
+        override_value, MacVirtualDisplay::IsRuntimeSupported(),
+        MacVirtualDisplay::TeardownReliable(), MacVirtualDisplay::CanToggleSessionOutput());
   }();
   return supported;
 }
 
 uint32_t ScreenCapturerSck::CreateSessionVirtualDisplay() {
   if (!SessionVirtualSupported() || !screen_capturer_sck_impl_ || virtual_display_.active() ||
-      session_virtual_display_.active() || !CGPreflightScreenCaptureAccess() ||
+      (session_virtual_display_.active() && !session_output_parked_) || !CGPreflightScreenCaptureAccess() ||
       QueryScreenLock() != ScreenLockState::unlocked)
     return 0;
   // Never adopt or reconfigure an existing display. In particular, keep a
@@ -166,6 +166,13 @@ uint32_t ScreenCapturerSck::CreateSessionVirtualDisplay() {
   for (size_t i = 0; i < count; ++i)
     if (CGDisplayVendorNumber(online[i]) == mac_virtual_display_policy::kFarlinkVendorID &&
         CGDisplayModelNumber(online[i]) == mac_virtual_display_policy::kFarlinkProductID) return 0;
+  if (session_output_parked_) {
+    // Only reuse the exact retained handle. Never attach by name, guessed
+    // slot, or a system display ID left over from a previous application.
+    if (!session_virtual_display_.SetSessionOutputEnabled(true)) return 0;
+    session_output_parked_ = false;
+    return session_virtual_display_.display_id();
+  }
   std::string error;
   if (!session_virtual_display_.Acquire(MacVirtualDisplaySpec{}, &error)) {
     LOG_WARN("Session virtual display could not be created: {}", error);
@@ -175,14 +182,24 @@ uint32_t ScreenCapturerSck::CreateSessionVirtualDisplay() {
 }
 
 bool ScreenCapturerSck::BindSessionVirtualDisplay(uint32_t id, std::string& key) {
-  return id && session_virtual_display_.display_id() == id && screen_capturer_sck_impl_ &&
+  return id && !session_output_parked_ && session_virtual_display_.display_id() == id &&
+         screen_capturer_sck_impl_ &&
          screen_capturer_sck_impl_->BindSessionDisplay(id, key);
 }
 
 bool ScreenCapturerSck::ReleaseSessionVirtualDisplay(uint32_t id) {
   if (!id || session_virtual_display_.display_id() != id) return false;
+  const bool park = !MacVirtualDisplay::TeardownReliable() && MacVirtualDisplay::CanToggleSessionOutput();
+  if (session_output_parked_ && SessionDisplayGone(id)) return false;
+  if (park && !session_virtual_display_.SetSessionOutputEnabled(false)) {
+    LOG_WARN("Could not disable session virtual display {}, keeping its lease for retry", id);
+    return false;
+  }
+  session_output_parked_ = park;
   const bool reset = screen_capturer_sck_impl_ && screen_capturer_sck_impl_->UnbindSessionDisplay(id);
-  session_virtual_display_.Release(); // Releases our Objective-C handle, never removes by slot or name.
+  if (!park) session_virtual_display_.Release();
+  // The runtime confirms removal only after WindowServer drops this ID
+  // from the online list. A successful configuration is asynchronous.
   return reset;
 }
 

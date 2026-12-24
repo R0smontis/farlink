@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+#include <dlfcn.h>
 
 #include "mac_virtual_display.h"
 #include "mac_virtual_display_policy.h"
@@ -269,6 +270,46 @@ MacVirtualDisplay::~MacVirtualDisplay() {
     delete impl_;
     impl_ = nullptr;
   }
+}
+
+namespace {
+using ConfigureEnabled = CGError (*)(CGDisplayConfigRef, CGDirectDisplayID, bool);
+
+ConfigureEnabled ConfigureOutput() {
+  static auto configure = reinterpret_cast<ConfigureEnabled>(
+      dlsym(RTLD_DEFAULT, "CGSConfigureDisplayEnabled"));
+  return configure;
+}
+}  // namespace
+
+bool MacVirtualDisplay::CanToggleSessionOutput() {
+  return ConfigureOutput() != nullptr;
+}
+
+bool MacVirtualDisplay::SetSessionOutputEnabled(bool enabled) {
+  const auto configure = ConfigureOutput();
+  if (!configure || !active() || !impl_ || !impl_->display ||
+      impl_->display.displayID != display_id_) return false;
+  const bool online = CGDisplayIsOnline(display_id_);
+  if (online && (CGDisplayIsBuiltin(display_id_) || CGDisplayIsMain(display_id_) ||
+                 CGDisplayVendorNumber(display_id_) != mac_virtual_display_policy::kFarlinkVendorID ||
+                 CGDisplayModelNumber(display_id_) != mac_virtual_display_policy::kFarlinkProductID))
+    return false;
+  if (!enabled) {
+    // Never detach the only desktop even if the local display was unplugged.
+    const auto main = CGMainDisplayID();
+    if (!main || main == display_id_ || !CGDisplayIsActive(main)) return false;
+  }
+  CGDisplayConfigRef config = nullptr;
+  if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess || !config) return false;
+  auto status = configure(config, display_id_, enabled);
+  if (status == kCGErrorSuccess)
+    status = CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+  else
+    CGCancelDisplayConfiguration(config);
+  if (status != kCGErrorSuccess)
+    LOG_WARN("Virtual display {} enable={} failed: {}", display_id_, enabled, int(status));
+  return status == kCGErrorSuccess;
 }
 
 bool MacVirtualDisplay::IsRuntimeSupported() {
@@ -636,8 +677,8 @@ void MacVirtualDisplay::Destroy() {
     // Pump the runloop briefly so the WindowServer no-senders notification
     // is delivered before we return. Best-effort only.
     DrainRunloopFor(150);
-    if (TeardownReliable()) {
-      LOG_INFO("MacVirtualDisplay: destroyed id=0x{:x}", old_id);
+    if (!CGDisplayIsOnline(old_id)) {
+      LOG_INFO("MacVirtualDisplay: offline id=0x{:x}", old_id);
     } else {
       // Honest reporting on macOS 27.x: the display object is gone from
       // our perspective, but the system-level display very likely
@@ -645,9 +686,7 @@ void MacVirtualDisplay::Destroy() {
       // Create() call in this process will allocate a fresh display
       // rather than collide with the leaked one.
       LOG_WARN(
-          "MacVirtualDisplay: released id=0x{:x} but macOS 27.x teardown "
-          "defect means the display may persist in the system until "
-          "logout/login",
+          "MacVirtualDisplay: released id=0x{:x} but WindowServer still lists it online",
           old_id);
     }
   }

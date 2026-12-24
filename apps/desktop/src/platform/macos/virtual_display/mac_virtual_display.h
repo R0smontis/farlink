@@ -107,6 +107,11 @@ class MacVirtualDisplay {
   // will persist until logout.
   static bool TeardownReliable();
 
+  // On newer systems the display may outlive its Objective-C object.
+  // Only this handle may park/reactivate the virtual output it created.
+  static bool CanToggleSessionOutput();
+  bool SetSessionOutputEnabled(bool enabled);
+
   // Create the virtual display. Returns true on success. On failure,
   // returns false and (if non-null) fills *error with a short English
   // diagnostic.

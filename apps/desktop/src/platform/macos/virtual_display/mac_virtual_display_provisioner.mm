@@ -38,7 +38,7 @@ bool MacVirtualDisplayProvisioner::Acquire(const MacVirtualDisplaySpec& spec,
     return false;
   }
 
-  if (!MacVirtualDisplay::TeardownReliable()) {
+  if (!MacVirtualDisplay::TeardownReliable() && !MacVirtualDisplay::CanToggleSessionOutput()) {
     LOG_WARN(
         "MacVirtualDisplayProvisioner: macOS 27.x teardown defect active — "
         "the virtual display will persist until logout/login");

@@ -1246,6 +1246,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                         )
                     : null,
                 icon: LucideIcons.squarePlus,
+                subtitle: session.platform == 'macos' && displays.canCreateVirtual
+                    ? '扩展 Mac 桌面 · 1920 × 1080 · 60 Hz'
+                    : null,
                 inlineTag: displays.virtualPending
                     ? '等待确认'
                     : displays.canCreateMoreVirtual
