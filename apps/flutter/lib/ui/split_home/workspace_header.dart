@@ -258,15 +258,16 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Container(
-                    width: isMac ? 8 : 6.5,
-                    height: isMac ? 8 : 6.5,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: isOnline ? tokens.onlineGreen : tokens.tileGray,
+                  if (!isMac || isOnline)
+                    Container(
+                      width: isMac ? 8 : 6.5,
+                      height: isMac ? 8 : 6.5,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: isOnline ? tokens.onlineGreen : tokens.tileGray,
+                      ),
                     ),
-                  ),
-                  SizedBox(width: isMac ? 3 : 5),
+                  SizedBox(width: isMac ? (isOnline ? 3 : 4) : 5),
                   Text(
                     isOnline ? '在线' : '离线',
                     style: TextStyle(
@@ -291,7 +292,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 style: TextStyle(
                   fontSize: isMac ? 15 : 16,
                   fontWeight: FontWeight.w600,
-                  color: tokens.textPrimary,
+                  color: isMac && !isOnline
+                      ? tokens.textSecondary
+                      : tokens.textPrimary,
                 ),
               ),
             ),
