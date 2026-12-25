@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/macos_dialog_button.dart';
 import '../widgets/home_icon.dart';
 import 'split_home_sidebar.dart' show PlatformRoundedTile;
 
@@ -160,16 +161,13 @@ class _MacFavoritePickerState extends State<MacFavoritePicker> {
             ),
             Container(height: .5, color: tokens.separator),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 11.5,
+              ),
               child: Align(
                 alignment: Alignment.centerRight,
-                child: ShadButton.outline(
-                  width: 72,
-                  height: 28,
-                  backgroundColor: tokens.softButtonBg,
-                  onPressed: () => Navigator.of(context).pop(),
-                  child: const Text('完成'),
-                ),
+                child: MacDialogButton('完成', () => Navigator.of(context).pop()),
               ),
             ),
           ],
