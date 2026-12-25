@@ -65,11 +65,16 @@ inline int LinuxEvdevKeycodeFromWindowsScanCode(uint32_t scan_code,
 }
 
 inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
+  if (key_code >= 0x7C && key_code <= 0x87) return KEY_F13 + (key_code - 0x7C);
   switch (key_code) {
+    case 0x03:
+      return KEY_CANCEL;
     case 0x08:
       return KEY_BACKSPACE;
     case 0x09:
       return KEY_TAB;
+    case 0x0C:
+      return KEY_CLEAR;
     case 0x0D:
       return KEY_ENTER;
     case 0x10:
@@ -85,8 +90,16 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_PAUSE;
     case 0x14:
       return KEY_CAPSLOCK;
+    case 0x15:
+      return KEY_HANGEUL;
+    case 0x19:
+      return KEY_HANJA;
     case 0x1B:
       return KEY_ESC;
+    case 0x1C:
+      return KEY_HENKAN;
+    case 0x1D:
+      return KEY_MUHENKAN;
     case 0x20:
       return KEY_SPACE;
     case 0x21:
@@ -111,6 +124,8 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_INSERT;
     case 0x2E:
       return KEY_DELETE;
+    case 0x2F:
+      return KEY_HELP;
     case 0x30:
       return KEY_0;
     case 0x31:
@@ -187,6 +202,8 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_LEFTMETA;
     case 0x5C:
       return KEY_RIGHTMETA;
+    case 0x5D:
+      return KEY_COMPOSE;
     case 0x60:
       return KEY_KP0;
     case 0x61:
@@ -211,6 +228,8 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_KPASTERISK;
     case 0x6B:
       return KEY_KPPLUS;
+    case 0x6C:
+      return KEY_KPCOMMA;
     case 0x6D:
       return KEY_KPMINUS;
     case 0x6E:
@@ -245,12 +264,50 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_NUMLOCK;
     case 0x91:
       return KEY_SCROLLLOCK;
+    case 0x92:
+      return KEY_KPEQUAL;
     case 0xA1:
       return KEY_RIGHTSHIFT;
     case 0xA3:
       return KEY_RIGHTCTRL;
     case 0xA5:
       return KEY_RIGHTALT;
+    case 0xA6:
+      return KEY_BACK;
+    case 0xA7:
+      return KEY_FORWARD;
+    case 0xA8:
+      return KEY_REFRESH;
+    case 0xA9:
+      return KEY_STOP;
+    case 0xAA:
+      return KEY_SEARCH;
+    case 0xAB:
+      return KEY_BOOKMARKS;
+    case 0xAC:
+      return KEY_HOMEPAGE;
+    case 0xAD:
+      return KEY_MUTE;
+    case 0xAE:
+      return KEY_VOLUMEDOWN;
+    case 0xAF:
+      return KEY_VOLUMEUP;
+    case 0xB0:
+      return KEY_NEXTSONG;
+    case 0xB1:
+      return KEY_PREVIOUSSONG;
+    case 0xB2:
+      return KEY_STOPCD;
+    case 0xB3:
+      return KEY_PLAYPAUSE;
+    case 0xB4:
+      return KEY_MAIL;
+    case 0xB5:
+      return KEY_MEDIA;
+    case 0xB6:
+      return KEY_COMPUTER;
+    case 0xB7:
+      return KEY_CALC;
     case 0xBA:
       return KEY_SEMICOLON;
     case 0xBB:
@@ -273,6 +330,8 @@ inline int LinuxEvdevKeycodeFromWindowsVk(int key_code) {
       return KEY_RIGHTBRACE;
     case 0xDE:
       return KEY_APOSTROPHE;
+    case 0xE2:
+      return KEY_102ND;
     default:
       return -1;
   }

@@ -938,7 +938,10 @@ class FarlinkNativePlugin::PointerState final {
           ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z') ||
            (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE) || (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
            (vk >= VK_OEM_4 && vk <= VK_OEM_8) || vk == VK_OEM_102 || vk == VK_SPACE);
-      if (!text_key && !win_key && !win_held && vk != VK_SNAPSHOT && !alt_chord &&
+      // Consume browser/media/launch keys while the viewport owns input so
+      // Windows does not also handle the corresponding local app command.
+      const bool consumer_key = vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2;
+      if (!consumer_key && !text_key && !win_key && !win_held && vk != VK_SNAPSHOT && !alt_chord &&
           !(vk == VK_ESCAPE && ctrl)) return false;
       // Do not swallow a repeat/up whose initial down went to the local app.
       if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) return false;

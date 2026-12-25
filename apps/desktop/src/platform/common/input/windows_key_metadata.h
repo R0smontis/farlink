@@ -18,6 +18,20 @@ inline bool LookupWindowsKeyMetadataFromVk(int key_code,
     return false;
   }
 
+  // Consumer keys use the E0 prefix. Without it the very same scan codes
+  // name printable keys (e.g. 0x20 is D, E0 20 is Mute).
+  if (key_code >= 0xA6 && key_code <= 0xB7) {
+    constexpr uint8_t scans[] = {
+        0x6A, 0x69, 0x67, 0x68, 0x65, 0x66, 0x32,  // Browser Back through Home
+        0x20, 0x2E, 0x30,                          // Mute, quieter, louder
+        0x19, 0x10, 0x24, 0x22,                    // Next, previous, stop, play/pause
+        0x6C, 0x6D, 0x6B, 0x21,                    // Mail, media, app 1, app 2
+    };
+    *scan_code_out = scans[key_code - 0xA6];
+    *extended_out = true;
+    return true;
+  }
+
   switch (key_code) {
     case 0x21:  // Page Up
       *scan_code_out = 0x49;
@@ -58,6 +72,22 @@ inline bool LookupWindowsKeyMetadataFromVk(int key_code,
     case 0x2E:  // Delete
       *scan_code_out = 0x53;
       *extended_out = true;
+      return true;
+    case 0x2F:  // Help
+      *scan_code_out = 0x3B;
+      *extended_out = true;
+      return true;
+    case 0x5D:  // Application menu
+      *scan_code_out = 0x5D;
+      *extended_out = true;
+      return true;
+    case 0x6C:  // Keypad separator
+      *scan_code_out = 0x7E;
+      *extended_out = false;
+      return true;
+    case 0x92:  // Keypad =
+      *scan_code_out = 0x59;
+      *extended_out = false;
       return true;
     case 0x6F:  // Numpad /
       *scan_code_out = 0x35;

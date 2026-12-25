@@ -819,6 +819,7 @@ void main() {
     expect(remoteKeyCode(PhysicalKeyboardKey.altLeft), 0xa4);
     expect(remoteKeyCode(PhysicalKeyboardKey.metaRight), 0x5c);
     expect(remoteKeyCode(PhysicalKeyboardKey.numpad0), 0x60);
-    expect(remoteKeyCode(PhysicalKeyboardKey.audioVolumeUp), isNull);
+    expect(remoteKeyCode(PhysicalKeyboardKey.audioVolumeUp), 0xaf);
+    expect(remoteKeyCode(PhysicalKeyboardKey.power), isNull);
   });
 }

@@ -17,6 +17,17 @@ int main() {
   const auto right_ctrl = resolve(0xa3);
   check(right_ctrl.vk == 0xa3 && right_ctrl.scan == 0x1d && right_ctrl.extended,
         "right Ctrl requires E0 metadata");
+  check(resolve(0xa6).scan == 0x6a && resolve(0xa7).scan == 0x69 &&
+        resolve(0xad).scan == 0x20 && resolve(0xb3).scan == 0x22 &&
+        resolve(0xb7).scan == 0x21, "browser, volume, media and launch scans");
+  for (int vk = 0xa6; vk <= 0xb7; ++vk) {
+    const auto consumer = resolve(vk);
+    check(consumer.vk == vk && consumer.scan && consumer.extended,
+          "consumer keys must not alias unprefixed keyboard scans");
+  }
+  check(resolve(0x6c).scan == 0x7e && !resolve(0x6c).extended &&
+        resolve(0x92).scan == 0x59 && !resolve(0x92).extended,
+        "preserve keypad separator and equals identity");
   const auto numpad = ResolveKey(0x25, 0x4b, false, scan);
   check(numpad.vk == 0x25 && numpad.scan == 0x4b && !numpad.extended,
         "preserve non-extended keypad navigation metadata");

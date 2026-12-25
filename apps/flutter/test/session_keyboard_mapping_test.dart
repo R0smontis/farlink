@@ -121,6 +121,24 @@ Future<void> _chord(WidgetTester tester, LogicalKeyboardKey modifier, LogicalKey
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
 
+  testWidgets('consumer and keypad keys send independent Windows key edges',
+      variant: const TargetPlatformVariant({TargetPlatform.windows}), (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    for (final (key, physical, code) in const [
+      (LogicalKeyboardKey.browserBack, PhysicalKeyboardKey.browserBack, 0xa6),
+      (LogicalKeyboardKey.mediaPlayPause, PhysicalKeyboardKey.mediaPlayPause, 0xb3),
+      (LogicalKeyboardKey.launchMail, PhysicalKeyboardKey.launchMail, 0xb4),
+      (LogicalKeyboardKey.audioVolumeMute, PhysicalKeyboardKey.audioVolumeMute, 0xad),
+      (LogicalKeyboardKey.numpadComma, PhysicalKeyboardKey.numpadComma, 0x6c),
+      (LogicalKeyboardKey.help, PhysicalKeyboardKey.help, 0x2f),
+    ]) {
+      await tester.sendKeyEvent(key, physicalKey: physical);
+      expect(ctrl.wire, [(_peer, code, true), (_peer, code, false)]);
+      ctrl.wire.clear();
+    }
+  });
+
   testWidgets('Option+Tab is sent as ordered Windows Alt and Tab edges', variant: mac, (tester) async {
     final ctrl = _KeyboardController();
     await _mount(tester, ctrl);
