@@ -55,6 +55,8 @@ codec H265，首帧约 1–2.9s（`e2e/NOTES.md` round-7）；round-9 验收矩�
 | 改动 | 用户可见效果 | 实测数据 | 提交 / 位置 |
 |------|--------------|----------|-------------|
 | 捕获鼠标（游戏）模式 + 相对鼠标注入 | 远程游戏时鼠标不撞屏幕边缘 | — | 新增 `relative_mouse_injection.h`、`mouse_capturer.mm` 等；`supports_relative_mouse` 能力位 `remote_action.h:176` |
+| 鼠标后退键和前进键 | 支持单击、按住、与其他键组合，断开时按控制端释放 | 已验证 Flutter 事件、协议往返和 Windows 输入包，未做双机实测 | `session_pointer_dispatch_test.dart`、`input_wire_test.cpp`、`windows_mouse_packet_test.cpp` |
+| 扩展键盘映射 | 转发浏览器、音量、媒体、应用启动和小键盘按键。可用按键取决于两端操作系统 | 已验证 Flutter 键盘事件和平台映射 | `remote_key_code.dart`、`windows_key_metadata.h`、`keyboard_platform_support_test.cpp` |
 | 游戏模式退出时先join发送线程再释放按键 | 退出时不卡键 | — | `5af03bd` |
 | 游戏鼠标逃逸快捷键提示 | 用户知道怎么退出捕获 | — | `b624f39`、`6313f03` |
 
@@ -249,6 +251,7 @@ minirtc 侧独立测试全绿（含 Wave-6 新增）：`inline_decode_and_reasse
 | Farlink(发) → 原版 1.7.7(收) | 帧率 | 无 `supports_high_fps` 时，任何 >60 的档在发送侧钳到 60，旧端收到的字节与现状一致 | `video_frame_rate.h:42-47`；测试 `libs/wire/tests/video_frame_rate_wire_test.cpp:103-106` |
 | Farlink(发) → 原版 1.7.7(收) | 编码 | SDP 协商，对端不支持 H265 时回落 H.264 | `config_center.h:37` 注释；`ice_transport.cpp:233`（H265 rtpmap）；协商路径 **未实测** |
 | Farlink(发) → 原版 1.7.7(收) | 输入 | 无 `supports_relative_mouse` 时按绝对位置注入，绝不下发 move_relative | `remote_action.h:174` 注释「legacy host … must never receive move_relative input」；**端到端未实测** |
+| Farlink(发) → 旧版被控端 | 鼠标侧键 | 仅向声明 `supports_mouse_side_buttons` 的被控端发送侧键。群控时逐台判断。原有标志 0–9 不变，10/11 表示后退按下和松开，12/13 表示前进按下和松开 | `libs/wire/tests/input_wire_test.cpp` 覆盖能力缺省与绝对、相对模式，旧版双机互通未实测 |
 | Farlink(发) → 原版 1.7.7(收) | 音频 | Opus，与上游一致 | `rtp_audio_receiver.cpp`（Opus 接收）；编码参数同上游 **未实测** |
 | 原版 1.7.7(发) → Farlink(收) | 帧率 | 旧端只发 30/60，Farlink 按 30/60 收，无兼容问题 | 由能力位缺省即旧行为推出；**未实测** |
 | 原版 1.7.7(发) → Farlink(收) | 输入 | Farlink 作被控时按上游原有绝对/相对逻辑 | 未改动被控侧解析；**未实测** |
