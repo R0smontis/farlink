@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -188,10 +189,31 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
             local.lanPassword.isNotEmpty ||
             local.lanAddress.isNotEmpty);
 
-    return SingleChildScrollView(
-      padding: state.mobileViewer
-          ? const EdgeInsets.all(16)
-          : const EdgeInsets.fromLTRB(38, 26, 38, 36),
+    final mac =
+        defaultTargetPlatform == TargetPlatform.macOS && !state.mobileViewer;
+    final lightMac =
+        mac && ShadTheme.of(context).brightness == Brightness.light;
+    final inactive = mac && state.configuredRemoteAssist == false;
+    final card = BoxDecoration(
+      color: lightMac ? const Color(0xFFF9F9F9) : tokens.cardBg,
+      borderRadius: mac ? BorderRadius.circular(5) : farlinkPanelRadius,
+      border: Border.all(
+        color: lightMac ? const Color(0xFFEBEBEB) : tokens.border,
+      ),
+    );
+    final rule = lightMac ? const Color(0xFFEBEBEB) : tokens.separator;
+    final softFill = lightMac ? const Color(0xFFEDEDED) : tokens.softButtonBg;
+    final credentialLabel = inactive ? tokens.textMuted : tokens.textSecondary;
+    final titleStyle = TextStyle(
+      fontSize: 16,
+      fontWeight: FontWeight.w600,
+      height: mac ? 1.375 : null,
+      letterSpacing: mac ? 0.5 : null,
+      color: tokens.textPrimary,
+    );
+
+    Widget scrollView(EdgeInsets padding) => SingleChildScrollView(
+      padding: padding,
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 760),
@@ -201,62 +223,61 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
               if (!state.mobileViewer) ...[
                 // Upper Card: 本设备
                 Container(
-                  padding: const EdgeInsets.all(22),
-                  decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: farlinkPanelRadius,
-                    border: Border.all(color: tokens.border),
-                  ),
+                  padding: mac
+                      ? EdgeInsets.fromLTRB(15, 19, 15, showLanBlock ? 8 : 31)
+                      : const EdgeInsets.all(22),
+                  decoration: card,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
-                        children: [
-                          Text(
-                            '本设备',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                              color: tokens.textPrimary,
-                            ),
+                      _deviceHeader(
+                        mac: mac,
+                        title: Text(
+                          '本设备',
+                          style: inactive
+                              ? titleStyle.copyWith(color: tokens.textMuted)
+                              : titleStyle,
+                        ),
+                        badge: _SignalBadge(local: local, tokens: tokens),
+                        label: Text(
+                          '允许他人远程协助',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: tokens.textPrimary,
                           ),
-                          const SizedBox(width: 10),
-                          _SignalBadge(local: local, tokens: tokens),
-                          const Spacer(),
-                          Text(
-                            '允许他人远程协助',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: tokens.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          ShadSwitch(
-                            enabled: state.configuredRemoteAssist != null,
-                            value: state.configuredRemoteAssist ?? false,
-                            onChanged: ctrl.setAllowRemoteAssist,
-                          ),
-                        ],
+                        ),
+                        toggle: ShadSwitch(
+                          enabled: state.configuredRemoteAssist != null,
+                          value: state.configuredRemoteAssist ?? false,
+                          onChanged: ctrl.setAllowRemoteAssist,
+                          uncheckedTrackColor: lightMac
+                              ? const Color(0xFFDFDFDF)
+                              : null,
+                        ),
                       ),
                       Container(
                         height: 1,
-                        margin: const EdgeInsets.symmetric(vertical: 16),
-                        color: tokens.separator,
+                        margin: mac
+                            ? EdgeInsets.only(
+                                top: 19,
+                                bottom: showLanBlock ? 12 : 27,
+                              )
+                            : const EdgeInsets.symmetric(vertical: 16),
+                        color: rule,
                       ),
                       LayoutBuilder(
                         builder: (context, box) {
                           final narrow = box.maxWidth < 520;
+                          final labelStyle = TextStyle(
+                            fontSize: mac ? 12 : 12.5,
+                            height: mac ? 1.4 : null,
+                            color: credentialLabel,
+                          );
                           final idColumn = Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '本设备 ID',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: tokens.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 10),
+                              Text('本设备 ID', style: labelStyle),
+                              SizedBox(height: mac ? 4 : 10),
                               Row(
                                 children: [
                                   Flexible(
@@ -265,7 +286,10 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                       style: TextStyle(
                                         fontSize: local.deviceId.isEmpty
                                             ? 18
+                                            : mac
+                                            ? 20
                                             : 22,
+                                        height: mac ? 1.7 : null,
                                         fontWeight: FontWeight.w600,
                                         letterSpacing: 0.6,
                                         fontFeatures: const [
@@ -298,87 +322,82 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           final passwordColumn = Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '访问密码',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: tokens.textSecondary,
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: hasPassword
-                                        ? Text(
-                                            _showPassword
-                                                ? local.password
-                                                : '••••••••',
-                                            overflow: TextOverflow.ellipsis,
+                              Text('访问密码', style: labelStyle),
+                              SizedBox(height: mac ? 4 : 10),
+                              ..._passwordLine(
+                                mac: mac,
+                                narrow: narrow,
+                                value: hasPassword
+                                    ? Text(
+                                        _showPassword
+                                            ? local.password
+                                            : '••••••••',
+                                        overflow: mac
+                                            ? null
+                                            : TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: mac ? 20 : 22,
+                                          height: mac ? 1.35 : null,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: 0.8,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                          color: tokens.textPrimary,
+                                        ),
+                                      )
+                                    : Wrap(
+                                        spacing: 8,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          Text(
+                                            !local.signalConnected
+                                                ? '未连接信令'
+                                                : local.passwordChangePending
+                                                ? '更新中…'
+                                                : '获取中…',
                                             style: TextStyle(
-                                              fontSize: 22,
-                                              fontWeight: FontWeight.w600,
-                                              letterSpacing: 0.8,
-                                              fontFeatures: const [
-                                                FontFeature.tabularFigures(),
-                                              ],
-                                              color: tokens.textPrimary,
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w500,
+                                              color: tokens.textMuted,
                                             ),
-                                          )
-                                        : Wrap(
-                                            spacing: 8,
-                                            crossAxisAlignment:
-                                                WrapCrossAlignment.center,
-                                            children: [
-                                              Text(
-                                                !local.signalConnected
-                                                    ? '未连接信令'
-                                                    : local.passwordChangePending
-                                                    ? '更新中…'
-                                                    : '获取中…',
-                                                style: TextStyle(
-                                                  fontSize: 15,
-                                                  fontWeight: FontWeight.w500,
-                                                  color: tokens.textMuted,
-                                                ),
-                                              ),
-                                              if (!local.signalConnected)
-                                                GestureDetector(
-                                                  onTap:
-                                                      widget
-                                                          .onOpenNetworkSettings ??
-                                                      widget
-                                                          .onOpenSecuritySettings,
-                                                  child: MouseRegion(
-                                                    cursor: SystemMouseCursors
-                                                        .click,
-                                                    child: Container(
-                                                      padding:
-                                                          const EdgeInsets.symmetric(
-                                                            horizontal: 8,
-                                                            vertical: 3,
-                                                          ),
-                                                      decoration: BoxDecoration(
-                                                        color: tokens.keycapBg,
-                                                        borderRadius:
-                                                            farlinkButtonRadius,
+                                          ),
+                                          if (!local.signalConnected)
+                                            GestureDetector(
+                                              onTap:
+                                                  widget
+                                                      .onOpenNetworkSettings ??
+                                                  widget.onOpenSecuritySettings,
+                                              child: MouseRegion(
+                                                cursor:
+                                                    SystemMouseCursors.click,
+                                                child: Container(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 3,
                                                       ),
-                                                      child: Text(
-                                                        '配置服务器',
-                                                        style: TextStyle(
-                                                          fontSize: 11.5,
-                                                          fontWeight:
-                                                              FontWeight.w500,
-                                                          color:
-                                                              tokens.keycapText,
-                                                        ),
-                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color: tokens.keycapBg,
+                                                    borderRadius:
+                                                        farlinkButtonRadius,
+                                                  ),
+                                                  child: Text(
+                                                    '配置服务器',
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      fontWeight:
+                                                          FontWeight.w500,
+                                                      color: tokens.keycapText,
                                                     ),
                                                   ),
                                                 ),
-                                            ],
-                                          ),
-                                  ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                actions: [
                                   if (hasPassword) ...[
                                     _SubtleIconBtn(
                                       icon: _showPassword
@@ -417,24 +436,14 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     tooltip: '安全验证设置',
                                     onTap: widget.onOpenSecuritySettings,
                                   ),
-                                  if (!narrow) ...[
-                                    const SizedBox(width: 10),
-                                    _SoftActionButton(
-                                      label: '复制并分享',
-                                      onTap: () =>
-                                          _copyShareCredentials(local, ctrl),
-                                    ),
-                                  ],
                                 ],
-                              ),
-                              if (narrow) ...[
-                                const SizedBox(height: 10),
-                                _SoftActionButton(
+                                share: _SoftActionButton(
                                   label: '复制并分享',
+                                  mac: mac,
                                   onTap: () =>
                                       _copyShareCredentials(local, ctrl),
                                 ),
-                              ],
+                              ),
                               if (local.passwordChangeError.isNotEmpty) ...[
                                 const SizedBox(height: 6),
                                 Text(
@@ -463,8 +472,12 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           return Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Expanded(flex: 4, child: idColumn),
-                              Expanded(flex: 6, child: passwordColumn),
+                              // At 600 pt, the inner width is 568 pt with 212 pt for the ID.
+                              Expanded(flex: mac ? 212 : 4, child: idColumn),
+                              Expanded(
+                                flex: mac ? 356 : 6,
+                                child: passwordColumn,
+                              ),
                             ],
                           );
                         },
@@ -472,8 +485,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                       if (showLanBlock) ...[
                         Container(
                           height: 1,
-                          margin: const EdgeInsets.symmetric(vertical: 16),
-                          color: tokens.separator,
+                          margin: EdgeInsets.symmetric(vertical: mac ? 6 : 16),
+                          color: rule,
                         ),
                         Wrap(
                           spacing: 10,
@@ -481,8 +494,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           alignment: WrapAlignment.spaceBetween,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
+                            _inlineGroup(
+                              mac: mac,
                               children: [
                                 HomeIcon(
                                   HomeGlyph.lan,
@@ -495,7 +508,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 Text(
                                   '局域网直连',
                                   style: TextStyle(
-                                    fontSize: 13,
+                                    fontSize: mac ? 12 : 13,
                                     fontWeight: FontWeight.w500,
                                     color: tokens.textPrimary,
                                   ),
@@ -507,7 +520,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     vertical: 2,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: tokens.softButtonBg,
+                                    color: softFill,
                                     borderRadius: BorderRadius.circular(10),
                                   ),
                                   child: Text(
@@ -536,7 +549,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                       child: Text(
                                         '${local.lanAddress}:${local.lanPort}',
                                         style: TextStyle(
-                                          fontSize: 12.5,
+                                          fontSize: mac ? 12 : 12.5,
                                           fontFeatures: const [
                                             FontFeature.tabularFigures(),
                                           ],
@@ -549,14 +562,14 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   Text(
                                     '端口 ${local.lanPort}',
                                     style: TextStyle(
-                                      fontSize: 12.5,
+                                      fontSize: mac ? 12 : 12.5,
                                       color: tokens.textMuted,
                                     ),
                                   ),
                               ],
                             ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
+                            _inlineGroup(
+                              mac: mac,
                               children: [
                                 Text(
                                   '局域网直连密码',
@@ -575,7 +588,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                             ? local.lanPassword
                                             : '••••••••'),
                                   style: TextStyle(
-                                    fontSize: 15,
+                                    fontSize: mac ? 14 : 15,
                                     fontWeight: FontWeight.w600,
                                     letterSpacing: 0.6,
                                     fontFeatures: const [
@@ -639,138 +652,165 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                   ),
                 ),
 
-                const SizedBox(height: 22),
+                SizedBox(height: mac ? 20 : 22),
               ],
 
               // Lower Card: 远控伙伴设备
               Container(
-                padding: const EdgeInsets.all(22),
-                decoration: BoxDecoration(
-                  color: tokens.cardBg,
-                  borderRadius: farlinkPanelRadius,
-                  border: Border.all(color: tokens.border),
-                ),
+                padding: mac
+                    ? EdgeInsets.fromLTRB(
+                        15,
+                        12,
+                        15,
+                        recentIds.isEmpty ? 25 : 15,
+                      )
+                    : const EdgeInsets.all(22),
+                decoration: card,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      '远控伙伴设备',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
+                    Text('远控伙伴设备', style: titleStyle),
+                    SizedBox(height: mac ? 4 : 6),
                     Text(
                       '通过其他设备的【设备 ID】及【访问密码】启动远程控制',
                       style: TextStyle(
-                        fontSize: 12.5,
-                        color: tokens.textSecondary,
+                        fontSize: mac ? 12 : 12.5,
+                        height: mac ? 1.4 : null,
+                        color: lightMac
+                            ? const Color(0xFF666666)
+                            : tokens.textSecondary,
                       ),
                     ),
                     Container(
                       height: 1,
-                      margin: const EdgeInsets.symmetric(vertical: 16),
-                      color: tokens.separator,
+                      margin: mac
+                          ? const EdgeInsets.only(top: 11, bottom: 27)
+                          : const EdgeInsets.symmetric(vertical: 16),
+                      color: rule,
                     ),
                     Text(
                       '伙伴的设备 ID',
                       style: TextStyle(
-                        fontSize: 12.5,
-                        color: tokens.textSecondary,
+                        fontSize: mac ? 12 : 12.5,
+                        height: mac ? 1.4 : null,
+                        color: mac ? tokens.textPrimary : tokens.textSecondary,
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Flexible(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 260),
-                            child: ShadPopover(
-                              controller: _historyPopoverCtrl,
-                              anchor: const ShadAnchorAuto(
-                                offset: Offset(0, 6),
-                              ),
-                              popover: (_) {
-                                final isDark =
-                                    ShadTheme.of(context).brightness ==
-                                    Brightness.dark;
-                                return Container(
-                                  width: 260,
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: isDark
-                                        ? tokens.pillBg
-                                        : const Color(0xFFFFFFFF),
-                                    borderRadius: farlinkPanelRadius,
-                                    border: Border.all(color: tokens.border),
-                                    boxShadow: const [
-                                      BoxShadow(
-                                        color: Color(0x1C000000),
-                                        blurRadius: 16,
-                                        offset: Offset(0, 6),
-                                      ),
-                                    ],
-                                  ),
-                                  child: recentIds.isEmpty
-                                      ? Padding(
-                                          padding: const EdgeInsets.all(10),
-                                          child: Text(
-                                            '暂无历史设备',
-                                            style: TextStyle(
-                                              fontSize: 12,
-                                              color: tokens.textMuted,
-                                            ),
-                                          ),
-                                        )
-                                      : Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            for (final d in recentIds)
-                                              _HistoryDeviceOptionRow(
-                                                device: d,
-                                                onTap: () {
-                                                  _partnerCtrl.text = d.id;
-                                                  setState(() {});
-                                                  _historyPopoverCtrl.hide();
-                                                },
-                                              ),
-                                          ],
-                                        ),
+                    SizedBox(height: mac ? 1 : 10),
+                    _partnerControls(
+                      mac: mac,
+                      input: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: mac ? 180 : 260),
+                        child: ShadPopover(
+                          controller: _historyPopoverCtrl,
+                          anchor: const ShadAnchorAuto(offset: Offset(0, 6)),
+                          popover: (_) {
+                            Widget option(DeviceEntry d) =>
+                                _HistoryDeviceOptionRow(
+                                  device: d,
+                                  onTap: () {
+                                    _partnerCtrl.text = d.id;
+                                    setState(() {});
+                                    _historyPopoverCtrl.hide();
+                                  },
                                 );
-                              },
-                              child: ShadInput(
-                                controller: _partnerCtrl,
-                                placeholder: const Text('请输入设备 ID'),
-                                onChanged: (_) => setState(() {}),
-                                onSubmitted: (v) {
-                                  final id = v.replaceAll(' ', '').trim();
-                                  if (id.isNotEmpty) {
-                                    widget.onConnectPartner(id);
-                                  }
-                                },
-                                trailing: GestureDetector(
-                                  onTap: _historyPopoverCtrl.toggle,
-                                  child: MouseRegion(
-                                    cursor: SystemMouseCursors.click,
-                                    child: Container(
-                                      width: 22,
-                                      height: 22,
-                                      decoration: BoxDecoration(
-                                        color: tokens.softButtonBg,
-                                        borderRadius: BorderRadius.circular(5),
-                                      ),
-                                      child: Center(
-                                        child: HomeIcon(
-                                          HomeGlyph.down,
-                                          size: 13,
-                                          color: tokens.textSecondary,
-                                          semanticLabel: '历史设备',
+                            final isDark =
+                                ShadTheme.of(context).brightness ==
+                                Brightness.dark;
+                            return Container(
+                              width: 260,
+                              padding: const EdgeInsets.symmetric(vertical: 5),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? tokens.pillBg
+                                    : const Color(0xFFFFFFFF),
+                                borderRadius: farlinkPanelRadius,
+                                border: Border.all(color: tokens.border),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Color(0x1C000000),
+                                    blurRadius: 16,
+                                    offset: Offset(0, 6),
+                                  ),
+                                ],
+                              ),
+                              child: recentIds.isEmpty
+                                  ? Padding(
+                                      padding: const EdgeInsets.all(10),
+                                      child: Text(
+                                        '暂无历史设备',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: tokens.textMuted,
                                         ),
                                       ),
+                                    )
+                                  : mac
+                                  ? ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxHeight: 224,
+                                      ),
+                                      child: ListView.builder(
+                                        primary: false,
+                                        padding: EdgeInsets.zero,
+                                        shrinkWrap: true,
+                                        itemCount: recentIds.length,
+                                        itemBuilder: (_, i) =>
+                                            option(recentIds[i]),
+                                      ),
+                                    )
+                                  : Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        for (final d in recentIds) option(d),
+                                      ],
+                                    ),
+                            );
+                          },
+                          child: ShadInput(
+                            controller: _partnerCtrl,
+                            placeholder: const Text('请输入设备 ID'),
+                            style: mac ? const TextStyle(fontSize: 13) : null,
+                            placeholderStyle: mac
+                                ? TextStyle(
+                                    fontSize: 13,
+                                    color: tokens.textMuted,
+                                  )
+                                : null,
+                            padding: mac
+                                ? const EdgeInsets.fromLTRB(6, 3, 3, 3)
+                                : null,
+                            decoration: mac
+                                ? _macInputDecoration(tokens)
+                                : null,
+                            onChanged: (_) => setState(() {}),
+                            onSubmitted: (v) {
+                              final id = v.replaceAll(' ', '').trim();
+                              if (id.isNotEmpty) {
+                                widget.onConnectPartner(id);
+                              }
+                            },
+                            trailing: GestureDetector(
+                              behavior: mac ? HitTestBehavior.opaque : null,
+                              onTap: _historyPopoverCtrl.toggle,
+                              child: MouseRegion(
+                                cursor: SystemMouseCursors.click,
+                                child: Container(
+                                  width: mac ? 18 : 22,
+                                  height: mac ? 18 : 22,
+                                  margin: mac ? const EdgeInsets.all(2) : null,
+                                  decoration: BoxDecoration(
+                                    color: lightMac
+                                        ? const Color(0xFFF5F5F5)
+                                        : tokens.softButtonBg,
+                                    borderRadius: BorderRadius.circular(5),
+                                  ),
+                                  child: Center(
+                                    child: HomeIcon(
+                                      HomeGlyph.down,
+                                      size: 13,
+                                      color: tokens.textSecondary,
+                                      semanticLabel: '历史设备',
                                     ),
                                   ),
                                 ),
@@ -778,70 +818,85 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                             ),
                           ),
                         ),
-                        const SizedBox(width: 14),
-                        GestureDetector(
-                          onTap: canConnect
-                              ? () => widget.onConnectPartner(
-                                  _partnerCtrl.text.replaceAll(' ', '').trim(),
-                                )
-                              : null,
-                          child: MouseRegion(
-                            cursor: canConnect
-                                ? SystemMouseCursors.click
-                                : MouseCursor.defer,
-                            child: AnimatedContainer(
-                              duration: farlinkButtonFeedback,
-                              height: 36,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 26,
-                              ),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
+                      ),
+                      connect: GestureDetector(
+                        behavior: mac ? HitTestBehavior.opaque : null,
+                        onTap: canConnect
+                            ? () => widget.onConnectPartner(
+                                _partnerCtrl.text.replaceAll(' ', '').trim(),
+                              )
+                            : null,
+                        child: MouseRegion(
+                          cursor: canConnect
+                              ? SystemMouseCursors.click
+                              : MouseCursor.defer,
+                          child: AnimatedContainer(
+                            duration: farlinkButtonFeedback,
+                            height: mac ? null : 36,
+                            margin: mac
+                                ? const EdgeInsets.symmetric(vertical: 4)
+                                : null,
+                            padding: mac
+                                ? const EdgeInsets.symmetric(
+                                    horizontal: 27,
+                                    vertical: 5,
+                                  )
+                                : const EdgeInsets.symmetric(horizontal: 26),
+                            alignment: mac ? null : Alignment.center,
+                            decoration: BoxDecoration(
+                              color: canConnect ? tokens.brandBlue : softFill,
+                              borderRadius: mac
+                                  ? BorderRadius.circular(6)
+                                  : farlinkButtonRadius,
+                            ),
+                            child: Text(
+                              '连接',
+                              style: TextStyle(
+                                fontSize: 13,
+                                height: mac ? 18 / 13 : null,
+                                fontWeight: FontWeight.w500,
                                 color: canConnect
-                                    ? tokens.brandBlue
-                                    : tokens.softButtonBg,
-                                borderRadius: farlinkButtonRadius,
-                              ),
-                              child: Text(
-                                '连接',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                  color: canConnect
-                                      ? tokens.onBrand
-                                      : tokens.textMuted,
-                                ),
+                                    ? tokens.onBrand
+                                    : tokens.textMuted,
                               ),
                             ),
                           ),
                         ),
-                        const SizedBox(width: 10),
-                        _SoftActionButton(
-                          label: 'IP 直连',
-                          onTap: widget.onOpenLanConnect,
-                        ),
-                      ],
+                      ),
+                      direct: _SoftActionButton(
+                        label: 'IP 直连',
+                        mac: mac,
+                        onTap: widget.onOpenLanConnect,
+                      ),
                     ),
                     if (_suggestedPartner case final id?)
                       Padding(
                         padding: const EdgeInsets.only(top: 10),
                         child: ShadButton.outline(
                           size: ShadButtonSize.sm,
+                          height: mac ? 0 : null,
+                          padding: mac
+                              ? const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                )
+                              : null,
                           onPressed: () => setState(() {
                             _partnerCtrl.text = id;
                             _suggestedPartner = null;
                           }),
-                          child: Text('使用剪贴板中的设备 ID ${_formatId(id)}'),
+                          child: mac
+                              ? Flexible(
+                                  child: Text('使用剪贴板中的设备 ID ${_formatId(id)}'),
+                                )
+                              : Text('使用剪贴板中的设备 ID ${_formatId(id)}'),
                         ),
                       ),
                     if (recentIds.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       Text(
                         '最近连接',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: tokens.textMuted,
-                        ),
+                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
                       ),
                       const SizedBox(height: 8),
                       Wrap(
@@ -859,12 +914,16 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     vertical: 6,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: tokens.softButtonBg,
-                                    borderRadius: farlinkButtonRadius,
-                                    border: Border.all(color: tokens.border),
+                                    color: softFill,
+                                    borderRadius: mac
+                                        ? BorderRadius.circular(5)
+                                        : farlinkButtonRadius,
+                                    border: Border.all(
+                                      color: mac ? rule : tokens.border,
+                                    ),
                                   ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
+                                  child: _inlineGroup(
+                                    mac: mac,
                                     children: [
                                       Container(
                                         width: 6,
@@ -914,7 +973,164 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
         ),
       ),
     );
+
+    if (!mac) {
+      return scrollView(
+        state.mobileViewer
+            ? const EdgeInsets.all(16)
+            : const EdgeInsets.fromLTRB(38, 26, 38, 36),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, box) {
+        final inset = ((box.maxWidth - 600) / 2).clamp(12.0, 40.0);
+        return scrollView(EdgeInsets.fromLTRB(inset, 25, inset, 36));
+      },
+    );
   }
+}
+
+Widget _deviceHeader({
+  required bool mac,
+  required Widget title,
+  required Widget badge,
+  required Widget label,
+  required Widget toggle,
+}) {
+  if (!mac) {
+    return Row(
+      children: [
+        title,
+        const SizedBox(width: 10),
+        badge,
+        const Spacer(),
+        label,
+        const SizedBox(width: 10),
+        toggle,
+      ],
+    );
+  }
+  return Wrap(
+    alignment: WrapAlignment.spaceBetween,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    spacing: 16,
+    runSpacing: 8,
+    children: [
+      Wrap(
+        spacing: 10,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [title, badge],
+      ),
+      Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: label),
+          const SizedBox(width: 4),
+          // Paint a 36 × 16 track while retaining the 44 × 24 hit target.
+          Transform.scale(
+            scaleX: 36 / 44,
+            scaleY: 16 / 24,
+            alignment: Alignment.centerRight,
+            transformHitTests: false,
+            child: toggle,
+          ),
+        ],
+      ),
+    ],
+  );
+}
+
+List<Widget> _passwordLine({
+  required bool mac,
+  required bool narrow,
+  required Widget value,
+  required List<Widget> actions,
+  required Widget share,
+}) {
+  if (mac) {
+    return [
+      SizedBox(
+        width: double.infinity,
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            value,
+            Wrap(children: actions),
+            share,
+          ],
+        ),
+      ),
+    ];
+  }
+  return [
+    Row(
+      children: [
+        Expanded(child: value),
+        ...actions,
+        if (!narrow) ...[const SizedBox(width: 10), share],
+      ],
+    ),
+    if (narrow) ...[const SizedBox(height: 10), share],
+  ];
+}
+
+Widget _inlineGroup({required bool mac, required List<Widget> children}) {
+  if (!mac) return Row(mainAxisSize: MainAxisSize.min, children: children);
+  return Wrap(
+    crossAxisAlignment: WrapCrossAlignment.center,
+    runSpacing: 4,
+    children: children,
+  );
+}
+
+ShadDecoration _macInputDecoration(FarlinkTokens tokens) {
+  // Keep the full 40 pt input target around the compact field and focus ring.
+  const inset = EdgeInsets.symmetric(vertical: 5);
+  return ShadDecoration(
+    color: tokens.workspaceBg,
+    border: ShadBorder(radius: BorderRadius.circular(7)),
+    secondaryBorder: const ShadBorder(padding: inset),
+    secondaryFocusedBorder: ShadBorder(
+      padding: inset,
+      radius: BorderRadius.circular(8),
+      offset: 2,
+    ),
+  );
+}
+
+Widget _partnerControls({
+  required bool mac,
+  required Widget input,
+  required Widget connect,
+  required Widget direct,
+}) {
+  if (!mac) {
+    return Row(
+      children: [
+        Flexible(child: input),
+        const SizedBox(width: 14),
+        connect,
+        const SizedBox(width: 10),
+        direct,
+      ],
+    );
+  }
+  return Wrap(
+    spacing: 40,
+    runSpacing: 4,
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      input,
+      Wrap(
+        spacing: 10,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [connect, direct],
+      ),
+    ],
+  );
 }
 
 class _HistoryDeviceOptionRow extends StatefulWidget {
@@ -1083,8 +1299,13 @@ class _SubtleIconBtnState extends State<_SubtleIconBtn> {
 }
 
 class _SoftActionButton extends StatefulWidget {
-  const _SoftActionButton({required this.label, required this.onTap});
+  const _SoftActionButton({
+    required this.label,
+    required this.onTap,
+    required this.mac,
+  });
 
+  final bool mac;
   final String label;
   final VoidCallback onTap;
 
@@ -1098,25 +1319,35 @@ class _SoftActionButtonState extends State<_SoftActionButton> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final mac = widget.mac;
+    final lightMac =
+        mac && ShadTheme.of(context).brightness == Brightness.light;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
+        behavior: mac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
         child: AnimatedContainer(
           duration: farlinkButtonFeedback,
-          height: 34,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          alignment: Alignment.center,
+          height: mac ? null : 34,
+          margin: mac ? const EdgeInsets.all(4) : null,
+          padding: mac
+              ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+              : const EdgeInsets.symmetric(horizontal: 14),
+          alignment: mac ? null : Alignment.center,
           decoration: BoxDecoration(
-            color: _hovered ? tokens.softButtonHoverBg : tokens.softButtonBg,
-            borderRadius: farlinkButtonRadius,
+            color: lightMac
+                ? (_hovered ? const Color(0xFFE2E2E2) : const Color(0xFFEDEDED))
+                : (_hovered ? tokens.softButtonHoverBg : tokens.softButtonBg),
+            borderRadius: mac ? BorderRadius.circular(6) : farlinkButtonRadius,
           ),
           child: Text(
             widget.label,
             style: TextStyle(
               fontSize: 12.5,
+              height: mac ? 1.44 : null,
               fontWeight: FontWeight.w500,
               color: tokens.textPrimary,
             ),
