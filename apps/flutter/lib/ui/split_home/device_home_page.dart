@@ -12,13 +12,14 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
+import 'device_tools.dart';
 import 'macos_quick_launch.dart';
 
 bool get _macPreview => defaultTargetPlatform == TargetPlatform.macOS;
 
 /// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
-/// 2. Flush integrated horizontal toolbar adapting to Online vs Offline state:
+/// 2. The toolbar has independent Mac orders and defaults for online and offline:
 ///    - Online: `关机 | 重启 | 观看模式 | 文件传输 | ⊞`
 ///    - Offline: `远程开机 | 文件传输(禁用) | 观看模式(禁用) | 端口映射(禁用) | ⊞`
 /// 3. `快速启动` section: a grid of application icons ending in the `添加` tile
@@ -32,6 +33,9 @@ class DeviceHomePage extends ConsumerWidget {
     required this.onPortForward,
     required this.onOpenMoreTools,
     required this.onAddQuickLaunch,
+    this.onlineTools,
+    this.offlineTools,
+    this.onCopyEndpoint,
     this.onShutdown,
     this.onReboot,
     this.onLaunchQuickItem,
@@ -44,6 +48,9 @@ class DeviceHomePage extends ConsumerWidget {
   final VoidCallback onPortForward;
   final VoidCallback onOpenMoreTools;
   final VoidCallback onAddQuickLaunch;
+  final List<DeviceTool>? onlineTools;
+  final List<DeviceTool>? offlineTools;
+  final VoidCallback? onCopyEndpoint;
   final VoidCallback? onShutdown;
   final VoidCallback? onReboot;
   final void Function(QuickLaunchItem item)? onLaunchQuickItem;
@@ -55,15 +62,22 @@ class DeviceHomePage extends ConsumerWidget {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final connected = ref.watch(farlinkControllerProvider.select(
         (s) => s.windowForDevice(device)?.isConnected == true));
-    final powerSupported = ref.watch(farlinkControllerProvider.select((state) {
-      final session = state.windowForDevice(device);
-      return session == null || (session.isConnected && session.supportsPowerActions &&
-          !session.watchOnly && !session.viewOnlyLocked);
-    }));
+    final powerSupported = ref.watch(farlinkControllerProvider.select(
+        (state) => DeviceTool.canPower(state.windowForDevice(device))));
     final isOnline =
         connected || device.online ||
         device.connected ||
         (device.lan && !device.presenceKnown);
+    final preferred = isOnline ? onlineTools : offlineTools;
+    final order = preferred ?? DeviceTool.defaults(isOnline);
+    final actions = DeviceTool.actions(
+      device: device, online: isOnline, powerSupported: powerSupported,
+      canWake: ctrl.canWakeDevice(device),
+      onShutdown: onShutdown, onReboot: onReboot, onWatch: onWatchMode,
+      onFiles: onFileTransfer, onPorts: onPortForward,
+      onWake: () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
+      onCopy: onCopyEndpoint,
+    );
     final quickItems =
         ref.watch(
           farlinkControllerProvider.select(
@@ -134,98 +148,26 @@ class DeviceHomePage extends ConsumerWidget {
                           ),
                         ),
                         child: Row(
-                          children: isOnline
-                              ? [
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.shutdown,
-                                      label: '关机',
-                                      enabled: powerSupported && onShutdown != null,
-                                      onTap: onShutdown,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.reboot,
-                                      label: '重启',
-                                      enabled: powerSupported && onReboot != null,
-                                      onTap: onReboot,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.viewMode,
-                                      label: '观看模式',
-                                      onTap: onWatchMode,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.fileTransfer,
-                                      label: '文件传输',
-                                      onTap: onFileTransfer,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  SizedBox(
-                                    width: 52,
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.tools,
-                                      onTap: onOpenMoreTools,
-                                    ),
-                                  ),
-                                ]
-                              : [
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.wake,
-                                      label: '远程开机',
-                                      enabled: ctrl.canWakeDevice(device),
-                                      onTap: () => ctrl.wakeDevice(
-                                        device.wakeMac,
-                                        deviceId: device.id,
-                                      ),
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.fileTransfer,
-                                      label: '文件传输',
-                                      enabled: false,
-                                      onTap: onFileTransfer,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.viewMode,
-                                      label: '观看模式',
-                                      enabled: false,
-                                      onTap: onWatchMode,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  Expanded(
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.portMapping,
-                                      label: '端口映射',
-                                      enabled: false,
-                                      onTap: onPortForward,
-                                    ),
-                                  ),
-                                  _VerticalHairline(color: line),
-                                  SizedBox(
-                                    width: 52,
-                                    child: _ToolbarSegmentButton(
-                                      icon: HomeGlyph.tools,
-                                      onTap: onOpenMoreTools,
-                                    ),
-                                  ),
-                                ],
+                          children: [
+                            for (final tool in order.take(DeviceTool.visible)) ...[
+                              Expanded(
+                                child: _ToolbarSegmentButton(
+                                  icon: tool.icon,
+                                  label: tool.label,
+                                  enabled: actions[tool] != null,
+                                  onTap: actions[tool],
+                                ),
+                              ),
+                              _VerticalHairline(color: line),
+                            ],
+                            SizedBox(
+                              width: 52,
+                              child: _ToolbarSegmentButton(
+                                icon: HomeGlyph.tools,
+                                onTap: onOpenMoreTools,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],

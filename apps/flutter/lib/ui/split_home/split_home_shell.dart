@@ -27,6 +27,8 @@ import '../widgets/home_icon.dart';
 import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
 import 'device_home_page.dart';
+import 'device_tools.dart';
+import '../widgets/macos_surface.dart';
 import 'favorites_page.dart';
 import 'macos_favorite_picker.dart';
 import 'mobile_home_shell.dart';
@@ -50,10 +52,31 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     with WidgetsBindingObserver {
   ConnectErrorReport? _shownError;
 
+  // The useful shortcuts differ when the target is offline. Keep both orders.
+  final _toolOrders = <bool, List<DeviceTool>>{};
+
+  Future<void> _loadTools(bool online) async {
+    final value = await macInterfacePreference(online ? 'onlineTools' : 'offlineTools');
+    if (mounted && value != null && !_toolOrders.containsKey(online)) {
+      setState(() => _toolOrders[online] = DeviceTool.restore(online, value));
+    }
+  }
+
+  void _saveTools(bool online, List<DeviceTool> order) {
+    if (!mounted) return;
+    setState(() => _toolOrders[online] = List.unmodifiable(order));
+    unawaited(macInterfacePreference(online ? 'onlineTools' : 'offlineTools',
+        order.map((tool) => tool.name).join(',')));
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      unawaited(_loadTools(true));
+      unawaited(_loadTools(false));
+    }
   }
 
   @override
@@ -702,6 +725,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     }
   }
 
+  void _copyDeviceAddress(DeviceEntry device) {
+    final target = device.lan ? device.endpoint : device.id;
+    Clipboard.setData(ClipboardData(text: target));
+    ref.read(farlinkControllerProvider.notifier).emitToast('已复制 $target');
+  }
+
   void _openMoreTools(DeviceEntry device) {
     final state = ref.read(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
@@ -802,21 +831,26 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       return;
     }
+    final session = state.windowForDevice(device);
+    final online = session?.isConnected == true || device.online ||
+        device.connected || (device.lan && !device.presenceKnown);
     showShadDialog<void>(
       context: context,
       barrierColor: _deviceDialogBarrier,
       builder: (_) => MoreToolsDialog(
+        online: online,
+        order: _toolOrders[online],
+        onSaveOrder: (order) => _saveTools(online, order),
+        powerSupported: DeviceTool.canPower(session),
+        onShutdown: () => unawaited(_powerAction(device, reboot: false)),
+        onReboot: () => unawaited(_powerAction(device, reboot: true)),
         device: device,
         canWakeOverride: canWake,
         onFileTransfer: () => _connectTool(device, SessionToolIntent.files),
         onPortForward: () => _connectTool(device, SessionToolIntent.ports),
         onWatchMode: () => _connectDevice(device, viewOnly: true),
         onWake: () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
-        onCopyEndpoint: () {
-          final target = device.lan ? device.endpoint : device.id;
-          Clipboard.setData(ClipboardData(text: target));
-          ctrl.emitToast('已复制 $target');
-        },
+        onCopyEndpoint: () => _copyDeviceAddress(device),
       ),
     );
   }
@@ -1429,6 +1463,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             onPortForward: () =>
                 _connectTool(selectedDevice, SessionToolIntent.ports),
             onOpenMoreTools: () => _openMoreTools(selectedDevice),
+            onlineTools: _toolOrders[true],
+            offlineTools: _toolOrders[false],
+            onCopyEndpoint: () => _copyDeviceAddress(selectedDevice),
             onAddQuickLaunch: () => _openAddQuickLaunch(selectedDevice),
             onShutdown: () =>
                 unawaited(_powerAction(selectedDevice, reboot: false)),

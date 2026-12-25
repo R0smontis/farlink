@@ -5,6 +5,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../split_home/device_tools.dart';
+import '../widgets/macos_dialog_button.dart';
 import '../widgets/home_icon.dart';
 
 /// Device tools available for the selected device.
@@ -13,6 +15,12 @@ class MoreToolsDialog extends StatelessWidget {
     super.key,
     required this.device,
     this.canWakeOverride,
+    this.online,
+    this.order,
+    this.onSaveOrder,
+    this.powerSupported = false,
+    this.onShutdown,
+    this.onReboot,
     required this.onFileTransfer,
     required this.onPortForward,
     required this.onWatchMode,
@@ -22,6 +30,12 @@ class MoreToolsDialog extends StatelessWidget {
 
   final DeviceEntry device;
   final bool? canWakeOverride;
+  final bool? online;
+  final bool powerSupported;
+  final List<DeviceTool>? order;
+  final ValueChanged<List<DeviceTool>>? onSaveOrder;
+  final VoidCallback? onShutdown;
+  final VoidCallback? onReboot;
   final VoidCallback onFileTransfer;
   final VoidCallback onPortForward;
   final VoidCallback onWatchMode;
@@ -37,51 +51,42 @@ class MoreToolsDialog extends StatelessWidget {
         device.connected ||
         (device.lan && !device.presenceKnown);
 
+    if (isMacOS) {
+      final active = online ?? isOnline;
+      return _MacToolPanel(
+        order: order ?? DeviceTool.defaults(active),
+        onSave: onSaveOrder,
+        actions: DeviceTool.actions(
+          device: device,
+          online: active,
+          powerSupported: powerSupported,
+          canWake: canWake,
+          onShutdown: onShutdown,
+          onReboot: onReboot,
+          onWatch: onWatchMode,
+          onFiles: onFileTransfer,
+          onPorts: onPortForward,
+          onWake: onWake,
+          onCopy: onCopyEndpoint,
+        ),
+      );
+    }
     return ShadDialog(
-      constraints: isMacOS ? const BoxConstraints(maxWidth: 540) : null,
-      padding: isMacOS ? EdgeInsets.zero : null,
-      gap: isMacOS ? 0 : null,
-      radius: isMacOS ? BorderRadius.circular(16) : null,
-      removeBorderRadiusWhenTiny: isMacOS ? false : null,
-      border: isMacOS ? const Border() : null,
-      backgroundColor: isMacOS ? FarlinkTokens.of(context).workspaceBg : null,
       closeIcon: const HomeDialogClose(),
-      titleTextAlign: isMacOS ? TextAlign.start : null,
-      titlePinned: isMacOS ? true : null,
-      title: isMacOS
-          ? const Padding(
-              padding: EdgeInsets.fromLTRB(18, 25, 44, 35),
-              child: Text(
-                '更多工具',
-                style: TextStyle(
-                  fontSize: 19,
-                  height: 26 / 19,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            )
-          : const Text('更多工具'),
-      actionsAxis: isMacOS ? Axis.vertical : null,
-      expandActionsWhenTiny: isMacOS ? false : null,
+      title: const Text('更多工具'),
       actions: [
-        if (isMacOS)
-          _macFooter(context)
-        else
-          ShadButton.outline(
-            size: ShadButtonSize.sm,
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('关闭'),
-          ),
+        ShadButton.outline(
+          size: ShadButtonSize.sm,
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
       ],
       child: SizedBox(
-        width: isMacOS ? 540 : 380,
+        width: 380,
         child: Padding(
-          padding: isMacOS
-              ? const EdgeInsets.fromLTRB(20, 0, 20, 26)
-              : const EdgeInsets.symmetric(vertical: 8),
+          padding: const EdgeInsets.symmetric(vertical: 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
-            spacing: isMacOS ? 9 : 0,
             children: [
               _MoreToolRow(
                 icon: HomeGlyph.moreFileTransfer,
@@ -110,7 +115,7 @@ class MoreToolsDialog extends StatelessWidget {
                   onPortForward();
                 },
               ),
-              if (!isMacOS) const SizedBox(height: 6),
+              const SizedBox(height: 6),
               _MoreToolRow(
                 icon: HomeGlyph.moreWake,
                 label: '远程开机',
@@ -123,7 +128,9 @@ class MoreToolsDialog extends StatelessWidget {
               _MoreToolRow(
                 icon: HomeGlyph.copy,
                 label: '复制设备地址',
-                enabled: (device.lan ? device.endpoint : device.id).trim().isNotEmpty,
+                enabled: (device.lan ? device.endpoint : device.id)
+                    .trim()
+                    .isNotEmpty,
                 onTap: () {
                   Navigator.of(context).pop();
                   onCopyEndpoint();
@@ -135,38 +142,178 @@ class MoreToolsDialog extends StatelessWidget {
       ),
     );
   }
+}
 
-  Widget _macFooter(BuildContext context) {
+class _MacToolPanel extends StatefulWidget {
+  const _MacToolPanel({
+    required this.order,
+    required this.actions,
+    this.onSave,
+  });
+  final List<DeviceTool> order;
+  final Map<DeviceTool, VoidCallback?> actions;
+  final ValueChanged<List<DeviceTool>>? onSave;
+
+  @override
+  State<_MacToolPanel> createState() => _MacToolPanelState();
+}
+
+class _MacToolPanelState extends State<_MacToolPanel> {
+  List<DeviceTool>? _draft;
+  late List<DeviceTool> _order = widget.order;
+
+  void _move(int from, int to) {
+    final draft = _draft;
+    if (draft == null || from == to) return;
+    setState(() => draft.insert(to, draft.removeAt(from)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    return Container(
-      alignment: Alignment.centerRight,
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 15),
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(
-            color: isDark ? tokens.border : const Color(0xFFF0F0F0),
+    final editing = _draft != null;
+    final tools = _draft ?? _order;
+    return ShadDialog(
+      constraints: const BoxConstraints(maxWidth: 540, maxHeight: 632),
+      padding: EdgeInsets.zero,
+      gap: 0,
+      scrollable: false,
+      radius: BorderRadius.circular(16),
+      removeBorderRadiusWhenTiny: false,
+      border: const Border(),
+      backgroundColor: tokens.workspaceBg,
+      closeIcon: const SizedBox.shrink(),
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 36),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        editing ? '调整顺序' : '更多工具',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 19,
+                          color: tokens.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (!editing && widget.onSave != null)
+                  ShadButton.ghost(
+                    size: ShadButtonSize.sm,
+                    onPressed: () => setState(() => _draft = [..._order]),
+                    child: Text(
+                      '调整顺序',
+                      style: TextStyle(color: tokens.brandBlue),
+                    ),
+                  ),
+              ],
+            ),
           ),
-        ),
-      ),
-      child: ShadButton.ghost(
-        // Let the label grow, keeping a 36 pt hit area for the 24 pt fill.
-        height: 0,
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        foregroundColor: tokens.textPrimary,
-        hoverForegroundColor: tokens.textPrimary,
-        hoverBackgroundColor: tokens.textPrimary.withValues(alpha: .06),
-        onPressed: () => Navigator.of(context).pop(),
-        child: Container(
-          alignment: Alignment.center,
-          constraints: const BoxConstraints(minWidth: 80, minHeight: 24),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-          decoration: BoxDecoration(
-            color: isDark ? const Color(0x18FFFFFF) : const Color(0x13000000),
-            borderRadius: farlinkPanelRadius,
+          Expanded(
+            child: ReorderableList(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              itemCount: tools.length,
+              onReorderItem: _move,
+              itemBuilder: (context, i) {
+                final tool = tools[i];
+                final action = widget.actions[tool];
+                return Padding(
+                  key: ValueKey(tool),
+                  padding: const EdgeInsets.only(bottom: 9),
+                  child: _MoreToolRow(
+                    icon: tool.listIcon ?? tool.icon,
+                    label: tool.label,
+                    inToolbar: i < DeviceTool.visible,
+                    enabled: action != null,
+                    onTap: () {
+                      Navigator.of(context).pop();
+                      action?.call();
+                    },
+                    trailing: editing
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final step in [-1, 1])
+                                ShadIconButton.ghost(
+                                  width: 26,
+                                  height: 30,
+                                  padding: EdgeInsets.zero,
+                                  enabled:
+                                      i + step >= 0 && i + step < tools.length,
+                                  onPressed:
+                                      i + step < 0 || i + step >= tools.length
+                                      ? null
+                                      : () => _move(i, i + step),
+                                  icon: Icon(
+                                    step < 0
+                                        ? LucideIcons.chevronUp
+                                        : LucideIcons.chevronDown,
+                                    size: 16,
+                                    semanticLabel: step < 0
+                                        ? '上移${tool.label}'
+                                        : '下移${tool.label}',
+                                  ),
+                                ),
+                              ReorderableDragStartListener(
+                                index: i,
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.grab,
+                                  child: SizedBox(
+                                    width: 32,
+                                    height: 36,
+                                    child: Icon(
+                                      LucideIcons.gripVertical,
+                                      size: 18,
+                                      color: tokens.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          )
+                        : null,
+                  ),
+                );
+              },
+            ),
           ),
-          child: const Text('关闭', style: TextStyle(fontSize: 13, height: 1.4)),
-        ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11.5),
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: tokens.separator)),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    editing ? '前四项显示在主页' : '灰色背景表示已在主页显示',
+                    style: TextStyle(fontSize: 12, color: tokens.textSecondary),
+                  ),
+                ),
+                if (editing) ...[
+                  MacDialogButton('取消', () => setState(() => _draft = null)),
+                  const SizedBox(width: 8),
+                  MacDialogButton('完成', () {
+                    widget.onSave!(tools);
+                    setState(() {
+                      _order = tools;
+                      _draft = null;
+                    });
+                  }, primary: true),
+                ] else
+                  MacDialogButton('关闭', () => Navigator.of(context).pop()),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -178,12 +325,16 @@ class _MoreToolRow extends StatefulWidget {
     required this.label,
     required this.onTap,
     this.enabled = true,
+    this.inToolbar = false,
+    this.trailing,
   });
 
   final HomeGlyph icon;
   final String label;
   final VoidCallback onTap;
   final bool enabled;
+  final bool inToolbar;
+  final Widget? trailing;
 
   @override
   State<_MoreToolRow> createState() => _MoreToolRowState();
@@ -201,13 +352,15 @@ class _MoreToolRowState extends State<_MoreToolRow> {
         ? const Color(0xFF95989D)
         : tokens.textMuted;
     final fg = widget.enabled ? tokens.textPrimary : muted;
-    final hovered = widget.enabled && _hovered;
+    final interactive = widget.enabled && widget.trailing == null;
+    final hovered = interactive && _hovered;
     final Color bg;
-    if (isMacOS && !isDark) {
-      final inToolbar =
-          widget.icon == HomeGlyph.moreFileTransfer ||
-          widget.icon == HomeGlyph.moreWake;
-      final fill = inToolbar ? const Color(0xFFE7EAF0) : const Color(0xFFFAFAFA);
+    if (isMacOS) {
+      final fill = isDark
+          ? (widget.inToolbar ? tokens.softButtonHoverBg : tokens.cardBg)
+          : (widget.inToolbar
+                ? const Color(0xFFE7EAF0)
+                : const Color(0xFFFAFAFA));
       bg = hovered ? Color.alphaBlend(const Color(0x0D000000), fill) : fill;
     } else {
       final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
@@ -218,13 +371,15 @@ class _MoreToolRowState extends State<_MoreToolRow> {
     return Padding(
       padding: isMacOS ? EdgeInsets.zero : const EdgeInsets.only(bottom: 8),
       child: MouseRegion(
-        cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-        onEnter: widget.enabled ? (_) => setState(() => _hovered = true) : null,
+        cursor: interactive
+            ? SystemMouseCursors.click
+            : SystemMouseCursors.basic,
+        onEnter: interactive ? (_) => setState(() => _hovered = true) : null,
         onExit: (_) {
           if (_hovered) setState(() => _hovered = false);
         },
         child: GestureDetector(
-          onTap: widget.enabled ? widget.onTap : null,
+          onTap: interactive ? widget.onTap : null,
           child: Container(
             height: isMacOS ? null : 48,
             constraints: isMacOS ? const BoxConstraints(minHeight: 60) : null,
@@ -267,15 +422,16 @@ class _MoreToolRowState extends State<_MoreToolRow> {
                     ),
                   ),
                 ),
-                HomeIcon(
-                  HomeGlyph.right,
-                  size: isMacOS ? 16 : 15,
-                  color: isMacOS
-                      ? tokens.textPrimary.withValues(
-                          alpha: widget.enabled ? .38 : .19,
-                        )
-                      : tokens.textMuted,
-                ),
+                widget.trailing ??
+                    HomeIcon(
+                      HomeGlyph.right,
+                      size: isMacOS ? 16 : 15,
+                      color: isMacOS
+                          ? tokens.textPrimary.withValues(
+                              alpha: widget.enabled ? .38 : .19,
+                            )
+                          : tokens.textMuted,
+                    ),
               ],
             ),
           ),
