@@ -12,6 +12,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
+import 'macos_quick_launch.dart';
 
 bool get _macPreview => defaultTargetPlatform == TargetPlatform.macOS;
 
@@ -560,8 +561,10 @@ class _VerticalHairline extends StatelessWidget {
   }
 }
 
-const _quickLaunchTileWidth = 104.0;
-const _quickLaunchIconSize = 64.0;
+double get _quickLaunchTileWidth =>
+    MacQuickLaunchGrid.enabled ? MacQuickLaunchGrid.tileWidth : 104;
+double get _quickLaunchIconSize =>
+    MacQuickLaunchGrid.enabled ? MacQuickLaunchGrid.iconSize : 64;
 
 /// The applications added for this device as a grid of icons. The last tile
 /// adds one, and 应用管理 turns each icon into a remove button.
@@ -589,6 +592,17 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final managing = _managing && widget.items.isNotEmpty;
+    final mac = MacQuickLaunchGrid.enabled;
+    final tiles = <Widget>[
+      for (final item in widget.items)
+        _QuickLaunchTile(
+          key: ValueKey(item.id),
+          item: item,
+          managing: managing,
+          onTap: () => managing ? widget.onRemove(item) : widget.onLaunch(item),
+        ),
+      if (!managing) _QuickLaunchAddTile(onTap: widget.onAdd),
+    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -598,7 +612,7 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
               child: Text(
                 '快速启动',
                 style: TextStyle(
-                  fontSize: 15,
+                  fontSize: mac ? 14 : 15,
                   fontWeight: FontWeight.w600,
                   color: tokens.textPrimary,
                 ),
@@ -618,11 +632,11 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
                         size: 16,
                         color: tokens.brandBlue,
                       ),
-                      const SizedBox(width: 5),
+                      SizedBox(width: mac ? 2 : 5),
                       Text(
                         managing ? '完成' : '应用管理',
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: mac ? 12 : 13,
                           color: tokens.brandBlue,
                         ),
                       ),
@@ -632,22 +646,15 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
               ),
           ],
         ),
-        const SizedBox(height: 20),
-        Wrap(
-          spacing: 22,
-          runSpacing: 22,
-          children: [
-            for (final item in widget.items)
-              _QuickLaunchTile(
-                key: ValueKey(item.id),
-                item: item,
-                managing: managing,
-                onTap: () =>
-                    managing ? widget.onRemove(item) : widget.onLaunch(item),
-              ),
-            if (!managing) _QuickLaunchAddTile(onTap: widget.onAdd),
-          ],
-        ),
+        SizedBox(height: mac && widget.items.isNotEmpty ? 22 : 20),
+        if (mac)
+          MacQuickLaunchGrid(
+            empty: widget.items.isEmpty,
+            borderColor: tokens.border,
+            children: tiles,
+          )
+        else
+          Wrap(spacing: 22, runSpacing: 22, children: tiles),
       ],
     );
   }
@@ -703,7 +710,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
                     ),
                 ],
               ),
-              const SizedBox(height: 10),
+              SizedBox(height: MacQuickLaunchGrid.enabled ? 8 : 10),
               Text(
                 widget.item.title,
                 maxLines: 2,
@@ -759,7 +766,7 @@ class _QuickLaunchIconState extends State<_QuickLaunchIcon> {
 
   @override
   Widget build(BuildContext context) {
-    const fallback = HomeIcon(HomeGlyph.defaultApp, size: _quickLaunchIconSize);
+    final fallback = HomeIcon(HomeGlyph.defaultApp, size: _quickLaunchIconSize);
     final bytes = _bytes;
     if (bytes == null) return fallback;
     return Image.memory(
@@ -812,7 +819,7 @@ class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
                   ),
                 ),
               ),
-              const SizedBox(height: 10),
+              SizedBox(height: MacQuickLaunchGrid.enabled ? 8 : 10),
               Text(
                 '添加',
                 style: TextStyle(fontSize: 13, color: tokens.textPrimary),
