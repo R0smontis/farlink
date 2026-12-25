@@ -2,6 +2,8 @@ import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
+import 'package:farlink_app/ui/widgets/macos_surface.dart';
+import 'package:farlink_app/ui/widgets/home_icon.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -62,6 +64,47 @@ bool _backHasPrimaryFocus(Finder back, Finder neighbor) {
 }
 
 void main() {
+  testWidgets(
+    'Mac menu opacity changes all panels independently of the small window',
+    (tester) async {
+      tester.view.physicalSize = const Size(1024, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final ctrl = _LocalWindowController();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      Future<void> tap(String label) async {
+        await tester.tap(find.text(label).first);
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+
+      await tester.pump(const Duration(milliseconds: 120));
+      await tap('控制中心');
+      expect(
+        find.byWidgetPredicate(
+          (w) => w is HomeIcon && w.glyph == HomeGlyph.menuWindow,
+        ),
+        findsOneWidget,
+      );
+      await tap('窗口');
+      expect(find.text('小窗不透明度'), findsOneWidget);
+      await tap('菜单不透明度');
+      await tap('50%');
+      final panels = tester.widgetList<MacGlassSurface>(
+        find.byType(MacGlassSurface),
+      );
+      expect(panels, hasLength(3));
+      expect(panels.map((p) => p.opacity), everyElement(.5));
+      expect(ctrl.small, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
   testWidgets(
     'Keyboard can return from the drilled Control Center in a small window',
     variant: const TargetPlatformVariant({TargetPlatform.linux}),

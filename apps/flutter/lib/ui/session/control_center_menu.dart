@@ -17,6 +17,8 @@ import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
+import '../widgets/macos_surface.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
 import 'keyboard_shortcut_settings.dart';
@@ -43,6 +45,7 @@ enum _SubGroup {
   customFps,
   hdrLevels,
   opacity,
+  menuOpacity,
   privacyMode,
   mouseMode,
 }
@@ -79,6 +82,7 @@ double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
   _SubGroup.customFps => 244,
   _SubGroup.hdrLevels => 256,
   _SubGroup.opacity => 218,
+  _SubGroup.menuOpacity => 240,
   _SubGroup.privacyMode => 196,
   _SubGroup.mouseMode => 286,
 };
@@ -330,6 +334,24 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   Timer? _inlineDisplayPollTimer;
   // ShadSlider reads initialValue only when mounted. Replace it on reset.
   int _highlightReset = 0;
+  int _menuOpacity = 70;
+  int _opacityReset = 0;
+  bool _opacityEdited = false;
+  Timer? _opacityWrite;
+
+  void _setMenuOpacity(int value, {bool preset = false}) {
+    setState(() {
+      _menuOpacity = value;
+      _opacityEdited = true;
+      if (preset) _opacityReset++;
+    });
+    _opacityWrite?.cancel();
+    _opacityWrite = Timer(const Duration(milliseconds: 180), _saveOpacity);
+  }
+
+  void _saveOpacity() {
+    unawaited(macInterfacePreference('menuOpacity', _menuOpacity.toString()));
+  }
 
   void _scheduleInlineDisplayPoll(
     RemoteSessionState session,
@@ -429,6 +451,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   @override
   void initState() {
     super.initState();
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      unawaited(macInterfacePreference('menuOpacity').then((value) {
+        final saved = int.tryParse(value ?? '');
+        if (mounted && !_opacityEdited && saved != null) {
+          setState(() => _menuOpacity = saved.clamp(35, 100));
+        }
+      }));
+    }
     unawaited(
       FarlinkNativeBridge.windowDisplayMetrics().then((metrics) {
         if (mounted && metrics != null) {
@@ -444,6 +474,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   @override
   void dispose() {
     _inlineDisplayPollTimer?.cancel();
+    if (_opacityWrite?.isActive == true) {
+      _opacityWrite!.cancel();
+      _saveOpacity();
+    }
     _menuFocus.dispose();
     super.dispose();
   }
@@ -672,7 +706,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       _Group.window: ('窗口', LucideIcons.appWindow),
       _Group.audio: ('声音', LucideIcons.volume2),
       _Group.security: ('安全', LucideIcons.shield),
-      if (!mobile) _Group.peripherals: ('外设', LucideIcons.mouse),
+      if (!mobile) _Group.peripherals: ('外设', macMenu ? LucideIcons.usb : LucideIcons.mouse),
       _Group.tools: ('工具', LucideIcons.box),
       _Group.more: ('更多', LucideIcons.layoutGrid),
     };
@@ -1062,6 +1096,25 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               (v) => ctrl.setSessionBitrate(v.round(), custom: true),
               ' Mbps',
             ),
+          ],
+          _SubGroup.menuOpacity => [
+            slider(
+              '菜单不透明度',
+              _menuOpacity.toDouble(),
+              35,
+              100,
+              (v) => _setMenuOpacity(v.round()),
+              '%',
+              key: ValueKey(('menuOpacity', _opacityReset)),
+            ),
+            choices([
+              for (final pct in const [100, 85, 70, 50])
+                (
+                  '$pct%',
+                  _menuOpacity == pct,
+                  () => _setMenuOpacity(pct, preset: true),
+                ),
+            ], 44),
           ],
           _SubGroup.opacity => [
             slider(
@@ -1485,11 +1538,18 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
             subGroupRow(
-              '不透明度',
+              macMenu ? '小窗不透明度' : '不透明度',
               _SubGroup.opacity,
               icon: LucideIcons.blend,
               inlineTag: '${(state.smallWindowOpacity * 100).round()}%',
             ),
+            if (macMenu)
+              subGroupRow(
+                '菜单不透明度',
+                _SubGroup.menuOpacity,
+                icon: LucideIcons.blend,
+                inlineTag: '$_menuOpacity%',
+              ),
           ],
         ],
         _Group.audio => [
@@ -1763,44 +1823,56 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ? const Color(0xE622252C)
             : (macMenu ? const Color(0xF0E8EDF4) : const Color(0xEAF2F3F5));
 
-        Widget surface(List<Widget> children, {Key? scrollKey, Key? panelKey}) => ClipRRect(
-          key: panelKey,
-          borderRadius: panelRadius,
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: panelColor,
-                borderRadius: panelRadius,
-                border: Border.all(
-                  color: isDark
-                      ? const Color(0x2EFFFFFF)
-                      : const Color(0xAAFFFFFF),
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x33000000),
-                    blurRadius: 24,
-                    offset: Offset(0, 10),
-                  ),
-                ],
-              ),
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                child: SingleChildScrollView(
-                  key: scrollKey,
-                  primary: false,
-                  padding: const EdgeInsets.all(_panelPadding),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: children,
-                  ),
-                ),
+        Widget surface(List<Widget> children, {Key? scrollKey, Key? panelKey}) {
+          final content = Listener(
+            behavior: HitTestBehavior.opaque,
+            child: SingleChildScrollView(
+              key: scrollKey,
+              primary: false,
+              padding: const EdgeInsets.all(_panelPadding),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: children,
               ),
             ),
-          ),
-        );
+          );
+          if (macMenu) {
+            return MacGlassSurface(
+              key: panelKey,
+              radius: 12,
+              color: panelColor,
+              opacity: _menuOpacity / 100,
+              child: ClipRRect(borderRadius: panelRadius, child: content),
+            );
+          }
+          return ClipRRect(
+            key: panelKey,
+            borderRadius: panelRadius,
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: panelColor,
+                  borderRadius: panelRadius,
+                  border: Border.all(
+                    color: isDark
+                        ? const Color(0x2EFFFFFF)
+                        : const Color(0xAAFFFFFF),
+                  ),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x33000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 10),
+                    ),
+                  ],
+                ),
+                child: content,
+              ),
+            ),
+          );
+        }
 
         Widget groupRow(_Group group) {
           final (label, icon) = groups[group]!;
@@ -1977,6 +2049,42 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   }
 }
 
+// Retain the platform-neutral IconData for other platforms and unmapped items.
+final _macMenuIcons = <IconData, HomeGlyph>{
+  LucideIcons.appWindow: HomeGlyph.menuWindow,
+  LucideIcons.volume2: HomeGlyph.menuSound,
+  LucideIcons.mouse: HomeGlyph.menuMouse,
+  LucideIcons.usb: HomeGlyph.menuDevice,
+  LucideIcons.box: HomeGlyph.menuTool,
+  LucideIcons.layoutGrid: HomeGlyph.menuMore,
+  LucideIcons.maximize2: HomeGlyph.menuFullScreen,
+  LucideIcons.logOut: HomeGlyph.menuExit,
+  LucideIcons.repeat: HomeGlyph.menuSwitch,
+  LucideIcons.squarePlus: HomeGlyph.menuVirtual,
+  LucideIcons.sparkles: HomeGlyph.menuSuper,
+  LucideIcons.minus: HomeGlyph.menuRemove,
+  LucideIcons.blend: HomeGlyph.menuOpacity,
+  LucideIcons.folderSync: HomeGlyph.menuFiles,
+  LucideIcons.monitor: HomeGlyph.display,
+  LucideIcons.image: HomeGlyph.preview,
+  LucideIcons.route: HomeGlyph.network,
+  LucideIcons.shield: HomeGlyph.security,
+  LucideIcons.eye: HomeGlyph.viewMode,
+  LucideIcons.minimize2: HomeGlyph.menuFullScreen,
+  LucideIcons.eyeOff: HomeGlyph.privacy,
+  LucideIcons.lock: HomeGlyph.lock,
+  LucideIcons.rotateCw: HomeGlyph.reboot,
+  LucideIcons.power: HomeGlyph.shutdown,
+  LucideIcons.arrowLeftRight: HomeGlyph.menuSwitch,
+  LucideIcons.keyboard: HomeGlyph.shortcuts,
+  LucideIcons.mic: HomeGlyph.mic,
+  LucideIcons.cable: HomeGlyph.portMapping,
+  LucideIcons.copy: HomeGlyph.copy,
+  LucideIcons.clipboardList: HomeGlyph.clipboard,
+  LucideIcons.pictureInPicture2: HomeGlyph.smallWindow,
+  LucideIcons.scan: HomeGlyph.display,
+};
+
 class _MenuActionRow extends StatefulWidget {
   const _MenuActionRow({
     required this.label,
@@ -2049,6 +2157,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
 
     final hasSubtitle = widget.subtitle != null && widget.subtitle!.isNotEmpty;
     final macMenu = _useMacMenuStyle(widget.mobile);
+    final glyph = macMenu ? _macMenuIcons[widget.icon] : null;
     final rowRadius = macMenu
         ? const BorderRadius.all(Radius.circular(6))
         : farlinkCompactButtonRadius;
@@ -2095,6 +2204,8 @@ class _MenuActionRowState extends State<_MenuActionRow> {
                   width: macMenu ? 16 : 18,
                   child: widget.checked == true
                       ? Icon(LucideIcons.check, size: 14, color: fgColor)
+                      : glyph != null
+                      ? HomeIcon(glyph, size: 16, color: fgColor)
                       : widget.icon != null
                       ? Icon(widget.icon, size: 14.5, color: fgColor)
                       : null,
