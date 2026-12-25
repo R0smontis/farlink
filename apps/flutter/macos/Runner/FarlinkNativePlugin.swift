@@ -921,6 +921,43 @@ private final class FarlinkGlassFactory: NSObject, FlutterPlatformViewFactory {
   }
 }
 
+// Let AppKit own the entire popup, including its shadow, hover highlight,
+// keyboard tracking and edge positioning. Embedding a glass NSView inside a
+// clipped Flutter popover loses part of the material around its edges.
+private final class DeviceActionMenu: NSObject {
+  private var selection: String?
+
+  @objc private func choose(_ item: NSMenuItem) {
+    selection = item.representedObject as? String
+  }
+
+  func present(in view: NSView, x: CGFloat, y: CGFloat, dark: Bool,
+               items: [[String: String]]) -> String? {
+    let menu = NSMenu()
+    menu.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    menu.minimumWidth = 140
+    menu.autoenablesItems = false
+    for entry in items {
+      guard let id = entry["id"], let label = entry["label"],
+            let symbol = entry["symbol"] else { continue }
+      if id == "delete" { menu.addItem(.separator()) }
+      let item = menu.addItem(withTitle: label, action: #selector(choose(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = id
+      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+      #if compiler(>=6.4)
+      if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
+      #endif
+    }
+    // AppKit includes a five-point inset in its popup positioning rect.
+    // Leave the visible top edge flush with the bottom of the tap target.
+    let edge = y + 5
+    let point = NSPoint(x: view.bounds.minX + x - menu.size.width / 2,
+                        y: view.isFlipped ? view.bounds.minY + edge : view.bounds.maxY - edge)
+    return menu.popUp(positioning: nil, at: point, in: view) ? selection : nil
+  }
+}
+
 final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, FlutterPlatformViewFactory {
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
@@ -1086,6 +1123,24 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
+    case "showDeviceActionMenu":
+      guard let x = args["x"] as? NSNumber, let y = args["y"] as? NSNumber,
+            let items = args["items"] as? [[String: String]], !items.isEmpty,
+            let view = mainViewController?.view, view.window != nil else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      // Begin tracking after returning from Flutter's pointer-up dispatch.
+      DispatchQueue.main.async { [weak view] in
+        guard let view, view.window != nil else { result(nil); return }
+        // NSMenuItem.target is weak. Keep the target alive through tracking.
+        let handler = DeviceActionMenu()
+        let selection = withExtendedLifetime(handler) {
+          handler.present(in: view, x: CGFloat(x.doubleValue), y: CGFloat(y.doubleValue),
+                          dark: args["dark"] as? Bool == true, items: items)
+        }
+        result(selection)
+      }
     case "macGlassSupported":
       result(FarlinkGlassFactory.supported)
     case "macInterfacePreference":

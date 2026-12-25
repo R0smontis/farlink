@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -42,6 +43,50 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
 class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
   final _statusPopoverCtrl = ShadPopoverController();
   final _deviceMoreCtrl = ShadPopoverController();
+  bool _menuTracking = false;
+
+  Future<void> _showDeviceMenu(
+    BuildContext anchor,
+    DeviceEntry device,
+    List<_DeviceAction> actions,
+  ) async {
+    if (_menuTracking) return;
+    final box = anchor.findRenderObject() as RenderBox;
+    final point = box.localToGlobal(box.size.bottomCenter(Offset.zero));
+    final dark = ShadTheme.of(anchor).brightness == Brightness.dark;
+    setState(() => _menuTracking = true);
+    try {
+      final result = await const MethodChannel('cn.farlink.app/native')
+          .invokeMethod<String>('showDeviceActionMenu', {
+            'x': point.dx,
+            'y': point.dy,
+            'dark': dark,
+            'items': [
+              for (final action in actions)
+                {
+                  'id': action.id,
+                  'label': action.label,
+                  'symbol': action.symbol,
+                },
+            ],
+          });
+      // A cancelled native menu must never open a second (Flutter) popup.
+      if (!mounted ||
+          result == null ||
+          ref.read(homeSelectedDeviceProvider)?.id != device.id ||
+          ref.read(farlinkControllerProvider).section !=
+              HomeSection.deviceDetail) {
+        return;
+      }
+      actions.where((a) => a.id == result).firstOrNull?.invoke();
+    } on MissingPluginException {
+      if (mounted) _deviceMoreCtrl.toggle();
+    } on PlatformException {
+      if (mounted) _deviceMoreCtrl.toggle();
+    } finally {
+      if (mounted) setState(() => _menuTracking = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -239,6 +284,45 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           device.online ||
           device.connected ||
           (device.lan && !device.presenceKnown);
+      final actions = <_DeviceAction>[
+        _DeviceAction(
+          'favorite',
+          isFav ? '取消收藏' : '添加到收藏',
+          HomeGlyph.bookmark,
+          isFav ? 'bookmark.fill' : 'bookmark',
+          () => ctrl.toggleFavorite(device.id),
+        ),
+        if (device.wakeMac.isNotEmpty)
+          _DeviceAction(
+            'wake',
+            '远程开机',
+            HomeGlyph.wakeMenu,
+            'power',
+            () => ctrl.wakeDevice(device.wakeMac),
+          ),
+        _DeviceAction(
+          'rename',
+          '修改备注',
+          HomeGlyph.rename,
+          'pencil',
+          () => widget.onRenameDevice(device),
+        ),
+        if (widget.onEditPreferences case final edit?)
+          _DeviceAction(
+            'preferences',
+            '设备偏好设置',
+            HomeGlyph.preferences,
+            'gearshape',
+            () => edit(device),
+          ),
+        _DeviceAction(
+          'delete',
+          '删除设备',
+          HomeGlyph.delete,
+          'trash',
+          () => widget.onDeleteDevice(device),
+        ),
+      ];
       return Row(
         children: [
           IgnorePointer(
@@ -303,35 +387,18 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                 ? const ShadAnchorAuto(offset: Offset.zero)
                 : const ShadAnchorAuto(offset: Offset(0, 6)),
             popover: (_) => _DeviceMorePopover(
-              isFavorite: isFav,
-              hasWakeMac: device.wakeMac.isNotEmpty,
-              onToggleFavorite: () {
-                _deviceMoreCtrl.hide();
-                ctrl.toggleFavorite(device.id);
-              },
-              onWake: () {
-                _deviceMoreCtrl.hide();
-                ctrl.wakeDevice(device.wakeMac);
-              },
-              onRename: () {
-                _deviceMoreCtrl.hide();
-                widget.onRenameDevice(device);
-              },
-              onEditPreferences: widget.onEditPreferences == null
-                  ? null
-                  : () {
-                      _deviceMoreCtrl.hide();
-                      widget.onEditPreferences!(device);
-                    },
-              onDelete: () {
-                _deviceMoreCtrl.hide();
-                widget.onDeleteDevice(device);
-              },
+              actions: actions,
+              onDismiss: _deviceMoreCtrl.hide,
             ),
-            child: _IconTapTarget(
-              icon: HomeGlyph.titleMore,
-              color: isMac ? tokens.textMuted : tokens.textPrimary,
-              onTap: _deviceMoreCtrl.toggle,
+            child: Builder(
+              builder: (anchor) => _IconTapTarget(
+                icon: HomeGlyph.titleMore,
+                color: isMac ? tokens.textMuted : tokens.textPrimary,
+                selected: _menuTracking,
+                onTap: isMac
+                    ? () => unawaited(_showDeviceMenu(anchor, device, actions))
+                    : _deviceMoreCtrl.toggle,
+              ),
             ),
           ),
         ],
@@ -382,6 +449,7 @@ class _CapsuleIconButton extends StatefulWidget {
 
 class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
@@ -391,15 +459,22 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() => _hovered = _pressed = false),
       child: GestureDetector(
         behavior: isMac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
+        onTapDown: isMac ? (_) => setState(() => _pressed = true) : null,
+        onTapUp: isMac ? (_) => setState(() => _pressed = false) : null,
+        onTapCancel: isMac ? () => setState(() => _pressed = false) : null,
         child: Container(
           width: 36,
           height: isMac ? 36 : 28,
           decoration: BoxDecoration(
-            color: _hovered ? hoverBg : hoverBg.withValues(alpha: 0),
+            color: _pressed
+                ? tokens.textPrimary.withValues(alpha: .15)
+                : _hovered
+                ? hoverBg
+                : hoverBg.withValues(alpha: 0),
             borderRadius: isMac
                 ? BorderRadius.circular(18)
                 : farlinkButtonRadius,
@@ -447,11 +522,13 @@ class _IconTapTarget extends StatefulWidget {
   const _IconTapTarget({
     required this.icon,
     required this.color,
+    required this.selected,
     required this.onTap,
   });
 
   final HomeGlyph icon;
   final Color color;
+  final bool selected;
   final VoidCallback onTap;
 
   @override
@@ -460,6 +537,7 @@ class _IconTapTarget extends StatefulWidget {
 
 class _IconTapTargetState extends State<_IconTapTarget> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
@@ -468,15 +546,20 @@ class _IconTapTargetState extends State<_IconTapTarget> {
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() => _hovered = _pressed = false),
       child: GestureDetector(
         behavior: isMac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
+        onTapDown: isMac ? (_) => setState(() => _pressed = true) : null,
+        onTapUp: isMac ? (_) => setState(() => _pressed = false) : null,
+        onTapCancel: isMac ? () => setState(() => _pressed = false) : null,
         child: Container(
           width: isMac ? 30 : 26,
           height: isMac ? 30 : 26,
           decoration: BoxDecoration(
-            color: _hovered
+            color: widget.selected || _pressed
+                ? tokens.textPrimary.withValues(alpha: .15)
+                : _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: isMac
@@ -487,7 +570,9 @@ class _IconTapTargetState extends State<_IconTapTarget> {
           child: HomeIcon(
             widget.icon,
             size: 20,
-            color: isMac && _hovered ? tokens.textPrimary : widget.color,
+            color: isMac && (_hovered || widget.selected)
+                ? tokens.textPrimary
+                : widget.color,
             semanticLabel: '更多设备操作',
           ),
         ),
@@ -507,7 +592,8 @@ class _HomeWindowsCaptionControls extends StatefulWidget {
 }
 
 class _HomeWindowsCaptionControlsState
-    extends State<_HomeWindowsCaptionControls> with WindowListener {
+    extends State<_HomeWindowsCaptionControls>
+    with WindowListener {
   bool _maximized = false;
 
   @override
@@ -584,24 +670,21 @@ class _HomeWindowsCaptionControlsState
   );
 }
 
-class _DeviceMorePopover extends StatelessWidget {
-  const _DeviceMorePopover({
-    required this.isFavorite,
-    required this.hasWakeMac,
-    required this.onToggleFavorite,
-    required this.onWake,
-    required this.onRename,
-    this.onEditPreferences,
-    required this.onDelete,
-  });
+class _DeviceAction {
+  const _DeviceAction(this.id, this.label, this.icon, this.symbol, this.invoke);
 
-  final bool isFavorite;
-  final bool hasWakeMac;
-  final VoidCallback onToggleFavorite;
-  final VoidCallback onWake;
-  final VoidCallback onRename;
-  final VoidCallback? onEditPreferences;
-  final VoidCallback onDelete;
+  final String id;
+  final String label;
+  final HomeGlyph icon;
+  final String symbol;
+  final VoidCallback invoke;
+}
+
+class _DeviceMorePopover extends StatelessWidget {
+  const _DeviceMorePopover({required this.actions, required this.onDismiss});
+
+  final List<_DeviceAction> actions;
+  final VoidCallback onDismiss;
 
   @override
   Widget build(BuildContext context) {
@@ -615,48 +698,34 @@ class _DeviceMorePopover extends StatelessWidget {
     final panel = Container(
       width: isMac ? 144 : 164,
       padding: const EdgeInsets.symmetric(vertical: 5),
-      decoration: isMac ? null : BoxDecoration(
-        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-        borderRadius: radius,
-        border: Border.all(color: tokens.border),
-        boxShadow: shadow,
-      ),
+      decoration: isMac
+          ? null
+          : BoxDecoration(
+              color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
+              borderRadius: radius,
+              border: Border.all(color: tokens.border),
+              boxShadow: shadow,
+            ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          _PopoverMenuItem(
-            icon: HomeGlyph.bookmark,
-            label: isFavorite ? '取消收藏' : '添加到收藏',
-            onTap: onToggleFavorite,
-          ),
-          if (hasWakeMac)
+          for (final action in actions) ...[
+            if (action.id == 'delete')
+              Container(
+                height: isMac ? 0.5 : 1,
+                margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                color: tokens.separator,
+              ),
             _PopoverMenuItem(
-              icon: HomeGlyph.wakeMenu,
-              label: '远程开机',
-              onTap: onWake,
+              icon: action.icon,
+              label: action.label,
+              destructive: action.id == 'delete',
+              onTap: () {
+                onDismiss();
+                action.invoke();
+              },
             ),
-          _PopoverMenuItem(
-            icon: HomeGlyph.rename,
-            label: '修改备注',
-            onTap: onRename,
-          ),
-          if (onEditPreferences != null)
-            _PopoverMenuItem(
-              icon: HomeGlyph.preferences,
-              label: '设备偏好设置',
-              onTap: onEditPreferences!,
-            ),
-          Container(
-            height: isMac ? 0.5 : 1,
-            margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            color: tokens.separator,
-          ),
-          _PopoverMenuItem(
-            icon: HomeGlyph.delete,
-            label: '删除设备',
-            destructive: true,
-            onTap: onDelete,
-          ),
+          ],
         ],
       ),
     );
