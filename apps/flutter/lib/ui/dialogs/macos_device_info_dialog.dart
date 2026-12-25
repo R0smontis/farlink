@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
+import '../widgets/macos_dialog_button.dart';
 
 class MacDeviceInfoDialog extends StatelessWidget {
   const MacDeviceInfoDialog({
@@ -29,30 +30,10 @@ class MacDeviceInfoDialog extends StatelessWidget {
     final dark = ShadTheme.of(context).brightness == Brightness.dark;
     final line = dark ? tokens.separator : const Color(0xFFECECEC);
     Widget button(String label, VoidCallback? next, {bool primary = false}) {
-      final fill = primary ? tokens.brandBlue : tokens.softButtonBg;
-      final color = primary ? tokens.onBrand : tokens.textPrimary;
-      return ShadButton(
-        height: 0,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-        backgroundColor: fill,
-        hoverBackgroundColor: primary
-            ? fill.withValues(alpha: .85)
-            : tokens.softButtonHoverBg,
-        foregroundColor: color,
-        hoverForegroundColor: color,
-        onPressed: () {
-          Navigator.of(context).pop();
-          next?.call();
-        },
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 52),
-          child: Text(
-            label,
-            textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 13, height: 1.25),
-          ),
-        ),
-      );
+      return MacDialogButton(label, () {
+        Navigator.of(context).pop();
+        next?.call();
+      }, primary: primary);
     }
 
     Widget group(List<(String, String)> rows, {Widget? action}) => Container(
@@ -146,7 +127,7 @@ class MacDeviceInfoDialog extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 20,
-                  vertical: 17,
+                  vertical: 11.5,
                 ),
                 child: Row(
                   children: [
