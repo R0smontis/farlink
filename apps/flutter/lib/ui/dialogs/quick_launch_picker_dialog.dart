@@ -9,6 +9,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/macos_dialog_button.dart';
 import '../widgets/home_icon.dart';
 
 /// UU-Remote-style installed application picker for Quick Launch:
@@ -154,10 +155,9 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
   Widget _macHeader(FarlinkTokens tokens) {
     const searchStyle = TextStyle(fontSize: 13, height: 1.3);
     const hitPadding = EdgeInsets.symmetric(vertical: 7);
-    // Leave room for HomeDialogClose and the search focus ring.
     return Container(
       constraints: const BoxConstraints(minHeight: 62),
-      padding: const EdgeInsets.fromLTRB(18, 12, 40, 12),
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
       child: LayoutBuilder(
         builder: (context, bounds) => Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -222,51 +222,9 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
 
   Widget _macFooter(
     FarlinkTokens tokens,
-    bool isDark,
     String addLabel,
     bool canSubmit,
   ) {
-    Widget button(String label, VoidCallback? onPressed, {bool primary = false}) {
-      final enabled = onPressed != null;
-      final filled = primary && enabled;
-      final neutral = isDark
-          ? tokens.softButtonHoverBg
-          : const Color(0xFFECECEC);
-      final labelColor = enabled || isDark
-          ? tokens.textPrimary
-          : tokens.textSecondary;
-      return ShadButton.ghost(
-        enabled: enabled,
-        onPressed: onPressed,
-        // The 24 pt face sits inside the original 36 pt hit target.
-        height: 0,
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        hoverBackgroundColor: tokens.textPrimary.withValues(alpha: .05),
-        pressedBackgroundColor: tokens.textPrimary.withValues(alpha: .10),
-        child: Container(
-          constraints: const BoxConstraints(minWidth: 72, minHeight: 24),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: filled ? tokens.brandBlue : neutral,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          child: Center(
-            widthFactor: 1,
-            heightFactor: 1,
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 13,
-                height: 1.3,
-                fontWeight: FontWeight.w500,
-                color: filled ? tokens.onBrand : labelColor,
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11.5),
       decoration: BoxDecoration(
@@ -276,8 +234,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
         alignment: WrapAlignment.end,
         spacing: 8,
         children: [
-          button('取消', () => Navigator.of(context).pop()),
-          button(addLabel, canSubmit ? _submit : null, primary: true),
+          MacDialogButton('取消', () => Navigator.of(context).pop()),
+          MacDialogButton(addLabel, canSubmit ? _submit : null, primary: true),
         ],
       ),
     );
@@ -524,9 +482,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                     )
                   : ListView.separated(
                       itemCount: filtered.length,
-                      separatorBuilder: (_, _) => mac
-                          ? Container(height: 1, color: tokens.separator)
-                          : const SizedBox(height: 8),
+                      separatorBuilder: (_, _) => const SizedBox(height: 8),
                       itemBuilder: (ctx, pos) {
                         final idx = filtered[pos];
                         final app = _apps[idx];
@@ -540,9 +496,6 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                           HomeGlyph.defaultApp,
                           size: 36,
                         );
-                        final checkColor = alreadyAdded
-                            ? (mac ? tokens.softButtonHoverBg : tokens.textMuted)
-                            : tokens.brandBlue;
                         final row = GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: alreadyAdded
@@ -555,28 +508,22 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   });
                                 },
                           child: Container(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: mac ? 8 : 14,
-                              vertical: mac ? 11 : 10,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
                             ),
                             decoration: BoxDecoration(
                               color: selected && !alreadyAdded
-                                  ? tokens.brandBlue.withValues(
-                                      alpha: mac ? (isDark ? .20 : .09) : .06,
-                                    )
+                                  ? tokens.brandBlue.withValues(alpha: 0.06)
                                   : (isDark
                                         ? tokens.cardBg
                                         : const Color(0xFFFFFFFF)),
-                              borderRadius: mac
-                                  ? BorderRadius.circular(7)
-                                  : farlinkButtonRadius,
-                              border: mac
-                                  ? null
-                                  : Border.all(
-                                      color: selected && !alreadyAdded
-                                          ? tokens.brandBlue.withValues(alpha: 0.45)
-                                          : tokens.border,
-                                    ),
+                              borderRadius: farlinkButtonRadius,
+                              border: Border.all(
+                                color: selected && !alreadyAdded
+                                    ? tokens.brandBlue.withValues(alpha: 0.45)
+                                    : tokens.border,
+                              ),
                             ),
                             child: Row(
                               children: [
@@ -585,25 +532,25 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   height: 17,
                                   decoration: BoxDecoration(
                                     color: selected
-                                        ? checkColor
+                                        ? (alreadyAdded
+                                              ? tokens.textMuted
+                                              : tokens.brandBlue)
                                         : const Color(0x00000000),
                                     borderRadius: BorderRadius.circular(4),
                                     border: Border.all(
                                       color: selected
-                                          ? checkColor
-                                          : (mac ? tokens.textMuted : tokens.border),
+                                          ? (alreadyAdded
+                                                ? tokens.textMuted
+                                                : tokens.brandBlue)
+                                          : tokens.border,
                                       width: 1.4,
                                     ),
                                   ),
                                   child: selected
-                                      ? HomeIcon(
+                                      ? const HomeIcon(
                                           HomeGlyph.check,
                                           size: 12,
-                                          color: mac
-                                              ? (alreadyAdded
-                                                    ? tokens.textSecondary
-                                                    : tokens.onBrand)
-                                              : const Color(0xFFFFFFFF),
+                                          color: Color(0xFFFFFFFF),
                                         )
                                       : null,
                                 ),
@@ -648,16 +595,12 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             fontSize: 11,
-                                            color: mac && !alreadyAdded
-                                                ? tokens.textSecondary
-                                                : tokens.textMuted,
+                                            color: tokens.textMuted,
                                           ),
                                         ),
                                     ],
                                   ),
                                 ),
-                                if (mac && alreadyAdded)
-                                  const SizedBox(width: 8),
                                 if (alreadyAdded)
                                   Text(
                                     '已添加',
@@ -687,7 +630,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
             ),
 
           if (mac)
-            _macFooter(tokens, isDark, addLabel, canSubmit)
+            _macFooter(tokens, addLabel, canSubmit)
           else ...[
             const SizedBox(height: 14),
             Row(
@@ -714,8 +657,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
       return Padding(
         padding: const EdgeInsets.all(12),
         child: ShadDialog(
-          closeIcon: const HomeDialogClose(),
-          closeIconPosition: const ShadPosition(top: 21, right: 10),
+          closeIcon: const SizedBox.shrink(),
           padding: EdgeInsets.zero,
           radius: BorderRadius.circular(16),
           removeBorderRadiusWhenTiny: false,
