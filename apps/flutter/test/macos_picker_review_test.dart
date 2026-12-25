@@ -2,7 +2,6 @@ import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/quick_launch_picker_dialog.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
