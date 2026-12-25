@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -616,6 +617,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         );
   }
 
+  // Keep the workspace recognizable behind lightweight device dialogs.
+  Color get _deviceDialogBarrier {
+    if (defaultTargetPlatform != TargetPlatform.macOS) {
+      return const Color(0xCC000000);
+    }
+    return ShadTheme.of(context).brightness == Brightness.dark
+        ? const Color(0x66000000)
+        : const Color(0x33000000);
+  }
+
   Future<void> _renameDevice(DeviceEntry device) async {
     final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
     String? next;
@@ -656,6 +667,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     } else {
       next = await showShadDialog<String>(
         context: context,
+        barrierColor: _deviceDialogBarrier,
         builder: (_) => RenameDeviceDialog(initialName: device.displayName),
       );
     }
@@ -792,6 +804,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     }
     showShadDialog<void>(
       context: context,
+      barrierColor: _deviceDialogBarrier,
       builder: (_) => MoreToolsDialog(
         device: device,
         canWakeOverride: canWake,
@@ -850,6 +863,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         List<({String title, String command, String iconBase64})>
       >(
         context: context,
+        barrierColor: _deviceDialogBarrier,
         builder: (_) => QuickLaunchPickerDialog(
           device: device,
           existingCommands: existingCommands,
