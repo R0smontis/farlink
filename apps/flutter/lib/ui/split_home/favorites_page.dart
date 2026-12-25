@@ -1,3 +1,7 @@
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -31,47 +35,68 @@ class FavoritesPage extends ConsumerWidget {
       farlinkControllerProvider.select((value) => value.favoriteDeviceIds),
     );
     final tokens = FarlinkTokens.of(context);
+    final macOS = defaultTargetPlatform == TargetPlatform.macOS;
+    final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final emptyTitleColor = light ? const Color(0xFF1A1A1A) : tokens.textPrimary;
+    final cardSpacing = macOS
+        ? const EdgeInsets.only(bottom: 8)
+        : const EdgeInsets.only(bottom: 10);
     final favs = ref
         .watch(homeDeviceListProvider)
         .where((d) => favoriteIds.contains(d.id))
         .toList();
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(38, 20, 38, 36),
+    final addButton = GestureDetector(
+      behavior: macOS ? HitTestBehavior.opaque : null,
+      onTap: onAddFavorite,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: Container(
+          // Keep the 34 pt hit area around the 24 pt macOS button.
+          margin: macOS ? const EdgeInsets.symmetric(vertical: 5) : null,
+          constraints: macOS
+              ? const BoxConstraints(minWidth: 120, minHeight: 24)
+              : null,
+          height: macOS ? null : 34,
+          padding: macOS
+              ? const EdgeInsets.symmetric(horizontal: 12, vertical: 2)
+              : const EdgeInsets.symmetric(horizontal: 14),
+          alignment: macOS ? null : Alignment.center,
+          decoration: BoxDecoration(
+            color: light ? const Color(0xFFECECEC) : tokens.softButtonBg,
+            borderRadius: macOS ? BorderRadius.circular(6) : farlinkButtonRadius,
+          ),
+          child: Text(
+            '添加收藏设备',
+            textAlign: macOS ? TextAlign.center : null,
+            style: TextStyle(
+              fontSize: macOS ? 13 : 12.5,
+              height: macOS ? 20 / 13 : null,
+              fontWeight: FontWeight.w500,
+              color: light ? const Color(0xFF262626) : tokens.textPrimary,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    Widget centeredEmptyState({required Widget child}) => Center(
+      child: macOS ? SingleChildScrollView(child: child) : child,
+    );
+
+    return _pagePadding(
+      macOS: macOS,
+      empty: favs.isEmpty,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              const Spacer(),
-              GestureDetector(
-                onTap: onAddFavorite,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: Container(
-                    height: 34,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: tokens.softButtonBg,
-                      borderRadius: farlinkButtonRadius,
-                    ),
-                    child: Text(
-                      '添加收藏设备',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: tokens.textPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
+          if (macOS)
+            Align(alignment: Alignment.centerRight, child: addButton)
+          else
+            Row(children: [const Spacer(), addButton]),
           Expanded(
             child: favs.isEmpty
-                ? Center(
+                ? centeredEmptyState(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -94,20 +119,24 @@ class FavoritesPage extends ConsumerWidget {
                           const HomeIcon(HomeGlyph.emptyFavorites, width: 140, size: 100),
                         Text(
                           '暂无收藏',
+                          textAlign: macOS ? TextAlign.center : null,
                           style: TextStyle(
-                            fontSize: 14,
-                            color: tokens.textSecondary,
+                            fontSize: macOS ? 13 : 14,
+                            height: macOS ? 20 / 13 : null,
+                            color: macOS ? emptyTitleColor : tokens.textSecondary,
                           ),
                         ),
                       ],
                     ),
                   )
                 : ListView(
-                    padding: const EdgeInsets.only(top: 16),
+                    padding: macOS
+                        ? const EdgeInsets.only(top: 9, bottom: 28)
+                        : const EdgeInsets.only(top: 16),
                     children: [
                       for (final d in favs)
                         Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
+                          padding: cardSpacing,
                           child: AllDevicesCardRow(
                             device: d,
                             isLocal: false,
@@ -123,6 +152,32 @@ class FavoritesPage extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _pagePadding({
+    required bool macOS,
+    required bool empty,
+    required Widget child,
+  }) {
+    if (!macOS) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(38, 20, 38, 36),
+        child: child,
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final gutter = math.max(
+          math.min(40.0, constraints.maxWidth / 12),
+          (constraints.maxWidth - 760) / 2,
+        );
+        // The button includes 5 pt above and below its visible background.
+        return Padding(
+          padding: EdgeInsets.fromLTRB(gutter, 9, gutter, empty ? 13 : 0),
+          child: child,
+        );
+      },
     );
   }
 }
