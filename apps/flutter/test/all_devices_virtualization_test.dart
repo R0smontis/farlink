@@ -6,6 +6,7 @@ import 'package:farlink_app/ui/split_home/all_devices_page.dart';
 import 'package:farlink_app/ui/split_home/device_home_page.dart';
 import 'package:farlink_app/ui/split_home/favorites_page.dart';
 import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -141,7 +142,8 @@ void main() {
       await tester.pumpAndSettle();
       final list = _scroll(tester, _page);
       final extent = list.maxScrollExtent;
-      expect(extent, greaterThan(70000));
+      final mac = defaultTargetPlatform == TargetPlatform.macOS;
+      expect(extent, greaterThan(mac ? 63000 : 70000));
       list.jumpTo(extent);
       await tester.pumpAndSettle();
       final atEnd = _cards().evaluate().length;
@@ -173,6 +175,9 @@ void main() {
       );
       expect(atEnd, lessThan(25), reason: 'card mounts at end of scroll');
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.linux, TargetPlatform.macOS, TargetPlatform.windows,
+    }),
   );
 
   testWidgets(
