@@ -1,6 +1,9 @@
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../theme/farlink_theme.dart';
 import '../widgets/form_dialog.dart';
 import '../widgets/home_icon.dart';
 
@@ -226,6 +229,17 @@ class _RenameDeviceDialogState extends State<RenameDeviceDialog> {
   late final _ctrl = TextEditingController(text: widget.initialName);
 
   @override
+  void initState() {
+    super.initState();
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      _ctrl.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _ctrl.text.length,
+      );
+    }
+  }
+
+  @override
   void dispose() {
     _ctrl.dispose();
     super.dispose();
@@ -233,30 +247,89 @@ class _RenameDeviceDialogState extends State<RenameDeviceDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    final tokens = FarlinkTokens.of(context);
     return ShadDialog(
-      closeIcon: const HomeDialogClose(),
-      title: const Text('修改设备备注'),
+      constraints: mac ? const BoxConstraints(maxWidth: 392) : null,
+      closeIcon: mac ? const SizedBox.shrink() : const HomeDialogClose(),
+      gap: mac ? 9 : null,
+      padding: mac ? const EdgeInsets.fromLTRB(20, 16, 20, 18) : null,
+      radius: mac ? BorderRadius.circular(16) : null,
+      backgroundColor: mac ? tokens.workspaceBg : null,
+      titleTextAlign: mac ? TextAlign.start : null,
+      title: Text('修改设备备注', style: mac ? const TextStyle(fontSize: 14) : null),
       actions: [
         ShadButton.outline(
           size: ShadButtonSize.sm,
+          height: mac ? 26 : null,
+          width: mac ? 72 : null,
+          backgroundColor: mac ? tokens.softButtonBg : null,
+          foregroundColor: mac ? tokens.textPrimary : null,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
         ShadButton(
           size: ShadButtonSize.sm,
+          height: mac ? 26 : null,
+          width: mac ? 80 : null,
+          padding: mac ? EdgeInsets.zero : null,
           onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
-          child: const Text('保存'),
+          child: Text(mac ? '保存更改' : '保存'),
         ),
       ],
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        child: ShadInput(
-          controller: _ctrl,
-          autofocus: true,
-          placeholder: const Text('设备备注名'),
-          onSubmitted: (_) => Navigator.of(context).pop(_ctrl.text.trim()),
-        ),
-      ),
+      child: mac
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ShadInput(
+                  controller: _ctrl,
+                  autofocus: true,
+                  placeholder: const Text('设备备注名'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 3,
+                  ),
+                  trailing: ShadIconButton.ghost(
+                    icon: Icon(
+                      LucideIcons.circleX,
+                      size: 14,
+                      color: tokens.textMuted,
+                      semanticLabel: '清空备注',
+                    ),
+                    height: 18,
+                    width: 18,
+                    padding: EdgeInsets.zero,
+                    onPressed: _ctrl.clear,
+                  ),
+                  onSubmitted: (_) =>
+                      Navigator.of(context).pop(_ctrl.text.trim()),
+                ),
+                const SizedBox(height: 3),
+                DefaultTextStyle(
+                  style: TextStyle(fontSize: 11, color: tokens.textSecondary),
+                  child: Row(
+                    children: [
+                      const Expanded(child: Text('留空可清除备注')),
+                      ValueListenableBuilder<TextEditingValue>(
+                        valueListenable: _ctrl,
+                        builder: (_, value, _) =>
+                            Text('${value.text.characters.length} 个字符'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: ShadInput(
+                controller: _ctrl,
+                autofocus: true,
+                placeholder: const Text('设备备注名'),
+                onSubmitted: (_) =>
+                    Navigator.of(context).pop(_ctrl.text.trim()),
+              ),
+            ),
     );
   }
 }
