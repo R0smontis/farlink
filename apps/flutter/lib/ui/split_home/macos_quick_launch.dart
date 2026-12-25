@@ -14,7 +14,7 @@ class MacQuickLaunchGrid extends StatelessWidget {
 
   static bool get enabled => defaultTargetPlatform == TargetPlatform.macOS;
   static const tileWidth = 84.0;
-  static const iconSize = 48.0;
+  static const iconSize = 64.0;
   final List<Widget> children;
   final bool empty;
   final Color borderColor;
