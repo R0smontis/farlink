@@ -61,6 +61,7 @@ class _MobileRemoteControlOverlayState
   bool _toolbarCollapsed = false;
   bool _drawerOpen = false;
   bool _keyboardBarOpen = false;
+  SessionVirtualMode? _virtualMode;
   _MobilePanelPage _page = _MobilePanelPage.root;
   final Set<int> _stickyModifiers = <int>{};
 
@@ -779,6 +780,14 @@ class _MobileRemoteControlOverlayState
     RemoteSessionState session,
     Color accent,
   ) {
+    final displays = session.displays;
+    final modes = displays.virtualModes;
+    final mode = modes.contains(_virtualMode) ? _virtualMode : modes.firstOrNull;
+    final canManageVirtual = session.isConnected && !displays.virtualPending &&
+        !session.watchOnly && !session.viewOnlyLocked;
+    final slots = displays.sources.isNotEmpty
+        ? displays.sources.map((source) => source.id)
+        : Iterable<int>.generate(session.displayCount);
     const presets = <(int, String)>[
       (4, '省流'),
       (3, '标清'),
@@ -931,31 +940,55 @@ class _MobileRemoteControlOverlayState
                     );
                   },
                 ),
-                if (session.displays.canCreateMoreVirtual ||
-                    session.displays.hasOwnedVirtual) ...[
+                if (displays.canCreateMoreVirtual) ...[
+                  if (mode != null) ...[
+                    const SizedBox(height: 8),
+                    Row(children: [
+                      for (final size in modes.map((m) => (m.width, m.height)).toSet())
+                        Expanded(child: _SegmentPill(
+                          label: '${size.$2}p',
+                          selected: (mode.width, mode.height) == size,
+                          accent: accent,
+                          onTap: () {
+                            final available = modes.where((m) => (m.width, m.height) == size);
+                            setState(() => _virtualMode = available.firstWhere(
+                                (m) => m.hz == mode.hz, orElse: () => available.first));
+                          },
+                        )),
+                    ]),
+                    Row(children: [
+                      for (final m in modes.where((m) => m.width == mode.width && m.height == mode.height))
+                        Expanded(child: _SegmentPill(
+                          label: '${m.hz} Hz',
+                          selected: m == mode,
+                          accent: accent,
+                          onTap: () => setState(() => _virtualMode = m),
+                        )),
+                    ]),
+                  ],
                   const SizedBox(height: 6),
                   _QuickActionTile(
-                    icon: session.displays.canCreateMoreVirtual
-                        ? LucideIcons.squarePlus
-                        : LucideIcons.minus,
-                    label: session.displays.virtualPending
-                        ? '虚拟屏幕操作中…'
-                        : session.displays.canCreateMoreVirtual
-                        ? (session.displays.ownedVirtualKeys.isEmpty
-                            ? '创建虚拟屏幕'
-                            : '新增虚拟屏幕（${session.displays.ownedVirtualKeys.length}/${SessionDisplays.maxVirtualDisplays}）')
-                        : '移除会话虚拟屏幕',
-                    active: session.displays.hasOwnedVirtual,
+                    icon: LucideIcons.squarePlus,
+                    label: displays.virtualPending ? '虚拟屏幕操作中…' : displays.createVirtualLabel,
+                    active: false,
                     accent: accent,
-                    onTap: session.displays.virtualPending ||
-                            session.watchOnly ||
-                            session.viewOnlyLocked
-                        ? null
-                        : () => ctrl.changeSessionVirtualDisplay(
-                              session,
-                              ref.read(sessionDisplayToolProvider),
-                              create: session.displays.canCreateMoreVirtual,
-                            ),
+                    onTap: canManageVirtual
+                        ? () => ctrl.changeSessionVirtualDisplay(
+                              session, ref.read(sessionDisplayToolProvider), create: true, mode: mode)
+                        : null,
+                  ),
+                ],
+                for (final (index, key) in displays.ownedVirtualKeys.indexed) ...[
+                  const SizedBox(height: 6),
+                  _QuickActionTile(
+                    icon: LucideIcons.minus,
+                    label: displays.removeVirtualLabel(index),
+                    active: false,
+                    accent: accent,
+                    onTap: canManageVirtual
+                        ? () => ctrl.changeSessionVirtualDisplay(
+                              session, ref.read(sessionDisplayToolProvider), create: false, displayKey: key)
+                        : null,
                   ),
                 ],
                 if (sessionSuperScreenError(session.superScreen.error)
@@ -981,20 +1014,14 @@ class _MobileRemoteControlOverlayState
                       ),
                     ),
                   ),
-                if (session.displayCount > 1 ||
-                    session.displays.sources.length > 1) ...[
+                if (slots.length > 1) ...[
                   const SizedBox(height: 12),
                   const Text(
                     '多显示屏切换',
                     style: TextStyle(fontSize: 11.5, color: _textSecondary),
                   ),
                   const SizedBox(height: 6),
-                  for (var i = 0;
-                      i <
-                          (session.displays.sources.length > 1
-                              ? session.displays.sources.length
-                              : session.displayCount);
-                      i++)
+                  for (final i in slots)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 6),
                       child: GestureDetector(
@@ -1018,9 +1045,7 @@ class _MobileRemoteControlOverlayState
                           child: Row(
                             children: [
                               Icon(
-                                i < session.displays.sources.length &&
-                                        session.displays.sources[i].isVirtual ==
-                                            true
+                                displays.byId(i)?.isVirtual == true
                                     ? LucideIcons.sparkles
                                     : LucideIcons.monitor,
                                 size: 15,
@@ -1031,9 +1056,7 @@ class _MobileRemoteControlOverlayState
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  i < session.displays.sources.length
-                                      ? session.displays.sources[i].displayTitle
-                                      : '显示屏 ${i + 1}',
+                                  displays.byId(i)?.displayTitle ?? '显示屏 ${i + 1}',
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     fontSize: 12.5,

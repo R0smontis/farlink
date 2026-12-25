@@ -177,12 +177,13 @@ public:
   int SwitchDisplay(int display_id, const std::string* expected = nullptr);
   InputOutcome ResetToInitialDisplay();
   size_t HostVideoStreamCount() const;
-  bool SessionVirtualSupported() const { return session_virtual_slot_reserved_.load(); }
+  uint8_t SessionVirtualLimit() const { return session_virtual_slots_.load(); }
+  bool SessionVirtualSupported() const { return SessionVirtualLimit() > 0; }
 #if defined(__APPLE__) || defined(_WIN32)
   // One additional output for the session that asked for it. The identity is
   // the macOS display ID or the Windows provisioning ticket, and zero when no
   // output can be created now.
-  uint32_t CreateSessionVirtualDisplay();
+  uint32_t CreateSessionVirtualDisplay(const std::optional<SessionVirtualMode>& mode);
   // True once the output is published on the reserved stream slot.
   bool BindSessionVirtualDisplay(uint32_t id, std::string& key);
   void ReleaseSessionVirtualDisplay(uint32_t id);
@@ -262,7 +263,7 @@ private:
   mutable std::mutex display_info_mutex_;
   std::vector<DisplayInfo> display_info_list_;
   size_t registered_display_stream_count_ = 0;
-  std::atomic<bool> session_virtual_slot_reserved_{false};
+  std::atomic<uint8_t> session_virtual_slots_{0};
   CapturedKeyboardQueue captured_keyboard_inputs_;
 #if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
   std::chrono::steady_clock::time_point next_keyboard_capture_retry_{};

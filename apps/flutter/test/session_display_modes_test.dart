@@ -40,6 +40,7 @@ class _Controller extends FarlinkController {
     int? pendingDisplay,
     List<Map<String, Object>> sources = const [_panel, _virtual],
     bool canCreate = false,
+    List<List<int>>? virtualModes,
     String? owned,
     bool virtualPending = false,
     String virtualError = '',
@@ -61,12 +62,17 @@ class _Controller extends FarlinkController {
             RemoteSessionState(
               remoteId: id,
               displayName: 'Test host',
+              platform: virtualModes == null ? 'unknown' : 'macos',
               status: status,
               displayCount: 2,
               displays: SessionDisplays.parse({
                 'display_binding': binding, 'display_revision': revision,
                 'display_sources': sources, 'received_display': received,
                 'pending_display': pendingDisplay, 'can_create_virtual_display': canCreate,
+                if (virtualModes != null) ...{
+                  'platform': 'macos', 'virtual_display_limit': 4,
+                  'virtual_display_modes': virtualModes,
+                },
                 'owned_virtual_key': owned, 'virtual_display_pending': virtualPending,
                 'virtual_display_error': virtualError,
                 'display_mode_pending': displayModePending,
@@ -401,6 +407,25 @@ void main() {
     await tester.pump();
     expect(tool.writes, isEmpty);
     expect(find.text('会话或显示屏已变更，请重新选择'), findsOneWidget);
+  });
+
+  testWidgets('Mac creation submenu sends an advertised mode for a second display', (tester) async {
+    final ctrl = _Controller()..show(canCreate: true, owned: 'virtual', virtualModes: const [
+      [1920, 1080, 60], [2560, 1440, 60], [3840, 2160, 120],
+    ]);
+    final tool = _DisplayTool();
+    await _mount(tester, ctrl, tool);
+    await tester.tap(find.text('新增虚拟屏幕（1/4）'));
+    await tester.pumpAndSettle();
+    expect(find.text('1920 × 1080 · 60 Hz'), findsOneWidget);
+    expect(find.text('3840 × 2160 · 60 Hz'), findsNothing);
+    expect(tool.writes, isEmpty);
+    await tester.tap(find.text('3840 × 2160 · 120 Hz'));
+    await tester.pumpAndSettle();
+    expect(tool.writes.single.$2, {
+      'op': 'create_virtual_display', 'display_binding': 1, 'mode': [3840, 2160, 120],
+    });
+    expect(find.text('移除会话虚拟屏幕'), findsOneWidget);
   });
 
   testWidgets('sparse virtual source and its lifecycle follow host readback', (tester) async {

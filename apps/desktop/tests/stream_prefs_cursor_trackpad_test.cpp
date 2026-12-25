@@ -2,6 +2,10 @@
  * Copyright (c) 2026 Farlink Contributors.
  */
 
+// The release test target also needs the checks (and their setup calls).
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -79,15 +83,15 @@ void TestConfigCenterStreamOptionPersistence() {
     assert(cfg.SetFloatingBallDockedRight(dev_a, false) == 0);
     assert(cfg.SetFloatingBallPosY(dev_a, 240) == 0);
 
-    // Validation / clamping checks.
+    // Invalid volume requests are rejected without changing the preference.
     assert(cfg.SetSelectedDisplay(dev_a, -1) != 0);
     assert(cfg.SetDeviceVideoFrameRatePreference(dev_a, 999) != 0);
-    assert(cfg.SetAudioVolumePercent(dev_b, 150) == 0);
+    assert(cfg.SetAudioVolumePercent(dev_b, 150) != 0);
     assert(cfg.GetAudioVolumePercent(dev_b) == 100);
-    assert(cfg.SetAudioVolumePercent(dev_b, -20) == 0);
-    assert(cfg.GetAudioVolumePercent(dev_b) == 0);
+    assert(cfg.SetAudioVolumePercent(dev_b, -20) != 0);
+    assert(cfg.GetAudioVolumePercent(dev_b) == 100);
 
-    // Untouched device dev_b keeps defaults (except clamped volume written above).
+    // Untouched device dev_b keeps its defaults.
     assert(cfg.GetSelectedDisplay(dev_b) == -1);
     assert(!cfg.IsWindowScaleActual(dev_b));
     assert(!cfg.IsWatchModeEnabled(dev_b));
@@ -242,10 +246,13 @@ void TestCursorImageCodecAndWireRoundtrip() {
   RemoteAction hi_parsed{};
   assert(hi_parsed.from_json(hi_json));
   assert(hi_parsed.i.supports_cursor_image == true);
+  FreeRemoteAction(hi_parsed);
 
   RemoteAction hi_legacy{};
-  assert(hi_legacy.from_json(R"({"type":3,"host_name":"old-peer"})"));
+  assert(hi_legacy.from_json(
+      R"({"type":3,"host_info":{"host_name":"old-peer","display_num":0,"displays":[]}})"));
   assert(hi_legacy.i.supports_cursor_image == false);
+  FreeRemoteAction(hi_legacy);
 }
 
 void TestTrackpadScrollPolicyAndPinchState() {
@@ -315,9 +322,13 @@ void TestTrackpadScrollPolicyAndPinchState() {
   assert(!e2.release_modifier && !pinch.Active());
 
   // 4. ScrollAccumulator fast-flick clamp raised to 10 notches (not truncated at 2).
+#if defined(__APPLE__) || defined(_WIN32)
   ScrollAccumulator legacy_acc;
-  const int flick_steps = legacy_acc.Consume(true, 500.0f, 100);
-  assert(flick_steps == 10);
+  assert(legacy_acc.Consume(true, 500.0f, 100) == 8);
+  assert(legacy_acc.Consume(true, -11 * ScrollAccumulator::kPixelsPerNotch, 100) == -10);
+#else
+  assert(ScrollAccumulator{}.Consume(true, 500.0f, 100) == 1);
+#endif
 }
 
 #ifdef _WIN32

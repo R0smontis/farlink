@@ -140,12 +140,18 @@ void CheckSnapshot() {
   modes[1].pixel_modes = {{2560, 1440}, {3840, 2160}};
   DisplayResolutionState state;
   state.ReplaceDisplays(modes);
+  state.virtual_supported = true;
+  state.virtual_limit = 4;
+  state.virtual_modes = {{1920, 1080, 60}, {3840, 2160, 120}};
   gui_detail::ReceivedVideoStats stats;
   nlohmann::json row;
   auto project = [&](bool live) {
     core_snapshot::AppendDisplaySources(row, live, displays, state, stats.Get());
   };
   project(true);
+  Check(row["can_create_virtual_display"] == true && row["virtual_display_limit"] == 4 &&
+        row["virtual_display_modes"] == nlohmann::json(state.virtual_modes),
+        "virtual creation sizes did not reach the controller");
   Check(row.at("virtual_screen_active").is_null() && row.at("received_display").is_null(),
         "metadata without decoded video was shown as active");
   stats.Record(1920, 1080, state.topology_changed_at, 1);
@@ -174,6 +180,8 @@ void CheckSnapshot() {
   project(true);
   Check(row.at("virtual_screen_active") == false, "decoded physical output was not reported");
   project(false);
+  Check(row["virtual_display_limit"].is_null() && row["virtual_display_modes"].empty(),
+        "disconnect retained the previous host's virtual modes");
   Check(row.at("display_sources").empty() && row.at("received_display").is_null() &&
         row.at("virtual_screen_active").is_null(), "disconnect retained the old display identity");
   OmitDisplaySourceCapabilities(modes);

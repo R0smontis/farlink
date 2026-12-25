@@ -1735,11 +1735,21 @@ class FarlinkCoreEngine : public GuiRuntime {
         }
         const bool key_is_virtual = !target_key.empty() &&
             std::find(state.virtual_keys.begin(), state.virtual_keys.end(), target_key) != state.virtual_keys.end();
-        const size_t limit = session->remote_platform_atomic_.load() == HostPlatform::MacOS ? 1 : 4;
+        const size_t limit = state.virtual_limit ? state.virtual_limit :
+            (session->remote_platform_atomic_.load() == HostPlatform::MacOS ? 1 : kSessionVirtualDisplayLimit);
         if (create ? !state.virtual_supported || state.virtual_keys.size() >= limit
                    : !key_is_virtual)
           return reply(false, "virtual_unavailable");
         v = {DisplayResolutionState::NextRequestId(), create, false, create ? std::string{} : target_key};
+        if (const auto it = command.find("mode"); it != command.end()) {
+          if (!create || !it->is_array() || it->size() != 3 ||
+              !std::all_of(it->begin(), it->end(), [](const Json& n) { return n.is_number_integer(); }))
+            return reply(false, "invalid_request");
+          const auto found = std::find_if(state.virtual_modes.begin(), state.virtual_modes.end(),
+              [&](const SessionVirtualMode& mode) { return *it == Json(mode); });
+          if (found == state.virtual_modes.end()) return reply(false, "virtual_unavailable");
+          v.mode = *found;
+        }
         state.virtual_request = DisplayResolutionState::VirtualRequest{v.request_id, create, now, v.display_key};
         state.virtual_error = "";
       }

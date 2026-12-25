@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' show PlatformDispatcher, Rect;
+import 'dart:typed_data';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 
@@ -489,14 +490,29 @@ class FarlinkNativeBridge {
   static Future<int> macHdrStatus(int texture, int viewId) =>
       _hdrViewport({'texture': texture, 'viewId': viewId});
 
-  static Future<int> hdrViewport(int texture, int x, int y, int width, int height, bool visible, {Rect? hud}) =>
-      _hdrViewport({
-        'texture': texture, 'x': x, 'y': y, 'width': width, 'height': height, 'visible': visible,
-        if (hud != null) ...{
-          'hudLeft': hud.left.floor(), 'hudTop': hud.top.floor(),
-          'hudRight': hud.right.ceil(), 'hudBottom': hud.bottom.ceil(),
-        },
-      });
+  static Future<int> hdrViewport(
+    int texture, int x, int y, int width, int height, bool visible, {
+    Int32List? panels, int highlights = 100,
+  }) => _hdrViewport({
+    'texture': texture, 'x': x, 'y': y, 'width': width, 'height': height,
+    'visible': visible, 'highlights': highlights, if (panels != null) 'panels': panels,
+  });
+
+  static Future<({int? center, int? peak, int? full})?> hdrLevels(int texture) async {
+    try {
+      final data = await _channel.invokeMethod<Float64List>('hdrLevels', {'texture': texture});
+      if (data == null || data.length != 3 || !data.every((n) => n.isFinite)) return null;
+      return (
+        center: data[0] < 0 ? null : data[0].round(),
+        peak: data[1] <= 0 ? null : data[1].round(),
+        full: data[2] <= 0 ? null : data[2].round(),
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   static Future<int> _hdrViewport(Map<String, Object> args) async {
     try {

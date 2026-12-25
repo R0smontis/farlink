@@ -20,6 +20,7 @@ import '../../theme/farlink_theme.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
 import 'keyboard_shortcut_settings.dart';
+import 'windows_hdr_panels.dart';
 
 enum _Group {
   display,
@@ -37,8 +38,10 @@ enum _SubGroup {
   displayResolution,
   displayRefreshRate,
   displayScale,
+  virtualDisplay,
   customBitrate,
   customFps,
+  hdrLevels,
   opacity,
   privacyMode,
   mouseMode,
@@ -69,8 +72,10 @@ double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
   _SubGroup.displayResolution => 244,
   _SubGroup.displayRefreshRate => 204,
   _SubGroup.displayScale => 204,
+  _SubGroup.virtualDisplay => 232,
   _SubGroup.customBitrate => 268,
   _SubGroup.customFps => 244,
+  _SubGroup.hdrLevels => 256,
   _SubGroup.opacity => 218,
   _SubGroup.privacyMode => 196,
   _SubGroup.mouseMode => 286,
@@ -278,6 +283,9 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
     this.onNativeSize,
     this.invertGameY = false,
     this.onToggleGameY,
+    this.hdrPanels,
+    this.hdrHighlights = 100,
+    this.onHdrHighlights,
     this.fromBall = false,
     this.dragBarHeight = 0,
   });
@@ -296,6 +304,9 @@ class ControlCenterMenu extends ConsumerStatefulWidget {
   final VoidCallback? onNativeSize;
   final bool invertGameY;
   final VoidCallback? onToggleGameY;
+  final WindowsHdrPanels? hdrPanels;
+  final int hdrHighlights;
+  final ValueChanged<int>? onHdrHighlights;
   final bool fromBall;
   final double dragBarHeight;
 
@@ -315,6 +326,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   String? _inlineDisplayModesKey;
   String? _inlineDisplayError;
   Timer? _inlineDisplayPollTimer;
+  // ShadSlider reads initialValue only when mounted. Replace it on reset.
+  int _highlightReset = 0;
 
   void _scheduleInlineDisplayPoll(
     RemoteSessionState session,
@@ -780,8 +793,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       double min,
       double max,
       ValueChanged<double> change,
-      String unit,
-    ) => Padding(
+      String unit, {
+      Key? key,
+    }) => Padding(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -809,6 +823,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ),
           const SizedBox(height: 6),
           ShadSlider(
+            key: key,
             initialValue: value.clamp(min, max),
             min: min,
             max: max,
@@ -820,6 +835,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
     List<Widget> subItems(_SubGroup subGroup, bool sideBySide) =>
         switch (subGroup) {
+          _SubGroup.virtualDisplay => [
+            section('选择分辨率和刷新率'),
+            for (final mode in displays.virtualModes)
+              row(
+                mode.label,
+                canChangeDisplay && displays.canCreateMoreVirtual
+                    ? () {
+                        _dismissSubGroup();
+                        ctrl.changeSessionVirtualDisplay(
+                          session, ref.read(sessionDisplayToolProvider), create: true, mode: mode,
+                        );
+                      }
+                    : null,
+                inlineTag: mode == displays.virtualModes.first ? '默认' : null,
+              ),
+          ],
           _SubGroup.displayResolution => () {
             final target = activeDisplay;
             final data = _ensureInlineDisplayModes(session, target);
@@ -964,6 +995,19 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               if (_inlineDisplayError != null) section(_inlineDisplayError!),
             ];
           }(),
+          _SubGroup.hdrLevels => [
+            if (widget.hdrPanels != null && state.activeTextureId != null && media.hdrInput) ...[
+              WindowsHdrMeter(key: ValueKey(state.activeTextureId), texture: state.activeTextureId!),
+              divider(),
+              slider('高光补偿', widget.hdrHighlights.toDouble(), 100, 150,
+                (v) => widget.onHdrHighlights?.call(v.round()), '%', key: ValueKey(_highlightReset)),
+              section('仅本次连接生效。超过屏幕峰值可能丢失高光细节。'),
+              row('恢复标准亮度', () {
+                setState(() => _highlightReset++);
+                widget.onHdrHighlights?.call(100);
+              }, checked: widget.hdrHighlights == 100),
+            ],
+          ],
           _SubGroup.customFps => [
             slider(
               '自定义帧率',
@@ -1233,11 +1277,16 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 );
               },
             ),
-            if (displays.virtualLimit > 1 || !displays.hasOwnedVirtual)
+            if (canChangeDisplay && displays.canCreateMoreVirtual && displays.virtualModes.isNotEmpty)
+              subGroupRow(
+                displays.createVirtualLabel,
+                _SubGroup.virtualDisplay,
+                icon: LucideIcons.squarePlus,
+                subtitle: '选择分辨率和刷新率',
+              )
+            else if (displays.virtualLimit > 1 || !displays.hasOwnedVirtual)
               row(
-                displays.ownedVirtualKeys.isEmpty
-                    ? '创建虚拟屏幕'
-                    : '新增虚拟屏幕（${displays.ownedVirtualKeys.length}/${displays.virtualLimit}）',
+                displays.createVirtualLabel,
                 canChangeDisplay && displays.canCreateMoreVirtual
                     ? () => ctrl.changeSessionVirtualDisplay(
                           session,
@@ -1246,7 +1295,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                         )
                     : null,
                 icon: LucideIcons.squarePlus,
-                subtitle: session.platform == 'macos' && displays.canCreateVirtual
+                subtitle: session.platform == 'macos' && displays.canCreateVirtual && displays.virtualModes.isEmpty
                     ? '扩展 Mac 桌面 · 1920 × 1080 · 60 Hz'
                     : null,
                 inlineTag: displays.virtualPending
@@ -1261,9 +1310,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               ),
             for (var vIdx = 0; vIdx < displays.ownedVirtualKeys.length; vIdx++)
               row(
-                displays.ownedVirtualKeys.length == 1
-                    ? '移除会话虚拟屏幕'
-                    : '移除虚拟屏幕 #${vIdx + 1}',
+                displays.removeVirtualLabel(vIdx),
                 canChangeDisplay
                     ? () => ctrl.changeSessionVirtualDisplay(
                           session,
@@ -1362,6 +1409,9 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   : '启用 HDR 采集与输出。切换到 HEVC 4:4:4 时会重新连接。',
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
+            if (widget.hdrPanels != null && media.hdrInput && widget.onHdrHighlights != null)
+              subGroupRow('HDR 亮度', _SubGroup.hdrLevels,
+                inlineTag: widget.hdrHighlights == 100 ? '标准' : '${widget.hdrHighlights}%'),
           ],
         ],
         _Group.connection => [
@@ -1700,7 +1750,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           width - 2 * _menuMargin,
         );
 
-        Widget surface(List<Widget> children, {Key? scrollKey}) => ClipRRect(
+        Widget surface(List<Widget> children, {Key? scrollKey, Key? panelKey}) => ClipRRect(
+          key: panelKey,
           borderRadius: farlinkPanelRadius,
           child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
@@ -1883,6 +1934,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                           ),
                         ],
                       ],
+                      panelKey: widget.hdrPanels?.main,
                       scrollKey: ValueKey(
                         !sideBySide ? (active, activeSub) : null,
                       ),
@@ -1893,7 +1945,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                       id: _MenuPanel.submenu,
                       child: KeyedSubtree(
                         key: ValueKey(active),
-                        child: surface(items(active, true)),
+                        child: surface(items(active, true), panelKey: widget.hdrPanels?.submenu),
                       ),
                     ),
                   if (active != null && activeSub != null && sideBySide)
@@ -1901,7 +1953,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                       id: _MenuPanel.subSubmenu,
                       child: KeyedSubtree(
                         key: ValueKey(activeSub),
-                        child: surface(subItems(activeSub, true)),
+                        child: surface(subItems(activeSub, true), panelKey: widget.hdrPanels?.detail),
                       ),
                     ),
                 ],

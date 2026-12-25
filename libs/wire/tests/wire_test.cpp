@@ -178,6 +178,22 @@ int main() {
                "host information JSON round trip failed");
   crossdesk::FreeRemoteAction(parsed_host);
 
+  host.i.supports_session_virtual_display = true;
+  host.i.session_virtual_display_limit = 4;
+  host.session_virtual_modes = {{1920, 1080, 60}, {3840, 2160, 120}};
+  ok &= Expect(parsed_host.from_json(host.to_json()) &&
+                   parsed_host.i.session_virtual_display_limit == 4 &&
+                   parsed_host.session_virtual_modes == host.session_virtual_modes,
+               "Mac virtual display cap or creation modes were dropped");
+  crossdesk::FreeRemoteAction(parsed_host);
+  host.i.session_virtual_display_limit = 0;
+  host.session_virtual_modes.clear();
+  ok &= Expect(parsed_host.from_json(host.to_json()) &&
+                   parsed_host.i.supports_session_virtual_display &&
+                   !parsed_host.i.session_virtual_display_limit && parsed_host.session_virtual_modes.empty(),
+               "legacy Mac inherited a previous host's virtual display capabilities");
+  crossdesk::FreeRemoteAction(parsed_host);
+
   auto advertised = crossdesk::MakeHostInformation("Host", {}, true,
                                                    "1.5.3-20260928");
   ok &= Expect(parsed_host.from_json(advertised.to_json()) &&
@@ -531,6 +547,19 @@ int main() {
   ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
                parsed_select.virtual_display.create && !parsed_select.virtual_display.accepted,
                "creation command was mistaken for host confirmation");
+  virtual_screen.virtual_display.mode = crossdesk::SessionVirtualMode{3840, 2160, 120};
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&
+                   parsed_select.virtual_display.mode == virtual_screen.virtual_display.mode,
+               "virtual display creation mode lost");
+  for (const auto* bad : {"[]", "[1920,1080]", "[1920,1080,60.5]", "[-1,1080,60]",
+                          "[3840,2160,0]", "[4294969216,1080,60]", "[1920,1080,60,0]"}) {
+    ok &= Expect(!parsed_select.from_json(std::string(
+        R"({"type":32,"virtual_display":{"request_id":1,"create":true,"display_key":"","mode":)") + bad + "}}"),
+        "malformed virtual mode accepted");
+  }
+  virtual_screen.virtual_display.mode.reset();
+  ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) && !parsed_select.virtual_display.mode,
+               "legacy request inherited a previous creation mode");
   virtual_screen.type = crossdesk::ControlType::session_virtual_display_status;
   virtual_screen.virtual_display = {4, true, true, "display/7"};
   ok &= Expect(parsed_select.from_json(virtual_screen.to_json()) &&

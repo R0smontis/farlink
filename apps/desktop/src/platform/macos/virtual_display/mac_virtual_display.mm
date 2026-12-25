@@ -24,12 +24,13 @@
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/graphics/IOGraphicsTypes.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
 #include <dlfcn.h>
 
 #include "mac_virtual_display.h"
@@ -181,6 +182,8 @@ bool CheckSelectors() {
   if (![vdd instancesRespondToSelector:@selector(setSerialNum:)]) return false;
   if (![vdd instancesRespondToSelector:@selector(setVendorID:)]) return false;
   if (![vdd instancesRespondToSelector:@selector(setProductID:)]) return false;
+  if (![vdd instancesRespondToSelector:@selector(setQueue:)]) return false;
+  if (![vdd instancesRespondToSelector:@selector(setTerminationHandler:)]) return false;
 
   if (![vdm instancesRespondToSelector:@selector(initWithWidth:height:refreshRate:)])
     return false;
@@ -230,21 +233,15 @@ CGSize SizeInMillimeters(uint32_t width, uint32_t height, bool hi_dpi,
 //   display leaves the display attached, and any future process using the
 //   same serial will fail to create one.
 //
-//   We therefore derive the serial from the process PID and a random
-//   component, guaranteeing uniqueness across processes and across
-//   restarts. The trade-off is that macOS display arrangement preferences
-//   will not persist across host restarts — acceptable because the virtual
-//   display is primarily for headless capture, where arrangement is
-//   irrelevant (there is no physical display to arrange against).
-
+//   Randomize the starting point across processes and allocate consecutive
+//   nonzero serials within one process, including simultaneous creations.
 unsigned int GenerateSerialNum() {
-  // Mix PID (low 16 bits) with a random high component. arc4random is
-  // always available on macOS and does not require seeding.
-  const unsigned int pid_part = static_cast<unsigned int>(getpid()) & 0xFFFF;
-  const unsigned int rand_part = arc4random() & 0xFFFF0000u;
-  // Ensure the low bit is set so the serial is never zero (some tooling
-  // treats serial=0 as "unspecified").
-  return (rand_part | pid_part | 0x1u);
+  static std::atomic<uint32_t> next{arc4random()};
+  uint32_t serial;
+  do {
+    serial = next.fetch_add(1, std::memory_order_relaxed);
+  } while (!serial);
+  return serial;
 }
 
 }  // namespace
@@ -291,6 +288,7 @@ bool MacVirtualDisplay::SetSessionOutputEnabled(bool enabled) {
   if (!configure || !active() || !impl_ || !impl_->display ||
       impl_->display.displayID != display_id_) return false;
   const bool online = CGDisplayIsOnline(display_id_);
+  if (enabled && online) return false;
   if (online && (CGDisplayIsBuiltin(display_id_) || CGDisplayIsMain(display_id_) ||
                  CGDisplayVendorNumber(display_id_) != mac_virtual_display_policy::kFarlinkVendorID ||
                  CGDisplayModelNumber(display_id_) != mac_virtual_display_policy::kFarlinkProductID))
@@ -310,6 +308,54 @@ bool MacVirtualDisplay::SetSessionOutputEnabled(bool enabled) {
   if (status != kCGErrorSuccess)
     LOG_WARN("Virtual display {} enable={} failed: {}", display_id_, enabled, int(status));
   return status == kCGErrorSuccess;
+}
+
+bool MacVirtualDisplay::SelectSessionMode(
+    const mac_virtual_display_policy::SessionMode& requested) {
+  if (!spec_.session_modes || !mac_virtual_display_policy::ValidSessionMode(requested) ||
+      !active() || !impl_ || !impl_->display || impl_->display.displayID != display_id_ ||
+      !CGDisplayIsOnline(display_id_) || !CGDisplayIsActive(display_id_) ||
+      CGDisplayIsInMirrorSet(display_id_) || CGDisplayIsMain(display_id_) ||
+      CGDisplayIsBuiltin(display_id_) ||
+      CGDisplayVendorNumber(display_id_) != mac_virtual_display_policy::kFarlinkVendorID ||
+      CGDisplayModelNumber(display_id_) != mac_virtual_display_policy::kFarlinkProductID)
+    return false;
+
+  const auto matches = [&](CGDisplayModeRef mode) {
+    if (!mode || CGDisplayModeGetWidth(mode) != requested.width ||
+        CGDisplayModeGetHeight(mode) != requested.height) return false;
+    const double hz = CGDisplayModeGetRefreshRate(mode);
+    // Some drivers do not report a rate. Accept that only for the default.
+    return std::round(hz) == requested.refresh_rate ||
+           (!hz && requested.refresh_rate == mac_virtual_display_policy::kDefaultRefreshRate);
+  };
+  const auto selected = [&] {
+    auto current = CGDisplayCopyDisplayMode(display_id_);
+    const bool ok = matches(current);
+    if (current) CGDisplayModeRelease(current);
+    return ok;
+  };
+  if (selected()) return true;
+
+  // A parked output may still have its last controller's mode. Never
+  // replace the advertised list or destroy/recreate to force a switch.
+  NSDictionary* options = @{(__bridge NSString*)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+  CFArrayRef modes = CGDisplayCopyAllDisplayModes(display_id_, (__bridge CFDictionaryRef)options);
+  if (!modes) return false;
+  bool applied = false;
+  for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+    auto mode = static_cast<CGDisplayModeRef>(
+        const_cast<void*>(CFArrayGetValueAtIndex(modes, i)));
+    if (!matches(mode) || !CGDisplayModeIsUsableForDesktopGUI(mode) ||
+        (CGDisplayModeGetIOFlags(mode) & (kDisplayModeInterlacedFlag | kDisplayModeStretchedFlag)))
+      continue;
+    if (CGDisplaySetDisplayMode(display_id_, mode, nullptr) == kCGErrorSuccess) {
+      applied = selected();
+      break;
+    }
+  }
+  CFRelease(modes);
+  return applied;
 }
 
 bool MacVirtualDisplay::IsRuntimeSupported() {
@@ -401,7 +447,7 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     // resolution. The descriptor's maxPixels* fields cap what resolutions
     // can be applied later via Reconfigure() — they cannot be raised after
     // creation. Because teardown is unreliable on macOS 27.x and the
-    // display object is effectively a session-long singleton, callers may
+    // display object may survive multiple leases, callers may
     // want to reconfigure to a larger size later. Reserving headroom at
     // creation time is cheap (the framebuffer is allocated lazily per
     // applied mode, not eagerly at the envelope size).
@@ -432,24 +478,13 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
           "(WindowServer or peer) — capture may drop");
     };
 
-    // Allocate the display object. The object does not yet represent a real
-    // display; that only happens after applySettings: succeeds.
-    CGVirtualDisplay* display =
-        [[vdisp_cls alloc] initWithDescriptor:desc];
-    if (!display) {
-      if (error)
-        *error =
-            "initWithDescriptor: returned nil — SPI blocked or system limit";
-      return false;
-    }
-
     // Build the mode. CGVirtualDisplayMode's initWithWidth:height:refreshRate:
     // takes the *logical* dimensions when HiDPI is in use; macOS uses the
     // hiDPI flag in settings + maxPixels* in the descriptor to derive the
     // backing resolution. We add BOTH a HiDPI anchor mode at the backing
     // resolution and the logical mode when hi_dpi is true, matching the
-    // community-documented pattern. For non-HiDPI we add just the single
-    // logical mode.
+    // community-documented pattern. A session output starts with its
+    // requested logical mode and advertises alternatives on the same ID.
     NSMutableArray<CGVirtualDisplayMode*>* modes = [NSMutableArray array];
     if (clamped.hi_dpi) {
       CGVirtualDisplayMode* anchor =
@@ -468,6 +503,23 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     }
     [modes addObject:logical];
 
+    NSUInteger standard_count = modes.count;
+    if (raw_spec.session_modes && !clamped.hi_dpi) {
+      const auto presets = mac_virtual_display_policy::SessionModes(
+          {clamped.width, clamped.height, clamped.refresh_rate});
+      for (size_t i = 1; i < presets.size(); ++i) {
+        const auto& preset = presets[i];
+        CGVirtualDisplayMode* alternative =
+            [[vmode_cls alloc] initWithWidth:preset.width
+                                      height:preset.height
+                                 refreshRate:preset.refresh_rate];
+        if (!alternative) continue;
+        [modes addObject:alternative];
+        if (preset.refresh_rate == mac_virtual_display_policy::kDefaultRefreshRate)
+          standard_count = modes.count;
+      }
+    }
+
     CGVirtualDisplaySettings* settings = [[vset_cls alloc] init];
     if (!settings) {
       if (error) *error = "failed to allocate CGVirtualDisplaySettings";
@@ -476,10 +528,32 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     settings.hiDPI = clamped.hi_dpi ? 1u : 0u;
     settings.modes = modes;
 
+    // Allocate the display object. The object does not yet represent a real
+    // display; that only happens after applySettings: succeeds.
+    CGVirtualDisplay* display =
+        [[vdisp_cls alloc] initWithDescriptor:desc];
+    if (!display) {
+      if (error)
+        *error =
+            "initWithDescriptor: returned nil — SPI blocked or system limit";
+      return false;
+    }
+
     // Apply settings. This is synchronous in the ObjC sense but the
     // WindowServer-side plug-in is asynchronous; the displayID is however
     // valid immediately after a successful return.
-    if (![display applySettings:settings]) {
+    BOOL accepted = [display applySettings:settings];
+    // Some OS builds may reject an optional rate or the entire mode list.
+    // Retry on the same object, never create another potentially leaked ID.
+    if (!accepted && standard_count < modes.count) {
+      settings.modes = [modes subarrayWithRange:NSMakeRange(0, standard_count)];
+      accepted = [display applySettings:settings];
+    }
+    if (!accepted && raw_spec.session_modes && !clamped.hi_dpi && standard_count > 1) {
+      settings.modes = @[logical];
+      accepted = [display applySettings:settings];
+    }
+    if (!accepted) {
       if (error)
         *error = "applySettings: rejected — unsupported mode or hiDPI combo";
       return false;
@@ -513,7 +587,9 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     // strictly required for correctness (the displayID is already valid),
     // but reduces the race window for callers that immediately query
     // CGGetActiveDisplayList.
-    DrainRunloopFor(80);
+    // Session binding already polls. Avoid re-entering the host event loop
+    // while a slot is being acquired.
+    if (!raw_spec.session_modes) DrainRunloopFor(80);
     return true;
   }
 }
@@ -674,8 +750,9 @@ void MacVirtualDisplay::Destroy() {
   display_id_ = 0;
 
   if (had_display) {
-    // Pump the runloop briefly so the WindowServer no-senders notification
-    // is delivered before we return. Best-effort only.
+    // The host polls for removal itself. Avoid re-entering the UI thread
+    // during release or warning before asynchronous teardown can finish.
+    if (spec_.session_modes) return;
     DrainRunloopFor(150);
     if (!CGDisplayIsOnline(old_id)) {
       LOG_INFO("MacVirtualDisplay: offline id=0x{:x}", old_id);

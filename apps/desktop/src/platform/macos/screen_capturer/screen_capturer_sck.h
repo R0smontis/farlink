@@ -16,7 +16,7 @@
 
 #include "screen_capturer.h"
 
-
+#include "../virtual_display/mac_session_displays.h"
 #include "../virtual_display/mac_virtual_display_provisioner.h"
 
 namespace crossdesk {
@@ -63,11 +63,18 @@ class ScreenCapturerSck : public ScreenCapturer {
 
   std::vector<DisplayInfo> GetDisplayInfoList() override;
   const char* CaptureBackendLabel() const override { return "ScreenCaptureKit"; }
+  static constexpr int kMaxSessionVirtualDisplays =
+      mac_virtual_display_policy::kMaxSessionVirtualDisplays;
   static bool SessionVirtualSupported();
+  // Capture management thread only. Poll Bind until the requested desktop
+  // is online, and SessionDisplayGone after release before reusing its ID.
   uint32_t CreateSessionVirtualDisplay();
+  uint32_t CreateSessionVirtualDisplay(uint32_t width, uint32_t height,
+                                       double refresh_hz = 60.0);
   bool BindSessionVirtualDisplay(uint32_t id, std::string& key);
+  // True only if the selected stream was reset to the initial monitor.
   bool ReleaseSessionVirtualDisplay(uint32_t id);
-  static bool SessionDisplayGone(uint32_t id);
+  bool SessionDisplayGone(uint32_t id);
 
   void OnFrame();
 
@@ -135,8 +142,8 @@ class ScreenCapturerSck : public ScreenCapturer {
   MacVirtualDisplayProvisioner virtual_display_;
   // Keep the CG handle alive while its output is offline on systems
   // where releasing the object alone may leak a desktop.
-  MacVirtualDisplayProvisioner session_virtual_display_;
-  bool session_output_parked_ = false;
+  MacSessionDisplays<MacVirtualDisplay> session_displays_;
+  size_t session_capacity_ = 0;
 };
 }  // namespace crossdesk
 #endif

@@ -716,7 +716,7 @@ class RemoteSessionState {
     this.hostDisconnected = false,
     this.trustRejectReason,
     this.platform = 'unknown',
-    this.cursorMode = 0,
+    int? cursorMode,
     this.relayQualityThrottled = false,
     this.effectiveQualityPreset,
     this.effectiveTargetFps,
@@ -727,7 +727,7 @@ class RemoteSessionState {
     this.smallWindowOpacity = 1.0,
     this.ctrlCommandSwap,
     this.media = const SessionMediaState(),
-  });
+  }) : cursorModePreference = cursorMode;
 
   final String remoteId;
   final String displayName;
@@ -788,7 +788,10 @@ class RemoteSessionState {
     final String other when other.isNotEmpty => other,
     _ => null,
   };
-  final int cursorMode;
+  // A connecting UI placeholder has no preference. An explicit selection
+  // of smart (0) must still override a saved per-device mode.
+  final int? cursorModePreference;
+  int get cursorMode => cursorModePreference ?? 0;
   final bool relayQualityThrottled;
   final int? effectiveQualityPreset;
   final int? effectiveTargetFps;
@@ -919,7 +922,7 @@ class RemoteSessionState {
       hostDisconnected: hostDisconnected ?? this.hostDisconnected,
       trustRejectReason: trustRejectReason ?? this.trustRejectReason,
       platform: platform ?? this.platform,
-      cursorMode: cursorMode ?? this.cursorMode,
+      cursorMode: cursorMode ?? cursorModePreference,
       relayQualityThrottled:
           relayQualityThrottled ?? this.relayQualityThrottled,
       effectiveQualityPreset:

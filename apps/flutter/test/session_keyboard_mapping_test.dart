@@ -291,6 +291,55 @@ void main() {
     expect(ctrl.wire, [(_peer, 0xa4, true), (_peer, 0xa4, false)]);
   });
 
+  for (final swap in [false, true]) {
+    testWidgets('Command releases missing chord ups before its own up (swap=$swap)',
+        variant: mac, (tester) async {
+      final ctrl = _KeyboardController(swap: swap);
+      await _mount(tester, ctrl);
+      const c = LogicalKeyboardKey.keyC;
+      const v = LogicalKeyboardKey.keyV;
+      final modifier = swap ? 0xa2 : 0x5b;
+      await tester.sendKeyDownEvent(_command);
+      await tester.sendKeyDownEvent(c);
+      await tester.sendKeyDownEvent(v);
+      await tester.sendKeyUpEvent(_command);
+      expect(ctrl.wire, [
+        (_peer, modifier, true), (_peer, 0x43, true), (_peer, 0x56, true),
+        (_peer, 0x43, false), (_peer, 0x56, false), (_peer, modifier, false),
+      ]);
+      ctrl.wire.clear();
+      await tester.sendKeyRepeatEvent(v);
+      await tester.sendKeyUpEvent(v);
+      await tester.sendKeyUpEvent(c);
+      await tester.sendKeyEvent(v);
+      expect(ctrl.wire, [(_peer, 0x56, true), (_peer, 0x56, false)]);
+    });
+  }
+
+  testWidgets('only the last Command releases chord keys and a previously held key survives',
+      variant: mac, (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    const w = LogicalKeyboardKey.keyW;
+    const right = LogicalKeyboardKey.metaRight;
+    const arrow = LogicalKeyboardKey.arrowLeft;
+    await tester.sendKeyDownEvent(w);
+    await tester.sendKeyDownEvent(right);
+    await tester.sendKeyDownEvent(arrow);
+    await tester.sendKeyDownEvent(_command);
+    ctrl.wire.clear();
+    await tester.sendKeyUpEvent(_command);
+    expect(ctrl.wire, [(_peer, 0x5b, false)]);
+    await tester.sendKeyUpEvent(right);
+    await tester.sendKeyUpEvent(arrow);
+    await tester.sendKeyRepeatEvent(w);
+    await tester.sendKeyUpEvent(w);
+    expect(ctrl.wire, [
+      (_peer, 0x5b, false), (_peer, 0x25, false), (_peer, 0x5c, false),
+      (_peer, 0x57, true), (_peer, 0x57, false),
+    ]);
+  });
+
   testWidgets('swap change while held pairs old ups and maps the next stroke', variant: mac, (tester) async {
     final ctrl = _KeyboardController(swap: true);
     await _mount(tester, ctrl);

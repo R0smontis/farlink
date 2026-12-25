@@ -176,7 +176,8 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         const double px = vertical ? remote_action.m.dy : remote_action.m.dx;
         POINT cursor{};
         const auto target = GetCursorPos(&cursor) ? WheelNotchTarget(cursor) : 0;
-        const int units = wheel_accumulator_.AccumulateForTarget(vertical, px, target);
+        const int units = wheel_accumulator_.AccumulateForTarget(
+            vertical, px, target, remote_action.m.s);
         if (units == 0) return 0;
         ip.mi.dwFlags =
             vertical ? MOUSEEVENTF_WHEEL : MOUSEEVENTF_HWHEEL;

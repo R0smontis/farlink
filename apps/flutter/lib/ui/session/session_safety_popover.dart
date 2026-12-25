@@ -16,9 +16,13 @@ class SessionSafetyPopover extends ConsumerStatefulWidget {
     super.key,
     required this.anchor,
     required this.onClose,
+    this.cardKey,
+    this.privacyKey,
   });
 
   final Rect anchor;
+  final Key? cardKey;
+  final Key? privacyKey;
   final VoidCallback onClose;
 
   @override
@@ -124,6 +128,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                 top: top,
                 width: cardWidth,
                 child: ClipRRect(
+                  key: widget.cardKey,
                   borderRadius: farlinkPanelRadius,
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
@@ -207,6 +212,7 @@ class _SessionSafetyPopoverState extends ConsumerState<SessionSafetyPopover> {
                                     ShadTheme.of(context).brightness ==
                                     Brightness.dark;
                                 return Container(
+                                  key: widget.privacyKey,
                                   width: 120,
                                   padding: const EdgeInsets.symmetric(
                                     vertical: 4,

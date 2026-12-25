@@ -120,7 +120,7 @@ Each connection opens its own control window. The first connection uses the defa
 
 | Control | Action |
 | --- | --- |
-| Display | Switch the remote monitor |
+| Display | Select a monitor tab, press **+** to create a virtual display with default settings, or use **×** on its tab to remove it. Updated Mac hosts support up to four session displays depending on available streams. Under **Control center → Display → Create virtual display**, choose 1080p, 1440p or 4K at 30, 60 or 120 Hz. The default is 1080p at 60 Hz. A tab appears once macOS confirms the mode. Older Mac hosts support one virtual display |
 | Peripherals → Keyboard | Choose shortcut handling or swap Ctrl and Command when controlling Windows from macOS or macOS from Windows. Sending `Ctrl+Alt+Del` to Windows requires the host service |
 | Peripherals → Mouse mode | Choose Smart, Controller or Host per device. Game Mouse has a separate switch |
 | Peripherals → Release Mouse (Windows) | You can also press `Ctrl+Alt+G` while the session has focus. Click the remote picture or choose Control Mouse to resume. The first click to resume stays local |
@@ -135,7 +135,7 @@ Each connection opens its own control window. The first connection uses the defa
 | Fullscreen | Enter / exit fullscreen |
 | Disconnect | End the session. Updated hosts do not lock on disconnect. The operating system's own lock policy still applies |
 
-Controller Mouse uses absolute coordinates and draws the remote cursor shape locally. Host Mouse sends relative motion and shows the cursor in the video. Smart Mouse switches between them based on the host’s foreground fullscreen state. A controller remembers the choice per device. Older hosts retain their original behavior. When multiple viewers share a capture that includes the cursor, the controller hides its local copy.
+Controller Mouse uses absolute coordinates, draws the remote cursor shape locally and disables automatic pointer lock. Switch back to Smart Mouse for games that lock the camera to the pointer. Smart Mouse checks pointer confinement and recentering. When a Windows game menu hides the system pointer, moving the mouse briefly reveals a local arrow. Host Mouse shows the cursor in the video. The controller remembers the choice per device and hides its local copy when the video already includes the system cursor.
 
 The network overlay starts in the bottom-right corner of the remote picture. Moving it saves its position for future sessions.
 
@@ -144,6 +144,10 @@ Choose **Tools → Network overlay settings → Edit**, then close settings. Dra
 **Quality → Automatic stall compensation** controls the extra playback buffer. Two distinct gaps within 1.5 seconds of continuous motion must each exceed the source frame interval by at least 48 ms before the buffer grows. After 1.5 seconds without another gap, the extra delay drains over subsequent frames. Turning the switch off removes the extra delay immediately and preserves the base jitter buffer.
 
 In an individual session, three consecutive seconds of significant video loss limit the encoded long edge to two thirds of the host display’s native long edge. Three more seconds of loss lower it to half. Each 15 seconds of healthy video restores one step. A 4K landscape display goes from 3840 to 2560 to 1920 pixels. Portrait displays use their height. Turning compensation off restores the original size request. The host must support resolution subscriptions.
+
+**Quality → HDR** enables 10-bit PQ streaming when both devices support it. On a Windows controller, turn on HDR for the current display in Windows settings. Video stays on the same HDR layer while the control center, network details or security menu is open. SDR displays can still use SDR mode.
+
+On a Windows controller, open **Quality → HDR brightness** and center a white test patch in the remote picture for a second. The center reading is the peak decoded luminance in a 16 × 16 pixel area before compensation. Windows reports the display’s peak and full-screen capabilities. Actual light output depends on the display settings and the size of the bright area. Highlight compensation ranges from 100% (default) to 150% for this connection. Diffuse white stays unchanged. Raising the gain may clip details above the display’s peak.
 
 When a controller connects, the host shows **Controlled** and the number of connected devices to the left of the **☰** menu in the upper-right corner of the main window. Select **Controlled** to open a dropdown listing the controllers. From there you can send a file or disconnect a session. Click outside the dropdown or press Esc to close it.
 

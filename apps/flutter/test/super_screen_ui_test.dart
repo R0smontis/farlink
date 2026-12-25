@@ -25,6 +25,17 @@ class _SuperScreenTestController extends FarlinkController {
   }
 
   final List<_SuperScreenCall> superScreenCalls = <_SuperScreenCall>[];
+  final virtualCalls = <(bool, String?, SessionVirtualMode?)>[];
+  final slots = <int>[];
+
+  @override
+  void selectMobileSessionDisplay(int index) => slots.add(index);
+
+  @override
+  void changeSessionVirtualDisplay(RemoteSessionState expected, SessionDisplayTool tool,
+      {required bool create, String? displayKey, SessionVirtualMode? mode}) {
+    virtualCalls.add((create, displayKey, mode));
+  }
 
   @override
   void setSessionHdr(RemoteSessionState expected, bool enabled) {
@@ -139,6 +150,54 @@ void main() {
     expect(ctrl.superScreenCalls.single.width, 2560);
     expect(ctrl.superScreenCalls.single.height, 1600);
     expect(ctrl.superScreenCalls.single.fps, 120);
+  });
+
+  testWidgets('Mobile Mac display picker keeps sparse slots and removes by key', (tester) async {
+    tester.view.physicalSize = const Size(2400, 1080);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    final session = RemoteSessionState(
+      remoteId: 'mac', platform: 'macos', displayName: 'Mac', status: 'connected',
+      width: 1920, height: 1080, displayCount: 4,
+      displays: SessionDisplays.mergeMobile(SessionDisplays.unavailable, {
+        'platform': 'macos', 'virtual_display_limit': 4, 'can_create_virtual_display': true,
+        'owned_virtual_keys': ['v1', 'v3'],
+        'virtual_display_modes': [[1920, 1080, 60], [3840, 2160, 60], [3840, 2160, 120]],
+        'display_sources': [
+          {'display_id': 0, 'name': 'Panel', 'display_key': 'p'},
+          {'display_id': 1, 'name': 'A', 'display_key': 'v1', 'is_virtual': true},
+          {'display_id': 3, 'name': 'B', 'display_key': 'v3', 'is_virtual': true},
+        ],
+      }, 0),
+    );
+    final ctrl = _SuperScreenTestController(FarlinkAppState(
+      snapshot: const CoreSnapshot(coreLoaded: true, local: LocalDeviceState(platform: 'android')),
+      activeSessionId: 'mac', sessionOverrides: {'mac': session},
+    ));
+    final clock = ValueNotifier(Duration.zero);
+    addTearDown(clock.dispose);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+      child: ShadApp(
+        theme: buildFarlinkTheme(Brightness.dark),
+        home: Stack(children: [MobileRemoteControlOverlay(
+          duration: clock, touchTrackpadMode: false, onToggleTouchTrackpadMode: (_) {},
+          zoomScale: 1, onResetZoom: () {}, onOpenTextInput: () {}, onDisconnect: () {},
+        )]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    for (final label in ['操作', '显示与画质', '2160p', '120 Hz', '新增虚拟屏幕（2/4）',
+                         '移除显示屏 4（虚拟）', 'B（虚拟）']) {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+    expect(ctrl.virtualCalls, [(true, null, (width: 3840, height: 2160, hz: 120)),
+                               (false, 'v3', null)]);
+    expect(ctrl.slots, [3]);
   });
 
   testWidgets('Mobile overlay exposes Super Screen toggle in Display panel', (tester) async {

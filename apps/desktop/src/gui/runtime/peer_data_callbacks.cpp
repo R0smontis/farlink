@@ -1343,6 +1343,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         if (source_id == props->control_data_label_) {
           props->display_resolution_.ReplaceDisplays(std::move(remote_action.display_resolutions));
           props->display_resolution_.virtual_supported = remote_action.i.supports_session_virtual_display;
+          props->display_resolution_.virtual_limit = remote_action.i.session_virtual_display_limit;
+          props->display_resolution_.virtual_modes = std::move(remote_action.session_virtual_modes);
           props->display_resolution_.mode_restore_supported = remote_action.i.supports_display_mode_restore;
           props->supports_super_screen_ = remote_action.i.supports_super_screen;
           props->supports_power_actions_ = remote_action.i.supports_power_actions;

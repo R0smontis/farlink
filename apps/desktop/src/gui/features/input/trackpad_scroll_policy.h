@@ -12,6 +12,8 @@
 #include <string_view>
 #include <remote_action.h>
 
+#include "scroll_accumulator.h"
+
 namespace crossdesk {
 
 // Applies cross-platform axis conventions and per-device scroll inversion to a
@@ -34,6 +36,32 @@ inline float TransformTrackpadScrollDelta(bool vertical, float delta,
     out = -out;
   }
   return out;
+}
+
+// On macOS, Flutter routes phased trackpad gestures through trackpad_gesture.
+// The desktop mouse wheel comes through SendRemoteInput instead. A line is
+// 40 logical pixels times the view's 1.4 gain, and slow ticks can be smaller.
+// Correct only the whole-notch fallback. Keep the original pixel stream for
+// modern applications, including high-resolution wheels.
+inline int WheelFallbackSteps(ScrollAccumulator& scroll, bool binary,
+                             bool vertical, float delta, int percent,
+                             HostPlatform local, HostPlatform remote,
+                             MousePosition position) {
+  if (!std::isfinite(delta) || delta == 0) return 0;
+  if (vertical && local == HostPlatform::MacOS &&
+      remote == HostPlatform::Windows && position != MousePosition::current) {
+    constexpr float kMacLine = 40.0f * 1.4f;
+    const float lines = std::max(1.0f, std::floor(std::abs(delta) / kMacLine));
+    const float minimum = lines * ScrollAccumulator::kPixelsPerNotch;
+    // Only the receiver knows when the hovered control changes. Leave any
+    // extra pixels there, except for JSON peers that only receive steps.
+    const float magnitude = binary ? minimum : std::max(std::abs(delta), minimum);
+    return scroll.Consume(vertical, std::copysign(magnitude, delta), percent);
+  }
+  if (!binary) return scroll.Consume(vertical, delta, percent);
+  const double steps = static_cast<double>(delta) * percent / 100.0 /
+                       ScrollAccumulator::kPixelsPerNotch;
+  return static_cast<int>(std::clamp(steps, -32767.0, 32767.0));
 }
 
 // Host-side Windows WHEEL_DELTA sub-notch accumulator with stale-debt protection.
@@ -80,9 +108,24 @@ class WindowsPixelWheelAccumulator {
   // Never carry their partial notches to a different control or a modern app.
   int AccumulateForTarget(bool vertical, double px, uintptr_t notch_target,
                           Clock::time_point now = Clock::now()) {
+    return AccumulateForTarget(vertical, px, notch_target, 0, now);
+  }
+
+  int AccumulateForTarget(bool vertical, double px, uintptr_t notch_target,
+                          int steps, Clock::time_point now = Clock::now()) {
     if (target_ != notch_target) {
       Reset();
       target_ = notch_target;
+    }
+    // A whole-notch control can use the sender's signed step count when
+    // pixels alone undershoot. Never count the same tick again as pixel debt.
+    // Older senders truncate px / 60, so their fractional carry is unchanged.
+    const double step_px =
+        static_cast<double>(steps) * ScrollAccumulator::kPixelsPerNotch;
+    if (target_ && vertical && px * step_px > 0 &&
+        std::abs(step_px) > std::abs(px)) {
+      remainder_y_ = 0;
+      px = step_px;
     }
     return Accumulate(vertical, px, now);
   }

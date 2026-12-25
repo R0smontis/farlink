@@ -947,7 +947,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         String superScreenError = "";
         int superScreenWidth, superScreenHeight, superScreenFps;
         final List<String> ownedVirtualKeys = new ArrayList<>();
-        boolean virtualDisplayPending;
+        int virtualDisplayLimit = 4;
+        final List<List<Integer>> virtualModes = new ArrayList<>();
+        long pendingVirtualRequest;
+        String pendingVirtualRelease = "";
+        final Runnable virtualDisplayTimeout = () -> {
+            if (!current() || pendingVirtualRequest == 0) return;
+            pendingVirtualRequest = 0;
+            virtualDisplayError = "virtual_unconfirmed";
+            event(displayCapabilitiesState());
+        };
         String virtualDisplayError = "";
         long nextControlRequestId = 1;
         int selectedDisplay, buttons;
@@ -1485,10 +1494,27 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 if (ready) { persistDevices(); publishPreviews(); }
                 JSONArray list = info.optJSONArray("displays");
                 if (list != null) displays = list;
+                if (selectedDisplay != 0 && !hasDisplaySlot(selectedDisplay)) selectedDisplay = 0;
                 JSONArray resList = info.optJSONArray("display_resolutions");
                 if (resList != null) displayResolutions = resList;
                 supportsSuperScreen = info.optBoolean("supports_super_screen", false);
                 supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
+                int fallbackLimit = "macos".equals(info.optString("platform")) ? 1 : 4;
+                int limit = info.optInt("virtual_display_limit", fallbackLimit);
+                virtualDisplayLimit = limit > 0 && limit <= 4 ? limit : fallbackLimit;
+                virtualModes.clear();
+                JSONArray modes = info.optJSONArray("virtual_display_modes");
+                if (supportsSessionVirtualDisplay && modes != null && modes.length() <= 32) {
+                    for (int i = 0; i < modes.length(); ++i) {
+                        JSONArray mode = modes.optJSONArray(i);
+                        if (mode == null || mode.length() != 3 || !(mode.opt(0) instanceof Integer width)
+                                || !(mode.opt(1) instanceof Integer height) || !(mode.opt(2) instanceof Integer hz)
+                                || width < 1 || width > 32768 || height < 1 || height > 32768
+                                || hz < 1 || hz > 1000) continue;
+                        List<Integer> triple = java.util.Arrays.asList(width, height, hz);
+                        if (!virtualModes.contains(triple)) virtualModes.add(triple);
+                    }
+                }
                 supportsPowerActions = info.optBoolean("supports_power_actions", false);
                 supportsSubscription = info.optBoolean("supports_deskhub_preview", false) &&
                         info.optBoolean("supports_deskhub_resolution", false);
@@ -1511,6 +1537,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         ("windows".equalsIgnoreCase(info.optString("platform")) ||
                          "macos".equalsIgnoreCase(info.optString("platform")))
                         ? AndroidHdrView.unavailable(activity) : "hdr_host_unavailable";
+                hostEvent.put("selectedDisplay", selectedDisplay);
                 hostEvent.put("hdrUnavailable", hdrUnavailable);
                 hostEvent.putAll(videoSettingsState());
                 hostEvent.putAll(displayCapabilitiesState());
@@ -1562,7 +1589,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         }
                         return;
                     }
-                    virtualDisplayPending = false;
+                    if (pendingVirtualRequest == 0 || vd.optLong("request_id", -1) != pendingVirtualRequest ||
+                            create != pendingVirtualRelease.isEmpty() || (!create && !pendingVirtualRelease.equals(key))) return;
+                    pendingVirtualRequest = 0;
+                    main.removeCallbacks(virtualDisplayTimeout);
                     if (accepted) {
                         virtualDisplayError = "";
                         if (create && !key.isEmpty() && !ownedVirtualKeys.contains(key)) {
@@ -1812,7 +1842,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 case "display": {
                     int index = integer(args, "index", 0, 7);
-                    if (index >= displays.length()) { result.success(false); return; }
+                    if (!canInput || !hasDisplaySlot(index)) { result.success(false); return; }
                     releaseInput();
                     selectedDisplay = index;
                     session.control(4, index);
@@ -1973,12 +2003,17 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 }
                 case "virtualDisplay": {
-                    if (!canInput || !supportsSessionVirtualDisplay) { result.success(false); return; }
+                    if (!canInput || !supportsSessionVirtualDisplay || pendingVirtualRequest != 0) {
+                        result.success(false); return;
+                    }
                     boolean create = bool(args, "create");
                     String displayKey = optionalString(args, "display_key");
                     if (displayKey.isEmpty()) displayKey = optionalString(args, "displayKey");
                     if (!create && displayKey.isEmpty() && !ownedVirtualKeys.isEmpty()) {
                         displayKey = ownedVirtualKeys.get(ownedVirtualKeys.size() - 1);
+                    }
+                    if (create ? ownedVirtualKeys.size() >= virtualDisplayLimit : !ownedVirtualKeys.contains(displayKey)) {
+                        result.success(false); return;
                     }
                     long reqId = ++nextControlRequestId;
                     try {
@@ -1986,12 +2021,20 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         vd.put("request_id", reqId);
                         vd.put("create", create);
                         vd.put("display_key", create ? "" : displayKey);
+                        if (args.containsKey("mode")) {
+                            if (!create || !(args.get("mode") instanceof List<?> mode) || !virtualModes.contains(mode)) {
+                                result.success(false); return;
+                            }
+                            vd.put("mode", new JSONArray(mode));
+                        }
                         JSONObject msg = new JSONObject();
                         msg.put("type", 32);
                         msg.put("virtual_display", vd);
                         boolean ok = session.sendControlJson(msg.toString());
                         if (ok) {
-                            virtualDisplayPending = true;
+                            pendingVirtualRequest = reqId;
+                            pendingVirtualRelease = create ? "" : displayKey;
+                            main.postDelayed(virtualDisplayTimeout, create ? 35000L : 17000L);
                             virtualDisplayError = "";
                             event(displayCapabilitiesState());
                         }
@@ -2024,6 +2067,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
         }
 
+        boolean hasDisplaySlot(int slot) {
+            if (slot < 0 || slot >= displays.length()) return false;
+            JSONObject d = displays.optJSONObject(slot);
+            return d == null || !d.has("right") || d.optInt("right") > d.optInt("left");
+        }
+
         Map<String, Object> displayCapabilitiesState() {
             List<Map<String, Object>> sources = new ArrayList<>();
             Map<Integer, JSONObject> resBySlot = new HashMap<>();
@@ -2036,6 +2085,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 JSONObject d = displays.optJSONObject(i);
                 String name = d != null ? d.optString("name", "") : displays.optString(i, "");
                 JSONObject r = resBySlot.get(i);
+                // An unbound middle slot is retained on the wire so later
+                // streams keep their identifiers. Never offer it as a target.
+                if (r == null && !hasDisplaySlot(i)) continue;
                 Map<String, Object> item = new HashMap<>();
                 item.put("display_id", i);
                 item.put("name", name);
@@ -2065,9 +2117,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             Map<String, Object> out = new HashMap<>();
             out.put("display_sources", sources);
             out.put("can_create_virtual_display", supportsSessionVirtualDisplay);
+            out.put("virtual_display_limit", virtualDisplayLimit);
+            out.put("virtual_display_modes", new ArrayList<>(virtualModes));
             out.put("owned_virtual_key", ownedVirtualKeys.isEmpty() ? null : ownedVirtualKeys.get(ownedVirtualKeys.size() - 1));
             out.put("owned_virtual_keys", new ArrayList<>(ownedVirtualKeys));
-            out.put("virtual_display_pending", virtualDisplayPending);
+            out.put("virtual_display_pending", pendingVirtualRequest != 0);
             out.put("virtual_display_error", virtualDisplayError);
             out.put("super_screen", ss);
             return out;
@@ -2093,6 +2147,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         void finish(String status, String code, boolean rejected, String reason) {
             if (!current()) return;
             main.removeCallbacks(previewTick);
+            main.removeCallbacks(virtualDisplayTimeout);
             cancelInitialSettingsTimeout();
             finishing = true;
             main.removeCallbacks(hdrTimeout);

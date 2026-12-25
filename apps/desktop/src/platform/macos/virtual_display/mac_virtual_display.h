@@ -33,16 +33,14 @@
  * clears it. This is a system-level defect outside our control.
  *
  * ENGINEERING RESPONSE:
- *   1. The wrapper exposes the defect honestly: Destroy() is best-effort
- *      and reports whether teardown appears to have taken effect.
+ *   1. Destroy() is best-effort. Session callers verify removal separately.
  *   2. We generate a unique (vendorID, productID, serialNum) triple per
- *      process, so a leak does not block future processes or restarts.
+ *      display, including simultaneous outputs in the same process.
  *   3. Reconfigure() does NOT use destroy+create. Instead it reuses the
  *      same display object via applySettings:. This is essential on
  *      affected systems because we only get one create per triple.
- *   4. Host integration must treat the display as a session-long singleton:
- *      create once on first need, keep alive for the process lifetime, and
- *      never destroy mid-process. The display is cheap when idle.
+ *   4. Keep each session output alive and park it between leases. Never
+ *      adopt another process’s virtual display or the local headless one.
  *   5. IsRuntimeSupported() reports API availability. A separate helper
  *      (TeardownReliable()) reports whether we believe teardown works on
  *      the running OS build; until Apple fixes the defect this returns
@@ -63,6 +61,10 @@
 
 namespace crossdesk {
 
+namespace mac_virtual_display_policy {
+struct SessionMode;
+}
+
 struct MacVirtualDisplaySpec {
   // Logical (point) dimensions. When hi_dpi is true, the physical backing
   // store is 2x the logical size.
@@ -77,15 +79,14 @@ struct MacVirtualDisplaySpec {
   bool hi_dpi = false;
   // Display name shown in System Settings > Displays. Keep short.
   std::string name = "Farlink Virtual Display";
+  // Session outputs advertise the full preset list. Local headless and
+  // HiDPI requests retain their original mode list.
+  bool session_modes = false;
 };
 
 // RAII handle for a single CGVirtualDisplay. Not copyable, not movable.
 //
-// PROCESS-LIFETIME SINGLETON PATTERN: because teardown is unreliable on
-// macOS 27.x, callers should treat this object as a session-long singleton.
-// Create at most one instance per process and keep it alive as long as
-// capture may be needed. Destroy() is safe to call but may not actually
-// remove the display from the system on affected OS builds.
+// Retain each handle while parked when teardown is unreliable.
 class MacVirtualDisplay {
  public:
   MacVirtualDisplay() = default;
@@ -111,6 +112,9 @@ class MacVirtualDisplay {
   // Only this handle may park/reactivate the virtual output it created.
   static bool CanToggleSessionOutput();
   bool SetSessionOutputEnabled(bool enabled);
+  // Select an already advertised mode on an owned extended desktop.
+  // Returns true only once Core Graphics reports the requested mode.
+  bool SelectSessionMode(const mac_virtual_display_policy::SessionMode& mode);
 
   // Create the virtual display. Returns true on success. On failure,
   // returns false and (if non-null) fills *error with a short English

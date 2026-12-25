@@ -355,7 +355,7 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
  private:
   std::vector<DisplayInfo> display_info_list_;
   std::map<int, CGDirectDisplayID> display_id_map_;
-  int session_display_slot_ = -1;
+  int first_session_slot_ = 0;
   int fps_ = 60;
   bool show_cursor_ = false;
   bool capture_requested_ = false;
@@ -422,6 +422,17 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
     {
       std::lock_guard<std::mutex> lock(lock_);
       cached_content_ = nil;
+      // Removing or resizing one desktop can move the origins of all its
+      // siblings, including those that are not currently being captured.
+      for (const auto& [slot, id] : display_id_map_) {
+        if (!id || !CGDisplayIsActive(id)) continue;
+        auto& info = display_info_list_[slot];
+        const auto bounds = CGDisplayBounds(id);
+        if (CGRectIsEmpty(bounds)) continue;
+        info = DisplayInfo(info.handle, info.name, CGDisplayIsMain(id),
+                           int(CGRectGetMinX(bounds)), int(CGRectGetMinY(bounds)),
+                           int(CGRectGetMaxX(bounds)), int(CGRectGetMaxY(bounds)));
+      }
     }
     StartOrReconfigureCapturer();
   }
@@ -589,11 +600,11 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
     return -1;
   }
 
+  std::lock_guard lock(lock_);
   _on_data = cb;
   fps_ = fps > 0 ? fps : 60;
   display_info_list_.clear();
   display_id_map_.clear();
-  session_display_slot_ = -1;
   native_output_logged_ = false;
 
   // Register stream slots from geometry alone. SCK enumeration and the
@@ -632,6 +643,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
     display_id_map_[display_info_list_.size() - 1] = display_id;
   }
 
+  first_session_slot_ = static_cast<int>(display_info_list_.size());
   initial_monitor_index_ = 0;
   current_monitor_index_ = initial_monitor_index_;
   current_display_ = display_id_map_[current_monitor_index_];
@@ -715,9 +727,12 @@ bool ScreenCapturerSckImpl::CaptureCursorEmbedded() {
 bool ScreenCapturerSckImpl::BindSessionDisplay(uint32_t id, std::string& key) {
   std::lock_guard lock(lock_);
   if (!capture_requested_ || !id || !CGDisplayIsActive(id) || !CGDisplayIsOnline(id) ||
-      CGDisplayIsInMirrorSet(id) || CGDisplayIsMain(id) ||
+      CGDisplayIsInMirrorSet(id) || CGDisplayIsMain(id) || CGDisplayIsBuiltin(id) ||
       CGDisplayVendorNumber(id) != mac_virtual_display_policy::kFarlinkVendorID ||
       CGDisplayModelNumber(id) != mac_virtual_display_policy::kFarlinkProductID) return false;
+  const int slot = mac_virtual_display_policy::SessionStreamSlot(
+      display_id_map_, first_session_slot_, kMaxResolutionDisplays, id);
+  if (slot < 0) return false;
   const auto bounds = CGDisplayBounds(id);
   if (CGRectIsEmpty(bounds)) return false;
   auto name = GetDisplayName(id);
@@ -731,37 +746,54 @@ bool ScreenCapturerSckImpl::BindSessionDisplay(uint32_t id, std::string& key) {
   const auto size = MacDisplayResolution(mode);
   if (mode) CGDisplayModeRelease(mode);
   if (!ValidDisplayResolution(size)) return false;
-  if (session_display_slot_ >= 0)
-    return display_id_map_.at(session_display_slot_) == id;
-  if (display_info_list_.size() >= kMaxResolutionDisplays ||
-      std::any_of(display_id_map_.begin(), display_id_map_.end(),
-                  [id](const auto& e) { return e.second == id; })) return false;
-  session_display_slot_ = int(display_info_list_.size());
-  display_id_map_.emplace(session_display_slot_, id);
-  display_info_list_.push_back(std::move(info));
+  display_id_map_[slot] = id;
+  if (slot == static_cast<int>(display_info_list_.size()))
+    display_info_list_.push_back(std::move(info));
+  else
+    display_info_list_[slot] = std::move(info);
   cached_content_ = nil;
   return true;
 }
 
 bool ScreenCapturerSckImpl::UnbindSessionDisplay(uint32_t id) {
   bool reset = false, reconfigure = false;
+  SCStream* retired = nil;
+  std::optional<MacCaptureStartupSample> startup;
   {
     std::lock_guard lock(lock_);
-    if (session_display_slot_ < 0 || display_id_map_.at(session_display_slot_) != id) return false;
-    reset = current_monitor_index_ == session_display_slot_;
-    display_id_map_.erase(session_display_slot_);
-    display_info_list_.pop_back();
-    session_display_slot_ = -1;
+    const auto removed = mac_virtual_display_policy::RemoveSessionStream(
+        display_id_map_, display_info_list_, first_session_slot_, current_monitor_index_, id);
+    if (removed.slot < 0) return false;
     cached_content_ = nil;
+    reset = removed.reset_selection;
     if (reset) {
       selected_key_.clear();
       current_monitor_index_ = initial_monitor_index_;
       current_display_ = display_id_map_.at(initial_monitor_index_);
       current_stream_id_ = MakeDisplayStreamId(initial_monitor_index_);
-      if (!stream_) active_stream_id_ = current_stream_id_;
+    }
+
+    // Closing a selected output can race a switch to/from it. Retire the
+    // old SCStream and invalidate its callbacks before this slot is reused.
+    // Leave an unrelated live stream alone.
+    const auto removed_stream = MakeDisplayStreamId(removed.slot);
+    if (reset || active_stream_id_ == removed_stream || pending_stream_id_ == removed_stream) {
+      retired = stream_;
+      startup = startup_timing_.Finish(MacCaptureStartupSample::Result::kStopped,
+                                       Clock::now());
+      stream_ = nil;
+      ++configuration_generation_;
+      configuration_in_flight_ = enumeration_in_flight_ = reconfigure_pending_ = false;
+      stream_running_ = received_frame_ = recovery_pending_ = false;
+      suspended_since_ = {};
+      applied_configuration_ = nil;
+      active_stream_id_ = pending_stream_id_ = current_stream_id_;
       reconfigure = capture_requested_;
+      if (retired && privacy_) privacy_->CaptureChanged(false);
     }
   }
+  [retired stopCaptureWithCompletionHandler:nil];
+  LogMacCaptureStartup(startup);
   if (reconfigure) StartOrReconfigureCapturer();
   return reset;
 }
@@ -989,10 +1021,25 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       if (!ResolveMacResolutionDisplay(display_info_list_[logical_index], id, key) ||
           id != captured_display.displayID || key != selected_key_) captured_display = nil;
     }
-    if (!captured_display && selected_key_.empty()) {
+    // SCK can enumerate in a different order after hotplug. Never fill a
+    // virtual slot by position, or alias a session output as a physical one.
+    if (!captured_display && selected_key_.empty() && logical_index < first_session_slot_) {
       captured_display = logical_fallback ? logical_fallback
                                           : content.displays.firstObject;
       if (!logical_fallback) logical_index = 0;
+      const auto farlink = [](CGDirectDisplayID id) {
+        return CGDisplayVendorNumber(id) == mac_virtual_display_policy::kFarlinkVendorID &&
+               CGDisplayModelNumber(id) == mac_virtual_display_policy::kFarlinkProductID;
+      };
+      if (current_display_ && farlink(captured_display.displayID)) {
+        captured_display = nil;
+        for (SCDisplay* candidate in content.displays) {
+          if (!farlink(candidate.displayID) && CGDisplayIsActive(candidate.displayID)) {
+            captured_display = candidate;
+            break;
+          }
+        }
+      }
     }
 
     if (captured_display) {

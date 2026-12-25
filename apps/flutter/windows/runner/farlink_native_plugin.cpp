@@ -54,6 +54,7 @@ using ShellDragCommand = int32_t(__cdecl*)(FarlinkCore*, void*, const char*);
 
 using farlink::windows_runner::DxgiPresenter;
 using farlink::windows_runner::DxgiSurface;
+using farlink::windows_runner::HdrLayout;
 using farlink::windows_runner::NativePixelFrame;
 
 struct PixelBufferLease {
@@ -81,9 +82,19 @@ class VideoTextureState final {
 
   void DisableDxgi() { presenter_.reset(); }
 
-  int LayoutHdr(HWND window, RECT bounds, bool visible, RECT hud) {
-    return presenter_ ? hdr_.Layout(window, bounds, visible, hud) : -1;
+  int LayoutHdr(HWND window, RECT bounds, bool visible, const HdrLayout& layout) {
+    if (!presenter_) return -1;
+    bool redraw = false;
+    const int status = hdr_.Layout(window, bounds, visible, layout, redraw);
+    if (redraw) {
+      std::lock_guard lock(pending_mutex_);
+      redraw_hdr_ = true;
+      pending_cv_.notify_one();
+    }
+    return status;
   }
+
+  auto HdrLevels() { return hdr_.Luminance(); }
 
   bool SubmitGpu(const char* remote_id, const FarlinkD3D11Frame& frame) {
     if (!presenter_ || !remote_id || remote_id_ != remote_id) return false;
@@ -93,7 +104,8 @@ class VideoTextureState final {
     if (!presenter_->Import(frame, surface)) return false;
     if (frame.hdr10_texture) {
       hdr_.Present(static_cast<ID3D11Device*>(frame.device),
-                   static_cast<ID3D11Texture2D*>(frame.hdr10_texture), frame.width, frame.height);
+                   static_cast<ID3D11Texture2D*>(frame.hdr10_texture), frame.width, frame.height,
+                   frame.owner, frame.retain, frame.release);
     }
     pending_surface_ = std::move(surface);
     QueueLocked();
@@ -268,8 +280,24 @@ class VideoTextureState final {
       std::optional<DxgiSurface> surface;
       {
         std::unique_lock lock(pending_mutex_);
-        pending_cv_.wait(lock, [this] { return pending_ready_ || stop_worker_; });
+        pending_cv_.wait(lock, [this] { return pending_ready_ || redraw_hdr_ || stop_worker_; });
         if (stop_worker_) return;
+        if (redraw_hdr_) {
+          redraw_hdr_ = false;
+          lock.unlock();
+          const bool retry = hdr_.Redraw();
+          lock.lock();
+          if (stop_worker_) return;
+          if (retry && !pending_ready_) {
+            // DXGI may have both buffers in flight. A new live frame can
+            // satisfy this request without another pass on the worker.
+            redraw_hdr_ = true;
+            pending_cv_.wait_for(lock, std::chrono::milliseconds(8),
+                                 [this] { return pending_ready_ || stop_worker_; });
+          }
+          if (stop_worker_) return;
+          if (!pending_ready_) continue;
+        }
         if (pending_surface_) {
           surface.swap(pending_surface_);
         } else {
@@ -362,6 +390,7 @@ class VideoTextureState final {
   size_t pending_h_ = 0;
   bool pending_is_bgra_ = false;
   bool pending_ready_ = false;
+  bool redraw_hdr_ = false;
   bool stop_worker_ = false;
 };
 
@@ -2230,6 +2259,20 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success();
     return;
   }
+  if (call.method_name() == "hdrLevels") {
+    int64_t texture = -1;
+    if (map && ReadInt64(*map, "texture", &texture)) {
+      for (const auto& entry : registrations_) {
+        if (entry.second->texture_id != texture) continue;
+        const auto levels = entry.second->state->HdrLevels();
+        result->Success(flutter::EncodableValue(std::vector<double>{
+            levels.center, levels.peak, levels.full_frame}));
+        return;
+      }
+    }
+    result->Success();
+    return;
+  }
   if (call.method_name() == "hdrViewport") {
     int64_t texture = -1, x = 0, y = 0, width = 0, height = 0;
     bool visible = false;
@@ -2237,19 +2280,27 @@ void FarlinkNativePlugin::HandleMethodCall(
     if (map && ReadInt64(*map, "texture", &texture) && ReadBool(*map, "visible", &visible) &&
         ReadInt64(*map, "x", &x) && ReadInt64(*map, "y", &y) &&
         ReadInt64(*map, "width", &width) && ReadInt64(*map, "height", &height)) {
-      int64_t left = 0, top = 0, right = 0, bottom = 0;
-      ReadInt64(*map, "hudLeft", &left);
-      ReadInt64(*map, "hudTop", &top);
-      ReadInt64(*map, "hudRight", &right);
-      ReadInt64(*map, "hudBottom", &bottom);
-      const RECT hud{static_cast<LONG>(left), static_cast<LONG>(top),
-                     static_cast<LONG>(right), static_cast<LONG>(bottom)};
+      HdrLayout layout;
+      int64_t percent = 100;
+      ReadInt64(*map, "highlights", &percent);
+      layout.settings = {static_cast<float>(width), static_cast<float>(height),
+                         static_cast<float>(std::clamp<int64_t>(percent, 100, 150)) / 100.f, 0.f};
+      const auto* value = FindValue(*map, "panels");
+      const auto* panels = value ? std::get_if<std::vector<int32_t>>(value) : nullptr;
+      if (panels && panels->size() % 5 == 0 && panels->size() <= HdrLayout::kCapacity * 5) {
+        for (size_t i = 0; i < panels->size(); i += 5) {
+          const auto* r = panels->data() + i;
+          layout.Add(static_cast<float>(r[0] - x), static_cast<float>(r[1] - y),
+                     static_cast<float>(r[2] - x), static_cast<float>(r[3] - y),
+                     static_cast<float>(r[4]));
+        }
+      }
       const RECT bounds{static_cast<LONG>(x), static_cast<LONG>(y),
                         static_cast<LONG>(x + width), static_cast<LONG>(y + height)};
       for (const auto& entry : registrations_) {
         if (entry.second->texture_id != texture) continue;
         status = entry.second->state->LayoutHdr(width && height ? ActiveTargetWindow() : nullptr,
-                                                 bounds, visible, hud);
+                                                 bounds, visible, layout);
         break;
       }
     }

@@ -27,6 +27,9 @@
 #include "rendering/video_frame_diagnostics.h"
 #include "runtime/gui_runtime.h"
 #include "runtime/desktop_wallpaper_file.h"
+#ifdef __APPLE__
+#include "platform/macos/virtual_display/mac_virtual_display_policy.h"
+#endif
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/headless/headless_console.h"
 #endif
@@ -971,8 +974,17 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
 #else
       !unattended_host_;
 #endif
-  action.i.supports_session_virtual_display =
-      owns_capture && interactive_desktop_ready && devices_.SessionVirtualSupported();
+  if (owns_capture && interactive_desktop_ready) {
+    action.i.session_virtual_display_limit = devices_.SessionVirtualLimit();
+    action.i.supports_session_virtual_display = action.i.session_virtual_display_limit > 0;
+#ifdef __APPLE__
+    if (action.i.supports_session_virtual_display) {
+      for (const auto& mode : mac_virtual_display_policy::SessionModes({}))
+        action.session_virtual_modes.push_back({static_cast<int>(mode.width),
+            static_cast<int>(mode.height), static_cast<int>(mode.refresh_rate)});
+    }
+#endif
+  }
 #ifdef _WIN32
   if (owns_capture && interactive_desktop_ready && !advertise_trust)
     action.i.trackpad_backend = static_cast<uint8_t>(trackpad::AvailableBackend());

@@ -396,7 +396,7 @@ class FarlinkAppState {
           overrideName: ov?.displayName ?? '',
         );
         return s.copyWith(
-          cursorMode: ov?.cursorMode,
+          cursorMode: ov?.cursorModePreference,
           displayName: resolvedName != s.displayName ? resolvedName : null,
         );
       }
@@ -1299,8 +1299,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         width: (args['width'] as num?)?.toInt(),
         height: (args['height'] as num?)?.toInt(),
         displayCount: (args['displayCount'] as num?)?.toInt(),
+        selectedDisplay: (args['selectedDisplay'] as num?)?.toInt(),
         displays: hasDisplayCaps
-            ? SessionDisplays.mergeMobile(s.displays, args, s.selectedDisplay)
+            ? SessionDisplays.mergeMobile(s.displays, args,
+                (args['selectedDisplay'] as num?)?.toInt() ?? s.selectedDisplay)
             : null,
         superScreen: hasSuperScreen
             ? SessionSuperScreenState.fromJson(args['super_screen'])
@@ -5154,10 +5156,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     SessionDisplayTool tool, {
     required bool create,
     String? displayKey,
+    SessionVirtualMode? mode,
   }) {
+    if (mode != null && (!create || !expected.displays.virtualModes.contains(mode))) {
+      emitToast(sessionDisplayActionError('virtual_unavailable'), isError: true);
+      return;
+    }
     if (state.mobileViewer) {
       final s = state.activeSession;
-      if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) {
+      if (s == null || s.remoteId != expected.remoteId || !s.isConnected ||
+          s.watchOnly || s.viewOnlyLocked || s.displays.virtualPending ||
+          (create && !s.displays.canCreateMoreVirtual) ||
+          (mode != null && !s.displays.virtualModes.contains(mode))) {
         emitToast(sessionDisplayActionError('session_not_allowed'), isError: true);
         return;
       }
@@ -5168,15 +5178,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'virtualDisplay',
           {
             'create': create,
+            if (mode != null) 'mode': mode.values,
             if (!create && key != null && key.isNotEmpty) 'display_key': key,
           },
-          (cur) => cur.copyWith(
-            displays: SessionDisplays.mergeMobile(
-              cur.displays,
-              const {'virtual_display_pending': true, 'virtual_display_error': ''},
-              cur.selectedDisplay,
-            ),
-          ),
+          // Native publishes pending and completion in order. A delayed
+          // method result must not overwrite an already acknowledged screen.
+          (cur) => cur,
         ),
       );
       return;
@@ -5185,6 +5192,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _sendSessionDisplayAction(expected, tool,
         create ? 'create_virtual_display' : 'release_virtual_display', {
       'display_binding': expected.displays.binding,
+      if (mode != null) 'mode': mode.values,
       if (!create && key != null && key.isNotEmpty) 'display_key': key,
     });
   }

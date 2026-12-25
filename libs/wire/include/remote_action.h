@@ -238,6 +238,7 @@ struct HostInfo {
   // Optional capability; absent in legacy desktop and web host information.
   bool supports_privacy_screen;
   bool supports_session_virtual_display;
+  uint8_t session_virtual_display_limit;
   bool supports_display_mode_restore;
   bool supports_video_settings;
   bool supports_video_codec_status;
@@ -361,6 +362,7 @@ struct SessionVirtualDisplayCommand {
   bool create = false;
   bool accepted = false;
   std::string display_key; // Required for release; returned for a confirmed creation.
+  std::optional<SessionVirtualMode> mode = std::nullopt; // Creation requests only.
 };
 
 enum class MicrophoneReply : uint8_t {
@@ -416,6 +418,7 @@ struct RemoteAction {
   std::string text;
   // Optional host information extension, also returned with resolution status.
   std::vector<DisplayResolutionInfo> display_resolutions;
+  std::vector<SessionVirtualMode> session_virtual_modes;
   // Source selection shares the identity and request ID, not the resolution.
   DisplayResolutionChange resolution_change;
   SessionVirtualDisplayCommand virtual_display;

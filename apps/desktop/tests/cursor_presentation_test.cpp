@@ -116,6 +116,18 @@ int main() {
   ok &= evidence.Observe(5, false, 960, 540, 960, 540, 9440, {}, true);
   ok &= moves.Recentered(5, 960, 540, 960, 540, 9440, true);
   ok &= !moves.Recentered(5, 960, 540, 960, 540, 9740, true);
+  // Switch from gameplay to a hidden software menu without ever reporting
+  // a visible cursor or changing foreground windows. No absolute input is
+  // available to prove free motion while the controller is still locked.
+  for (int i = 0; i < 20; ++i) ok &= hidden(9800 + 60 * i, 424, 5);
+  for (int i = 0; i < 7; ++i) ok &= hidden(11000 + 60 * i, 500 + 25 * i, 5);
+  ok &= hidden(11420, 960, 5);
+  for (int i = 0; i < 10; ++i) {
+    ok &= hidden(11480 + 60 * i, 500 + 25 * i, 5, true);
+  }
+  for (int i = 0; i < 20; ++i) ok &= hidden(12080 + 60 * i, 500 + 10 * i, 5);
+  ok &= !hidden(13280, 700, 5) && !hidden(13340, 710, 5);
+  ok &= hidden(13400, 960, 5);
   if (!ok) std::cerr << "hidden cursor evidence confused player idle and game input\n";
   {
     crossdesk::RelativeMouseCounts counts;

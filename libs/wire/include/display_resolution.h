@@ -8,6 +8,7 @@
 #define _DISPLAY_RESOLUTION_H_
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -20,6 +21,15 @@ namespace crossdesk {
 
 inline constexpr int kMaxResolutionDisplays = 32;
 inline constexpr int kMaxDisplayResolutionModes = 256;
+inline constexpr int kSessionVirtualDisplayLimit = 4;
+
+// Creation modes are [desktop width, desktop height, refresh Hz]. The
+// first entry in a host's inventory is the default for a legacy request.
+using SessionVirtualMode = std::array<int, 3>;
+inline constexpr bool ValidVirtualMode(const SessionVirtualMode& m) {
+  return m[0] > 0 && m[0] <= 32768 && m[1] > 0 && m[1] <= 32768 &&
+         m[2] > 0 && m[2] <= 1000;
+}
 
 struct DisplayResolution {
   int width = 0;

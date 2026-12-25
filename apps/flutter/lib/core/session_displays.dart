@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 typedef SessionDisplaySize = ({int width, int height});
+typedef SessionVirtualMode = ({int width, int height, int hz});
+
+extension VirtualModeDescription on SessionVirtualMode {
+  List<int> get values => [width, height, hz];
+  String get label => '$width × $height · $hz Hz';
+}
 typedef SessionDisplayMode = ({SessionDisplaySize size, SessionDisplaySize pixels});
 typedef SessionDisplayFollow = ({int slot, String key, SessionDisplaySize mode,
     SessionDisplaySize localSize});
@@ -116,6 +122,7 @@ class SessionDisplays {
     this.error = '',
     this.canCreateVirtual = false,
     this.virtualLimit = maxVirtualDisplays,
+    this.virtualModes = const [],
     this.ownedVirtualKey,
     this.ownedVirtualKeys = const [],
     this.virtualPending = false,
@@ -137,6 +144,7 @@ class SessionDisplays {
   final String error;
   final bool canCreateVirtual;
   final int virtualLimit;
+  final List<SessionVirtualMode> virtualModes;
   final String? ownedVirtualKey;
   final List<String> ownedVirtualKeys;
   final bool virtualPending;
@@ -153,6 +161,38 @@ class SessionDisplays {
       hasOwnedVirtual || sources.any((source) => source.isVirtual == true);
   bool get canCreateMoreVirtual =>
       canCreateVirtual && ownedVirtualKeys.length < virtualLimit;
+
+  String get createVirtualLabel => ownedVirtualKeys.isEmpty
+      ? '创建虚拟屏幕'
+      : '新增虚拟屏幕（${ownedVirtualKeys.length}/$virtualLimit）';
+
+  String removeVirtualLabel(int index) {
+    if (ownedVirtualKeys.length == 1) return '移除会话虚拟屏幕';
+    final key = ownedVirtualKeys[index];
+    final source = sources.where((s) => s.key == key || s.modeKey == key).firstOrNull;
+    return source == null ? '移除虚拟屏幕 #${index + 1}' : '移除${source.label}（虚拟）';
+  }
+
+  static int _limit(Map<String, dynamic> json, [int previous = maxVirtualDisplays]) {
+    final limit = json['virtual_display_limit'];
+    if (limit is int && limit > 0 && limit <= maxVirtualDisplays) return limit;
+    // Hosts before mode negotiation had only one Mac session output.
+    return json['platform'] == 'macos' ? 1 : previous;
+  }
+
+  static List<SessionVirtualMode> _modes(Object? raw) {
+    if (raw is! List || raw.length > 32) return const [];
+    final modes = <SessionVirtualMode>{};
+    for (final value in raw) {
+      if (value case [final int width, final int height, final int hz]) {
+        if (width > 0 && width <= 32768 && height > 0 && height <= 32768 &&
+            hz > 0 && hz <= 1000) {
+          modes.add((width: width, height: height, hz: hz));
+        }
+      }
+    }
+    return List.unmodifiable(modes);
+  }
 
   static String? _key(Object? value) => value is String && value.isNotEmpty &&
           value.length <= 1024 && !value.contains('\u0000') ? value : null;
@@ -221,7 +261,8 @@ class SessionDisplays {
       pending: pending is int && pending >= 0 && pending < 32 ? pending : null,
       error: json['display_selection_error'] is String ? json['display_selection_error'] as String : '',
       canCreateVirtual: json['can_create_virtual_display'] == true,
-      virtualLimit: json['platform'] == 'macos' ? 1 : maxVirtualDisplays,
+      virtualLimit: _limit(json),
+      virtualModes: _modes(json['virtual_display_modes']),
       ownedVirtualKey: ownedKeys.isNotEmpty ? ownedKeys.first : primaryVirtual,
       ownedVirtualKeys: ownedKeys,
       virtualPending: json['virtual_display_pending'] == true,
@@ -275,7 +316,9 @@ class SessionDisplays {
       revision: (previous.revision ?? 0) + 1,
       sources: sources,
       received: selectedId,
-      virtualLimit: json['platform'] == 'macos' ? 1 : previous.virtualLimit,
+      virtualLimit: _limit(json, previous.virtualLimit),
+      virtualModes: json.containsKey('virtual_display_modes')
+          ? _modes(json['virtual_display_modes']) : previous.virtualModes,
       canCreateVirtual: json.containsKey('can_create_virtual_display')
           ? json['can_create_virtual_display'] == true
           : previous.canCreateVirtual,

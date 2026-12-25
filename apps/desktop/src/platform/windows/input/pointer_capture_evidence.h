@@ -98,12 +98,39 @@ class PointerCaptureEvidence {
       consumed_ = move.sequence;
       if (!window) return false;
     }
-    if (clipped || captured_ || move.AtWarp(window, now)) return captured_ = true;
     const auto distance = [cx, cy](int px, int py) {
       return (std::max)(std::abs(px - cx), std::abs(py - cy));
     };
     const bool centered = distance(x, y) <= 12;
-    if (owns_capture && centered) return captured_ = true;
+    if (clipped || move.AtWarp(window, now) || (owns_capture && centered)) {
+      free_samples_ = 0;
+      return captured_ = true;
+    }
+    if (captured_) {
+      // A software menu may keep the very same window and hidden cursor
+      // as mouse-look. Require sustained, distinct off-center positions.
+      // A stationary off-center warp target or a brief excursion in WW
+      // must retain capture, even while no new absolute inputs arrive.
+      if (owns_capture || distance(x, y) < 24) {
+        free_samples_ = 0;
+      } else if (!free_samples_ || now - last_free_ms_ > 250) {
+        free_samples_ = 1;
+        free_since_ = last_free_ms_ = now;
+        free_x_ = x;
+        free_y_ = y;
+      } else if (std::abs(x - free_x_) > 3 || std::abs(y - free_y_) > 3) {
+        free_x_ = x;
+        free_y_ = y;
+        last_free_ms_ = now;
+        // At 60 ms polling a series of missed recenters can last over a
+        // second. Require motion across the interval, never just elapsed time.
+        if (++free_samples_ >= 8 && now - free_since_ >= 1200) {
+          *this = {};
+          return false;
+        }
+      }
+      return true;
+    }
     // Focus handoff can hide the only recenter from the sampler. Several
     // changes inside the central 2x2 pixels are still visible in those
     // games. A stationary hidden pointer is never sufficient.
@@ -169,6 +196,8 @@ class PointerCaptureEvidence {
   uint64_t pin_time_ = 0;
   uint64_t central_ms_ = 0;
   int central_x_ = 0, central_y_ = 0, central_changes_ = 0;
+  int free_x_ = 0, free_y_ = 0, free_samples_ = 0;
+  uint64_t free_since_ = 0, last_free_ms_ = 0;
   bool central_ = false;
   bool captured_ = false, away_ = false, returns_ = false;
 };

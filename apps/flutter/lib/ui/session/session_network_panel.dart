@@ -142,6 +142,7 @@ class SessionNetworkPanel extends ConsumerStatefulWidget {
     this.anchor,
     this.duration,
     this.onCopyAll,
+    this.cardKey,
     this.onClose,
   });
 
@@ -150,6 +151,7 @@ class SessionNetworkPanel extends ConsumerStatefulWidget {
   final Rect? anchor;
   final ValueListenable<Duration>? duration;
   final VoidCallback? onCopyAll;
+  final Key? cardKey;
   final VoidCallback? onClose;
 
   @override
@@ -353,6 +355,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       width: w,
       height: h,
       child: ClipRRect(
+        key: widget.cardKey,
         borderRadius: farlinkPanelRadius,
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
@@ -731,11 +734,13 @@ class SessionNetworkHudOverlay extends ConsumerStatefulWidget {
     super.key,
     required this.viewport,
     required this.visible,
+    this.cardKey,
     this.duration,
     this.onClose,
   });
 
   final Size viewport;
+  final Key? cardKey;
   final bool visible;
   final ValueListenable<Duration>? duration;
   final VoidCallback? onClose;
@@ -831,6 +836,7 @@ class _SessionNetworkHudOverlayState
       right: 14,
       bottom: 14,
       child: IgnorePointer(
+        key: widget.cardKey,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           decoration: BoxDecoration(

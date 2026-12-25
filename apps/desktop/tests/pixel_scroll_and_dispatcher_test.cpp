@@ -4,16 +4,19 @@
 // scroll injection builds CGEventCreateScrollWheelEvent2 events with the
 // exact continuous and point-delta fields.
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <future>
 #include <iostream>
 #include <vector>
 
+#include <input_wire.h>
 #include <remote_action.h>
 
 #include "features/input/remote_input_dispatcher.h"
 #include "features/input/scroll_accumulator.h"
+#include "features/input/trackpad_scroll_policy.h"
 
 #if defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
@@ -199,6 +202,79 @@ void TestSubNotchAccumulation() {
   Check(total_steps == -1, "sign-crossing accumulation stays lossless");
 }
 
+#if defined(__APPLE__) || defined(_WIN32)
+void TestMacWheelToWindows() {
+  using namespace crossdesk;
+  using namespace std::chrono_literals;
+  constexpr auto mac = HostPlatform::MacOS;
+  constexpr auto win = HostPlatform::Windows;
+  constexpr auto desktop = MousePosition::legacy;
+  constexpr uintptr_t tree = 42;
+  Check(WindowsPixelWheelAccumulator::NeedsWholeNotches(L"SysTreeView32") &&
+            WindowsPixelWheelAccumulator::NeedsWholeNotches(L"MMCMainFrame") &&
+            !WindowsPixelWheelAccumulator::NeedsWholeNotches(L"Chrome_WidgetWin_1"),
+        "Device Manager needs notches while browsers accept pixels");
+
+  ScrollAccumulator sender;
+  input_wire::Encoder encoder;
+  auto tick = [&](float flutter_dy, int percent = 100, bool invert = false) {
+    const float delta = TransformTrackpadScrollDelta(
+        true, -flutter_dy * 1.4f, mac, win, invert);
+    const int steps = WheelFallbackSteps(sender, true, true, delta, percent,
+                                         mac, win, desktop);
+    std::array<char, input_wire::kHeaderBytes> frame{};
+    const auto size = encoder.EncodeScrollPixel(
+        frame.data(), 0, delta * percent / 100, 0, steps, 1000);
+    input_wire::Decoded decoded{};
+    Check(input_wire::Decode(frame.data(), size, decoded), "wheel packet decodes");
+    return decoded.action.m;
+  };
+
+  WindowsPixelWheelAccumulator classic, modern, old;
+  auto now = WindowsPixelWheelAccumulator::Clock::time_point{};
+  for (int i = 1; i <= 11; ++i) {
+    const auto m = tick(-4);
+    Check(std::abs(m.dy - 5.6f) < 1e-5 && m.s == 1,
+          "slow tick carries pixels and a notch");
+    Check(old.AccumulateForTarget(true, m.dy, tree, now) == (i == 11 ? 120 : 0),
+          "pixel-only path reproduces the eleven-tick delay");
+    Check(classic.AccumulateForTarget(true, m.dy, tree, m.s, now) == 120,
+          "each slow click immediately scrolls Device Manager");
+    Check(modern.AccumulateForTarget(true, m.dy, 0, m.s, now) == 11,
+          "modern window still receives sub-notch motion");
+    now += 400ms;
+  }
+  auto units = [&](const Mouse& m) {
+    return classic.AccumulateForTarget(true, m.dy, tree, m.s, now);
+  };
+  Check(units(tick(40)) == -120, "regular 40-pixel line yields one notch");
+  Check(units(tick(-40, 100, true)) == -120, "inversion applies to the fallback");
+  Check(units(tick(80)) == -240, "multiple lines retain their full count");
+  const auto slow = tick(-4);
+  Check(classic.AccumulateForTarget(true, 3 * slow.dy, tree, 3 * slow.s, now) == 360,
+        "coalesced slow clicks retain their full count");
+  Check(classic.AccumulateForTarget(true, 59, tree, 0, now) == 0 &&
+            classic.AccumulateForTarget(true, 1, tree, 0, now) == 120,
+        "unmarked precise motion still accumulates without duplicate wheel debt");
+  Check(classic.AccumulateForTarget(false, 4, tree, 1, now) == 0,
+        "horizontal precision is unchanged");
+  const auto fast = tick(-70);
+  Check(classic.AccumulateForTarget(true, fast.dy, 0, fast.s, now) == 196 &&
+            units(tick(-70)) == 120 && units(tick(-70)) == 240,
+        "fast wheel pixels accumulate only within the hovered control");
+  Check(WheelFallbackSteps(sender, true, true, 5.6f, 100, win, win, desktop) == 0 &&
+            WheelFallbackSteps(sender, true, true, 5.6f, 100, mac, mac, desktop) == 0 &&
+            WheelFallbackSteps(sender, true, false, 5.6f, 100, mac, win, desktop) == 0 &&
+            WheelFallbackSteps(sender, true, true, 5.6f, 100, mac, win,
+                               MousePosition::current) == 0,
+        "only ordinary Mac-to-Windows vertical wheel events get the fallback");
+  Check(WheelFallbackSteps(sender, false, true, -5.6f, 100, mac, win, desktop) == -1,
+        "JSON wheel fallback also sends the first slow tick");
+  Check(units(tick(-4, 50)) == 0 && units(tick(-4, 50)) == 120,
+        "per-device half sensitivity still requires two clicks");
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // macOS continuous scroll event construction
 // ---------------------------------------------------------------------------
@@ -356,6 +432,7 @@ int main() {
   TestReconnectClearsBlockedCleanupAndCapsRetries();
   TestSubNotchAccumulation();
 #if defined(__APPLE__) || defined(_WIN32)
+  TestMacWheelToWindows();
   TestDiagonalTrackpadGesture();
 #endif
 #if defined(__APPLE__)

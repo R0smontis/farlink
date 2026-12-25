@@ -4,6 +4,9 @@
  * On systems with unreliable object teardown, run with --session to check
  * the actual park/resume cycle with one display. The original unguarded
  * lifetime test remains available via --raw-teardown.
+ * --multi explicitly opts into four real extended outputs, mode switches
+ * and out-of-order release/reuse. Use only on a test desktop. A failed
+ * park on affected macOS builds can leave outputs attached until logout.
  *
  * This test exercises the create-verify-reconfigure-destroy lifecycle
  * against the live WindowServer. It is intended to be run manually on a
@@ -42,10 +45,13 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <set>
 
+#include "mac_session_displays.h"
 #include "mac_virtual_display.h"
 
 namespace {
@@ -83,6 +89,102 @@ void DrainRunloop(int iterations) {
   }
 }
 
+namespace policy = crossdesk::mac_virtual_display_policy;
+using Pool = crossdesk::MacSessionDisplays<crossdesk::MacVirtualDisplay>;
+
+template <class Probe>
+bool WaitFor(Probe ready) {
+  for (int i = 0; i < 60; ++i) {
+    if (ready()) return true;
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+  }
+  return ready();
+}
+
+policy::SessionMode ReadMode(uint32_t id) {
+  auto mode = CGDisplayCopyDisplayMode(id);
+  if (!mode) return {0, 0, 0};
+  policy::SessionMode result{uint32_t(CGDisplayModeGetWidth(mode)),
+                             uint32_t(CGDisplayModeGetHeight(mode)),
+                             std::round(CGDisplayModeGetRefreshRate(mode))};
+  CGDisplayModeRelease(mode);
+  return result;
+}
+
+int TestMultipleOutputs(bool park) {
+  const auto before = SnapshotActiveDisplays();
+  if (!before.count(CGMainDisplayID()) ||
+      (park && !crossdesk::MacVirtualDisplay::CanToggleSessionOutput())) {
+    std::fprintf(stderr, "Need an active main desktop and a safe release path\n");
+    return 1;
+  }
+  for (auto id : before) {
+    if (CGDisplayVendorNumber(id) == policy::kFarlinkVendorID &&
+        CGDisplayModelNumber(id) == policy::kFarlinkProductID) {
+      std::fprintf(stderr, "Existing Farlink output detected, aborting test\n");
+      return 1;
+    }
+  }
+
+  Pool pool;
+  const std::array<policy::SessionMode, 4> preferred{{
+      {}, {2560, 1440, 60}, {3840, 2160, 60}, {1920, 1080, 30}}};
+  std::array<uint32_t, 4> ids{};
+  auto expected = before;
+  const auto create = [&](size_t i) {
+    std::string error;
+    const auto id = pool.Create(preferred[i], ids.size(),
+                                [](uint32_t id) { return !CGDisplayIsOnline(id); }, error);
+    if (!id) {
+      std::fprintf(stderr, "create failed: %s\n", error.c_str());
+      return false;
+    }
+    ids[i] = id;
+    std::printf("output %zu id=0x%x requested %ux%u@%.0f\n", i + 1, id,
+                preferred[i].width, preferred[i].height, preferred[i].refresh_rate);
+    if (!expected.insert(id).second) return false;
+    return WaitFor([&] {
+      return SnapshotActiveDisplays() == expected && !CGDisplayIsInMirrorSet(id) &&
+             pool.Find(id)->display.SelectSessionMode(preferred[i]);
+    });
+  };
+  const auto release = [&](uint32_t id) {
+    if (!CGDisplayIsActive(CGMainDisplayID()) || CGMainDisplayID() == id ||
+        !pool.Release(id, park)) return false;
+    expected.erase(id);
+    if (!WaitFor([&] { return !CGDisplayIsOnline(id) && SnapshotActiveDisplays() == expected; }))
+      return false;
+    return pool.ConfirmOffline(id);
+  };
+
+  for (size_t i = 0; i < ids.size() && !failures; ++i)
+    CHECK(create(i), "independent extended output at preferred mode");
+  if (!failures) {
+    const auto middle = ids[1];
+    CHECK(release(middle), "remove only the second output");
+    if (!failures) CHECK(create(1), "reacquire second output");
+    if (park) CHECK(ids[1] == middle, "reused retained display ID");
+  }
+  if (!failures) {
+    std::array<policy::SessionMode, 4> stable{};
+    for (size_t i = 1; i < ids.size(); ++i) stable[i] = ReadMode(ids[i]);
+    for (auto mode : policy::SessionModes({})) {
+      std::printf("switch id=0x%x to %ux%u@%.0f\n", ids[0], mode.width,
+                  mode.height, mode.refresh_rate);
+      CHECK(pool.Find(ids[0])->display.SelectSessionMode(mode) &&
+                WaitFor([&] { return ReadMode(ids[0]) == mode; }),
+            "mode switch and readback");
+      CHECK(SnapshotActiveDisplays() == expected, "no outputs replaced");
+      for (size_t i = 1; i < ids.size(); ++i)
+        CHECK(ReadMode(ids[i]) == stable[i], "other modes unchanged");
+    }
+  }
+  // Continue cleanup even if creation or mode switching failed.
+  pool.ReleaseAll([&](uint32_t id) { CHECK(release(id), "release owned output"); });
+  CHECK(WaitFor([&] { return SnapshotActiveDisplays() == before; }), "restore original desktop");
+  return failures ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -102,33 +204,52 @@ int main(int argc, char** argv) {
     std::printf("[0] teardown reliable: %s\n",
                 teardown_reliable ? "yes (pre-macOS-27)" :
                                     "NO — macOS 27.x defect, displays leak");
+    if (argc == 2 && std::strcmp(argv[1], "--multi") == 0)
+      return TestMultipleOutputs(!teardown_reliable);
     if (!teardown_reliable && (argc != 2 || std::strcmp(argv[1], "--raw-teardown") != 0)) {
       if (!crossdesk::MacVirtualDisplay::CanToggleSessionOutput() || !CGMainDisplayID()) {
         std::fprintf(stderr, "Session display requires a physical desktop and output toggling\n");
         return 1;
       }
       const auto before = SnapshotActiveDisplays();
+      PrintSet("before", before);
       crossdesk::MacVirtualDisplay vd;
       std::string error;
-      if (!vd.Create({}, &error)) {
+      crossdesk::MacVirtualDisplaySpec spec;
+      spec.session_modes = true;
+      if (!vd.Create(spec, &error)) {
         std::fprintf(stderr, "Cannot create display: %s\n", error.c_str());
         return 1;
       }
       const auto id = vd.display_id();
       for (int cycle = 0; cycle < 2; ++cycle) {
-        DrainRunloop(20);
         auto expected = before;
         expected.insert(id);
-        CHECK(SnapshotActiveDisplays() == expected, "extra display online");
+        CHECK(WaitFor([&] { return SnapshotActiveDisplays() == expected; }), "extra display online");
         CHECK(!CGDisplayIsInMirrorSet(id), "desktop extended");
+        CHECK(WaitFor([&] { return vd.SelectSessionMode({}); }), "1080p 60 Hz selected");
+        PrintSet(cycle ? "reopened" : "created", SnapshotActiveDisplays());
+        if (!cycle) {
+          auto modes = CGDisplayCopyAllDisplayModes(id, nullptr);
+          if (modes) {
+            for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+              auto mode = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(modes, i)));
+              std::printf("  mode %zux%zu @ %.2f Hz, desktop=%d\n", CGDisplayModeGetWidth(mode),
+                  CGDisplayModeGetHeight(mode), CGDisplayModeGetRefreshRate(mode),
+                  CGDisplayModeIsUsableForDesktopGUI(mode));
+            }
+            CFRelease(modes);
+          }
+        }
         CHECK(vd.SetSessionOutputEnabled(false), "park virtual display");
-        DrainRunloop(20);
-        CHECK(!CGDisplayIsOnline(id) && SnapshotActiveDisplays() == before, "original desktop restored");
+        CHECK(WaitFor([&] { return !CGDisplayIsOnline(id) && SnapshotActiveDisplays() == before; }),
+              "original desktop restored");
         if (failures || cycle == 1) break;
         CHECK(vd.SetSessionOutputEnabled(true), "resume owned virtual display");
       }
       vd.Destroy();
       DrainRunloop(20);
+      PrintSet("after", SnapshotActiveDisplays());
       CHECK(SnapshotActiveDisplays() == before, "release left no desktop");
       return failures ? 1 : 0;
     }

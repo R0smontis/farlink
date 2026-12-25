@@ -29,6 +29,7 @@ import 'session_privacy_presentation.dart';
 import 'session_safety_popover.dart';
 import 'view_mode_toolbar.dart';
 import 'view_annotations.dart';
+import 'windows_hdr_panels.dart';
 
 /// ② 会话窗口 (`ControlDeviceWindowController` + `RemoteFrameViewController`
 /// + `HotZoneOverlay` + SmallWindow top bar/error view in 05-界面结构.md).
@@ -54,7 +55,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
-  final _networkHudKey = GlobalKey();
+  final _hdrPanels = WindowsHdrPanels();
+  int _hdrHighlights = 100;
   Rect? _menuAnchor;
   Rect? _safetyAnchor;
   Rect? _networkAnchor;
@@ -69,6 +71,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _hideFullscreenBall = false;
   late final FarlinkController _controller;
   final _remoteKeys = <PhysicalKeyboardKey, int>{};
+  // AppKit can consume the non-modifier key-up of a Command shortcut.
+  // Track only strokes started inside the chord, never previously held keys.
+  final _commandStrokes = <PhysicalKeyboardKey>{};
   // Modifiers still held on this keyboard that a local shortcut took off the
   // wire. The next remote stroke presses them again.
   final _suspendedModifiers = <PhysicalKeyboardKey, int>{};
@@ -99,6 +104,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _altPointer = false;
   bool _invertGameY = false;
   Timer? _resumeGamePointer;
+  Timer? _menuCursorTimer;
   final _altButtons = <int>{};
   (String, int?, bool)? _sentCapture;
 
@@ -108,8 +114,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _updateAltPointer() {
     final active = _altHeld || _altButtons.isNotEmpty;
     if (!mounted || active == _altPointer) return;
+    final session = ref.read(farlinkControllerProvider).activeSession;
+    if (active && session?.cursorMode == 1) return;
     if (active && !_pointerLocked && !_pointerLockRequested) {
-      final session = ref.read(farlinkControllerProvider).activeSession;
       if (session == null || !session.supportsRelativeMouse ||
           !session.cursor.hiddenByHost) {
         return;
@@ -118,7 +125,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _cancelGameResume();
     if (!active && !_autoLockEscaped && _canFocusViewport &&
         defaultTargetPlatform == TargetPlatform.macOS &&
-        ref.read(farlinkControllerProvider).activeSession?.platform == 'windows') {
+        session?.platform == 'windows' && session?.cursorMode != 1) {
       // The host may still be showing the last Alt-menu sample. Keep the
       // pointer relative for the two 60 ms polls plus one frame of slack,
       // instead of sending the old absolute menu point into the camera.
@@ -134,6 +141,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _cancelGameResume() {
     _resumeGamePointer?.cancel();
     _resumeGamePointer = null;
+  }
+
+  // Windows reports plain hiding (software menus and idle video players)
+  // separately from capture. Motion can reveal a locator, never request lock.
+  bool _mayShowMenuCursor(RemoteSessionState? session) =>
+      session != null && session.cursorMode == 0 && session.platform == 'windows' &&
+      session.cursor.renderMode == 'hidden' && !session.cursor.embedded &&
+      !session.cursor.hiddenByHost;
+
+  void _showMenuCursor() {
+    final reveal = _menuCursorTimer == null;
+    _menuCursorTimer?.cancel();
+    _menuCursorTimer = Timer(const Duration(milliseconds: 1200), () {
+      setState(() => _menuCursorTimer = null);
+      _syncPointerLockAndCursor();
+    });
+    if (reveal) {
+      setState(() {});
+      _syncPointerLockAndCursor();
+    }
+  }
+
+  // MouseRegion and the native cursor observer must agree, including while
+  // a native unlock is pending. Embedded frames already contain a pointer.
+  RemoteCursorState _displayCursor(RemoteCursorState cursor, int mode, bool menu) {
+    if (cursor.embedded) return cursor;
+    if ((_altPointer && (cursor.hiddenByHost || menu)) ||
+        (mode == 1 && (!cursor.visible || cursor.shape == 'none')) ||
+        (menu && _menuCursorTimer != null)) {
+      return RemoteCursorState.initial;
+    }
+    return cursor;
   }
 
   DateTime _lastLocalPointerActiveAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -199,12 +238,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         !session.watchOnly &&
         !session.viewOnlyLocked;
     final hostCursor = session?.cursor ?? RemoteCursorState.initial;
-    if (!interactive || !_canFocusViewport || _annotating || _autoLockEscaped) {
+    final mode = session?.cursorMode ?? 0;
+    final menu = _mayShowMenuCursor(session);
+    final manual = mode == 1;
+    if (manual || !interactive || !_canFocusViewport || _annotating || _autoLockEscaped) {
       _cancelGameResume();
     }
-    final cursor = _altPointer && hostCursor.hiddenByHost
-        ? const RemoteCursorState(visible: true)
-        : hostCursor;
+    if (!menu) {
+      _menuCursorTimer?.cancel();
+      _menuCursorTimer = null;
+    }
+    final cursor = _displayCursor(hostCursor, mode, menu);
 
     final now = DateTime.now();
     if (!hostCursor.hiddenByHost) {
@@ -247,6 +291,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     // key such as Alt is held frees the pointer here for as long as it does.
     final shouldLock =
         interactive &&
+        !manual &&
         _canFocusViewport &&
         !_annotating &&
         !_altPointer &&
@@ -312,8 +357,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         interactive &&
         _canFocusViewport &&
         (_pointerInsideSurface || _pointerLocked);
-    final cursorVisible =
-        cursorActive && !_pointerLocked && !cursor.embedded && cursor.visible;
+    final cursorVisible = cursorActive && (!_pointerLocked || manual || _altPointer) &&
+        !cursor.embedded && cursor.visible;
     final shape = cursorActive
         ? (cursorVisible ? cursor.shape : 'none')
         : 'default';
@@ -405,14 +450,21 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
+      _commandStrokes.remove(key);
+      if (_commandStrokes.isNotEmpty &&
+          (key == PhysicalKeyboardKey.metaLeft || key == PhysicalKeyboardKey.metaRight) &&
+          !HardwareKeyboard.instance.isMetaPressed) {
+        // Send missing releases before Win/Ctrl goes up. A late key-up or
+        // repeat will no longer find a matching down in _remoteKeys.
+        for (final stroke in _commandStrokes) {
+          _releaseRemoteKey(stroke);
+        }
+        _commandStrokes.clear();
+      }
       if (_suspendedModifiers.remove(key) != null) {
         return KeyEventResult.handled;
       }
-      final code = _remoteKeys.remove(key);
-      if (code == null) return KeyEventResult.ignored;
-      if (!_remoteKeys.containsValue(code)) {
-        _controller.sendKey(keyCode: code, isDown: false);
-      }
+      if (!_releaseRemoteKey(key)) return KeyEventResult.ignored;
       if (key == PhysicalKeyboardKey.altLeft || key == PhysicalKeyboardKey.altRight) {
         _updateAltPointer();
       }
@@ -468,6 +520,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     // Modifiers go to the host as they are pressed: games read a held Alt,
     // Ctrl or Win key on its own.
     if (!modifier) _resumeSuspendedModifiers();
+    if (!modifier && platform == TargetPlatform.macOS && session.platform == 'windows' &&
+        HardwareKeyboard.instance.isMetaPressed) {
+      _commandStrokes.add(key);
+    }
     _pressRemoteKey(key, code);
     if (key == PhysicalKeyboardKey.altLeft || key == PhysicalKeyboardKey.altRight) {
       _updateAltPointer();
@@ -506,6 +562,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (!alreadyDown) _controller.sendKey(keyCode: code, isDown: true);
   }
 
+  bool _releaseRemoteKey(PhysicalKeyboardKey key) {
+    final code = _remoteKeys.remove(key);
+    if (code == null) return false;
+    if (!_remoteKeys.containsValue(code)) {
+      _controller.sendKey(keyCode: code, isDown: false);
+    }
+    return true;
+  }
+
   bool _runLocalShortcut(
     SessionShortcut action,
     FarlinkAppState state,
@@ -542,6 +607,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _releaseInput() {
     _cancelGameResume();
     _suspendedModifiers.clear();
+    _commandStrokes.clear();
     _remoteKeys.clear();
     _altPointer = false;
     _altButtons.clear();
@@ -1214,6 +1280,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _controller.setSessionClosePromptHandler(null);
     }
     _cancelGameResume();
+    _menuCursorTimer?.cancel();
     FarlinkNativeBridge.setPointerLockHandlers();
     FarlinkNativeBridge.setSystemKeyCaptureHandler(null);
     if (_systemKeyCaptureActive) {
@@ -1474,6 +1541,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   viewOnlyLocked: s.viewOnlyLocked,
                   supportsRelativeMouse: s.supportsRelativeMouse,
                   trackpadTarget: (s.platform, s.trackpadBackend, s.mouseControl),
+                  cursorMode: s.cursorMode,
+                  menuCursor: _mayShowMenuCursor(s),
                   cursor: s.cursor,
                   privacyBadge: s.privacyStatusBadge(
                     coreLoaded: value.snapshot.coreLoaded,
@@ -1493,6 +1562,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final session = state.session;
+    // Stop forwarding native deltas and clear the core's click routing now,
+    // before the next frame or a delayed native unlock acknowledgement.
+    ref.listen(
+      farlinkControllerProvider.select((value) => value.activeSession?.cursorMode),
+      (previous, next) {
+        if (next == 1) _syncPointerLockAndCursor();
+      },
+    );
     _scheduleDisplayFollowSync();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _syncPointerLockAndCursor();
@@ -1520,8 +1597,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _altButtons.clear();
         _altPointer = false;
         _cancelGameResume();
+        _menuCursorTimer?.cancel();
+        _menuCursorTimer = null;
         if (previous?.routedId != next.routedId || previous?.binding != next.binding) {
           _invertGameY = false;
+          _hdrHighlights = 100;
         }
         ++_lockGeneration;
         if (_pointerLockRequested || _pointerLocked) {
@@ -1699,21 +1779,24 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final mac = defaultTargetPlatform == TargetPlatform.macOS;
     final hdrBinding = session.hdrBinding;
     final texture = state.activeTextureId;
+    final panels = defaultTargetPlatform == TargetPlatform.windows &&
+            hdrBinding != null && !state.mobileViewer && texture != null
+        ? _hdrPanels : null;
     final desktopHdr = !state.mobileViewer && hdrBinding != null && texture != null &&
         session.width > 0 && session.height > 0
         ? _HdrViewport(
             key: ValueKey((hdrBinding, texture)),
             texture: texture,
             visible: session.hdrInput && (mac ||
-                (!_localDialogOpen && !_annotating && _menuAnchor == null &&
-                 _networkAnchor == null && _safetyAnchor == null &&
-                 !_actualSize && _zoomScale == 1 && ModalRoute.isCurrentOf(context) != false)),
-            hudKey: state.showStatsOverlay && !state.smallWindowMode ? _networkHudKey : null,
+                (!_localDialogOpen && !_annotating && !_actualSize &&
+                 _zoomScale == 1 && ModalRoute.isCurrentOf(context) != false)),
+            panels: panels,
+            highlights: _hdrHighlights,
             onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, hdrBinding, shown),
           )
         : null;
     final videoTop = state.mobileViewer || hasNativeNotchBar ||
-        (state.fullscreen && !isMacFullscreen && !(session.hdrBinding != null && showTopBar))
+        (state.fullscreen && !isMacFullscreen)
         ? 0.0 : barHeight;
     final viewportStack = LayoutBuilder(
       builder: (context, constraints) => Stack(
@@ -1773,10 +1856,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     : barHeight,
                 shellDisplayRevision: session.shellDisplayRevision,
                 shellForSessionWindow: state.sessionViewId != null,
-                remoteCursor: _altPointer && session.cursor.hiddenByHost
-                    ? const RemoteCursorState(visible: true)
-                    : session.cursor,
-                pointerLocked: _pointerLocked && !_altPointer,
+                remoteCursor: _displayCursor(
+                  session.cursor, session.cursorMode, session.menuCursor,
+                ),
+                pointerLocked: _pointerLocked && !_altPointer && session.cursorMode != 1,
                 onDesktopHoverChanged: (inside) {
                   if (_pointerInsideSurface == inside) return;
                   _pointerInsideSurface = inside;
@@ -1841,7 +1924,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   // While native pointer lock is active, relative deltas arrive
                   // via onRelativeMouseDelta; suppress absolute move warps so
                   // center-locked games never see conflicting absolute moves.
-                  if (!_altPointer && (_pointerLocked || _pointerLockRequested) && flag == 0) return;
+                  if (flag == 0) {
+                    // The requested route changes before the unlock reply.
+                    if (!_altPointer && _pointerLockRequested) return;
+                    if (session.menuCursor) _showMenuCursor();
+                  }
                   if (_altPointer && (flag == 1 || flag == 3 || flag == 5)) {
                     _altButtons.add(flag);
                   }
@@ -1866,7 +1953,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             ),
           ),
 
-          // DirectComposition is a separate window. AppKit is composited in
+          // DirectComposition sits above Flutter. AppKit is composited in
           // the picture itself so Flutter overlays never suppress its output.
           if (!mac && desktopHdr != null)
             Positioned.fill(
@@ -1916,6 +2003,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           // Desktop top bar: macOS fullscreen info-only notch bar, small-window bar, or standard bar
           if (!state.mobileViewer && !hasNativeNotchBar)
             AnimatedPositioned(
+              key: panels?.caption,
               duration: const Duration(milliseconds: 160),
               curve: Curves.easeOut,
               top: showTopBar ? 0 : -barHeight,
@@ -2049,7 +2137,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
           if (!state.mobileViewer)
             SessionNetworkHudOverlay(
-              key: _networkHudKey,
+              cardKey: panels?.hud,
               viewport: constraints.biggest,
               visible: state.showStatsOverlay && !state.smallWindowMode,
               duration: _elapsed,
@@ -2059,6 +2147,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 if (_networkAnchor case final anchor?)
                   Positioned.fill(
                     child: SessionNetworkPanel(
+                      cardKey: panels?.network,
                       viewport: constraints.biggest,
                       visible: true,
                       anchor: anchor,
@@ -2091,6 +2180,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               right: 0,
               child: Center(
                 child: ViewModeToolbar(
+                  key: panels?.toolbar,
                   zoomPercent: _zoomPercent,
                   viewOnlyLocked: session.viewOnlyLocked,
                   showSmallWindow: !state.mobileViewer,
@@ -2118,6 +2208,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               state.fullscreen &&
               (isMacFullscreen || !_hideFullscreenBall))
             FloatingBallOverlay(
+              key: panels?.ball,
               topInset: (isMacFullscreen && !hasNativeNotchBar) ? barHeight + 8 : 12,
               onOpen: (anchor) => _openControlCenter(anchor, fromBall: true),
             ),
@@ -2148,6 +2239,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 if (_safetyAnchor case final anchor?)
                   Positioned.fill(
                     child: SessionSafetyPopover(
+                      cardKey: panels?.safety,
+                      privacyKey: panels?.privacy,
                       anchor: anchor,
                       onClose: _closeSafetyPopover,
                     ),
@@ -2155,6 +2248,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 if (_menuAnchor case final anchor?)
                   Positioned.fill(
                     child: ControlCenterMenu(
+                      hdrPanels: panels,
+                      hdrHighlights: _hdrHighlights,
+                      onHdrHighlights: (value) => setState(() => _hdrHighlights = value),
                       anchor: anchor,
                       invertGameY: _invertGameY,
                       onToggleGameY: () => setState(() => _invertGameY = !_invertGameY),
@@ -2229,8 +2325,10 @@ typedef _RemotePointerDispatch = void Function(
 // A native HDR plane is not a Flutter texture. Publish its physical bounds
 // after layout, and confirm output only after the platform presented a frame.
 class _HdrViewport extends StatefulWidget {
-  const _HdrViewport({super.key, required this.texture, required this.visible, required this.onResult, this.hudKey});
-  final GlobalKey? hudKey;
+  const _HdrViewport({super.key, required this.texture, required this.visible,
+    required this.onResult, required this.panels, required this.highlights});
+  final WindowsHdrPanels? panels;
+  final int highlights;
   final int texture;
   final bool visible;
   final ValueChanged<bool> onResult;
@@ -2246,32 +2344,51 @@ class _HdrViewportState extends State<_HdrViewport> {
   final _waitingForOutput = Stopwatch();
   int? _appKitViewId;
 
-  Future<void> _sync() async {
+  (Rect, bool, int)? _lastLayout;
+  Int32List? _lastPanels;
+
+  // Submenus and the floating toolbar can move without rebuilding the
+  // viewport. Observe existing frames only. This never requests a frame.
+  void _afterFrame(Duration _) {
+    if (!mounted) return;
+    unawaited(_sync(geometryOnly: true));
+    WidgetsBinding.instance.addPostFrameCallback(_afterFrame);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.panels != null) WidgetsBinding.instance.addPostFrameCallback(_afterFrame);
+  }
+
+  Future<void> _sync({bool geometryOnly = false}) async {
     if (!mounted) return;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize || box.size.isEmpty) return;
-    final revision = ++_revision;
+    final panels = widget.panels;
+    final int revision;
     int status;
     if (defaultTargetPlatform == TargetPlatform.macOS) {
+      revision = ++_revision;
       final id = _appKitViewId;
       status = id == null ? 0 : await FarlinkNativeBridge.macHdrStatus(widget.texture, id);
     } else {
-      final origin = box.localToGlobal(Offset.zero);
       final ratio = View.of(context).devicePixelRatio;
-      final overlay = widget.hudKey?.currentContext?.findRenderObject();
-      Rect? hud;
-      if (overlay is RenderBox && overlay.attached && overlay.hasSize && !overlay.size.isEmpty) {
-        final topLeft = overlay.localToGlobal(Offset.zero) * ratio;
-        hud = topLeft & (overlay.size * ratio);
-      }
+      final rect = box.localToGlobal(Offset.zero) * ratio & (box.size * ratio);
+      final layout = (rect, widget.visible, widget.highlights);
+      final regions = panels?.measure(ratio, rect);
+      if (geometryOnly && layout == _lastLayout && listEquals(_lastPanels, regions)) return;
+      _lastLayout = layout;
+      _lastPanels = regions;
+      revision = ++_revision;
       status = await FarlinkNativeBridge.hdrViewport(
-        widget.texture, (origin.dx * ratio).round(), (origin.dy * ratio).round(),
-        (box.size.width * ratio).round(), (box.size.height * ratio).round(), widget.visible, hud: hud,
+        widget.texture, rect.left.round(), rect.top.round(),
+        rect.width.round(), rect.height.round(), widget.visible,
+        panels: regions, highlights: widget.highlights,
       );
     }
     if (!mounted || revision != _revision) return;
-    // Count only continuous visible PQ time. Hidden planes intentionally
-    // have no presentation ACK while menus or statistics cover the video.
+    // Count only continuous visible PQ time. Menus keep the same plane and ACK.
     if (widget.visible && status == 0) {
       _waitingForOutput.start();
       if (_waitingForOutput.elapsed >= const Duration(seconds: 6)) status = -1;
@@ -2291,7 +2408,7 @@ class _HdrViewportState extends State<_HdrViewport> {
   @override
   Widget build(BuildContext context) {
     MediaQuery.sizeOf(context);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
+    if (widget.panels == null) WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       return AppKitView(
         viewType: 'cn.farlink.app/hdr',

@@ -164,15 +164,10 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   const auto same_owner = [](const auto& a, const auto& b) {
     return a.remote_id == b.remote_id && a.generation == b.generation;
   };
-#ifdef _WIN32
-  constexpr size_t kMaxLeases = 4;
-#else
-  constexpr size_t kMaxLeases = 1;
-#endif
   // The transport acknowledges keep before removing a generation. Check
   // liveness first: a disconnect racing this tick either leaves the lease
   // active for one more tick, or its intent is already visible below.
-  std::array<bool, kMaxLeases> active{};
+  std::array<bool, kSessionVirtualDisplayLimit> active{};
   for (size_t i = 0; i < session_virtual_leases_.size(); ++i) {
     const auto& lease = session_virtual_leases_[i];
     active[i] = !shutdown && !lease.releasing && !lease.detached &&
@@ -255,8 +250,9 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
     if (!SessionVirtualControllerActive(request)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
     if (request.command.create && !blocked()) {
-      if (session_virtual_leases_.size() < kMaxLeases) {
-        const auto id = devices_.CreateSessionVirtualDisplay();
+      if (session_virtual_leases_.size() < devices_.SessionVirtualLimit() &&
+          session_virtual_leases_.size() < active.size()) {
+        const auto id = devices_.CreateSessionVirtualDisplay(request.command.mode);
         if (id) {
           const auto now = Clock::now();
           session_virtual_leases_.push_back(SessionVirtualLease{

@@ -54,6 +54,15 @@ bool ReadInteger(const json& object, const char* key, int64_t min,
   return result >= min && result <= max;
 }
 
+bool ReadVirtualMode(const json& value, SessionVirtualMode& mode) {
+  if (!value.is_array() || value.size() != mode.size()) return false;
+  for (size_t i = 0; i < mode.size(); ++i) {
+    if (!value[i].is_number_integer() || value[i] < 1 || value[i] > 32768) return false;
+    mode[i] = value[i].get<int>();
+  }
+  return ValidVirtualMode(mode);
+}
+
 bool ReadResolution(const json& object, DisplayResolution& result) {
   int64_t width = 0, height = 0;
   if (!ReadInteger(object, "width", 1, 32768, width) ||
@@ -148,6 +157,7 @@ void ResetHostInfo(HostInfo& info) {
   info.bottom = nullptr;
   info.supports_privacy_screen = false;
   info.supports_session_virtual_display = false;
+  info.session_virtual_display_limit = 0;
   info.supports_display_mode_restore = false;
   info.supports_video_settings = false;
   info.supports_video_codec_status = false;
@@ -447,6 +457,10 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           v.display_key.size() > 1024) return {};
       object["virtual_display"] = {{"request_id", v.request_id}, {"create", v.create},
                                    {"display_key", v.display_key}};
+      if (v.mode && action.type == ControlType::session_virtual_display) {
+        if (!v.create || !ValidVirtualMode(*v.mode)) return {};
+        object["virtual_display"]["mode"] = *v.mode;
+      }
       if (!v.request_id) object["virtual_display"]["restored"] = true;
       if (action.type == ControlType::session_virtual_display_status)
         object["virtual_display"]["accepted"] = v.accepted;
@@ -614,6 +628,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_binary_input", action.i.supports_binary_input},
           {"supports_cursor_modes", action.i.supports_cursor_modes},
           {"supports_cursor_image", action.i.supports_cursor_image}};
+      if (action.i.supports_session_virtual_display) {
+        if (action.i.session_virtual_display_limit)
+          object["host_info"]["virtual_display_limit"] = action.i.session_virtual_display_limit;
+        if (!action.session_virtual_modes.empty())
+          object["host_info"]["virtual_display_modes"] = action.session_virtual_modes;
+      }
       // privacy-sensitive paths never carry a meaningless key.
       if (action.i.data_only) object["host_info"]["data_only"] = true;
       if (action.i.mac_address[0] != '\0')
@@ -639,6 +659,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
   try {
     const json object = json::parse(json_string);
     output.display_resolutions.clear();
+    output.session_virtual_modes.clear();
     output.preferred_display_resolutions.clear();
     output.cursor_image_rgba_rle_b64.clear();
     output.type = static_cast<ControlType>(object.at("type").get<int>());
@@ -744,6 +765,13 @@ bool RemoteAction::FromJson(const std::string& json_string,
         auto& v = output.virtual_display;
         v.request_id = uint32_t(id);
         v.create = value.at("create").get<bool>();
+        v.mode.reset();
+        if (value.contains("mode")) {
+          SessionVirtualMode mode{};
+          if (!v.create || output.type != ControlType::session_virtual_display ||
+              !ReadVirtualMode(value.at("mode"), mode)) return false;
+          v.mode = mode;
+        }
         v.display_key = value.at("display_key").get<std::string>();
         v.accepted = output.type == ControlType::session_virtual_display_status && value.at("accepted").get<bool>();
         if (!id && (!v.create || !v.accepted || !value.value("restored", false))) return false;
@@ -1110,6 +1138,19 @@ bool RemoteAction::FromJson(const std::string& json_string,
             privacy_support->is_boolean() && privacy_support->get<bool>();
         output.i.supports_session_virtual_display =
             host_info_object.contains("supports_session_virtual_display") && host_info_object["supports_session_virtual_display"] == true;
+        if (output.i.supports_session_virtual_display) {
+          int64_t limit = 0;
+          if (host_info_object.contains("virtual_display_limit") &&
+              ReadInteger(host_info_object, "virtual_display_limit", 1, kSessionVirtualDisplayLimit, limit))
+            output.i.session_virtual_display_limit = static_cast<uint8_t>(limit);
+          const auto modes = host_info_object.find("virtual_display_modes");
+          if (modes != host_info_object.end() && modes->is_array() && modes->size() <= 32) {
+            for (const auto& value : *modes) {
+              SessionVirtualMode mode{};
+              if (ReadVirtualMode(value, mode)) output.session_virtual_modes.push_back(mode);
+            }
+          }
+        }
         output.i.supports_display_mode_restore =
             host_info_object.value("supports_display_mode_restore", json{}) == true;
         output.i.supports_super_screen =

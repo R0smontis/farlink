@@ -55,6 +55,8 @@ struct DisplayResolutionState {
   };
   std::optional<SourceRequest> selecting;
   bool virtual_supported = false;
+  uint8_t virtual_limit = 0;  // Zero for hosts without a negotiated limit.
+  std::vector<SessionVirtualMode> virtual_modes;
   std::string virtual_key;
   std::vector<std::string> virtual_keys;
   struct VirtualRequest {
@@ -244,7 +246,7 @@ struct DisplayResolutionState {
     if (confirmed) {
       if (create) {
         if (std::find(virtual_keys.begin(), virtual_keys.end(), key) == virtual_keys.end()) {
-          if (virtual_keys.size() >= 4) return;
+          if (virtual_keys.size() >= kSessionVirtualDisplayLimit) return;
           virtual_keys.push_back(key);
         }
         virtual_key = key;

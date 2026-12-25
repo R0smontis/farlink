@@ -416,6 +416,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
   LOG_INFO("Init screen capturer with {} fps", fps);
   SetDisplayInfoList({});
   registered_display_stream_count_ = 0;
+  session_virtual_slots_ = 0;
   last_video_frame_stream_id_.clear();
   invalid_video_stream_id_logged_ = false;
 
@@ -544,8 +545,10 @@ int SessionDeviceManager::InitializeScreenCapturer() {
     if (dynamic_cast<ScreenCapturerSck*>(screen_capturer_) && ScreenCapturerSck::SessionVirtualSupported() &&
         !latest_display_info.empty() && latest_display_info.size() < kMaxResolutionDisplays &&
         latest_display_info.front().handle && latest_display_info.front().width > 0) {
-      ++registered_display_stream_count_;
-      session_virtual_slot_reserved_ = true;
+      const size_t extra = std::min<size_t>(ScreenCapturerSck::kMaxSessionVirtualDisplays,
+          kMaxResolutionDisplays - latest_display_info.size());
+      registered_display_stream_count_ += extra;
+      session_virtual_slots_ = static_cast<uint8_t>(extra);
     }
 #endif
 #ifdef _WIN32
@@ -559,7 +562,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
       const size_t extra = std::min<size_t>(
           headroom, static_cast<size_t>(SessionVirtualDisplayWin::kMaxSessionVirtualDisplays));
       registered_display_stream_count_ += extra;
-      session_virtual_slot_reserved_ = extra > 0;
+      session_virtual_slots_ = static_cast<uint8_t>(extra);
     }
 #endif
     if (!latest_display_info.empty()) {
@@ -783,7 +786,7 @@ std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
   if ((flag == 7 || flag == 8) && (dx != 0.0f || dy != 0.0f)) {
     const bool vertical = flag == 7;
     const int wheel_units = service_wheel_accumulator_.AccumulateForTarget(
-        vertical, vertical ? dy : dx, WheelNotchTarget({x, y}));
+        vertical, vertical ? dy : dx, WheelNotchTarget({x, y}), wheel);
     if (wheel_units == 0)
       return R"({"ok":true,"injected":"wheel_accumulated"})";
     return SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
@@ -1518,10 +1521,14 @@ size_t SessionDeviceManager::HostVideoStreamCount() const {
 }
 
 #ifdef __APPLE__
-uint32_t SessionDeviceManager::CreateSessionVirtualDisplay() {
+uint32_t SessionDeviceManager::CreateSessionVirtualDisplay(const std::optional<SessionVirtualMode>& mode) {
   auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_);
-  return mac && SessionVirtualSupported() && owner_.screen_capturer_is_started_
-      ? mac->CreateSessionVirtualDisplay() : 0;
+  if (!mac || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_) return 0;
+  if (!mode) return mac->CreateSessionVirtualDisplay();
+  if (!ValidVirtualMode(*mode)) return 0;
+  const auto& [width, height, hz] = *mode;
+  return mac->CreateSessionVirtualDisplay(static_cast<uint32_t>(width),
+                                          static_cast<uint32_t>(height), hz);
 }
 
 bool SessionDeviceManager::BindSessionVirtualDisplay(uint32_t id, std::string& key) {
@@ -1541,7 +1548,8 @@ void SessionDeviceManager::ReleaseSessionVirtualDisplay(uint32_t id) {
 }
 
 bool SessionDeviceManager::SessionVirtualDisplayGone(uint32_t id) {
-  return ScreenCapturerSck::SessionDisplayGone(id);
+  auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_);
+  return mac && mac->SessionDisplayGone(id);
 }
 #endif
 
@@ -1636,7 +1644,8 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
   }
 }
 
-uint32_t SessionDeviceManager::CreateSessionVirtualDisplay() {
+uint32_t SessionDeviceManager::CreateSessionVirtualDisplay(const std::optional<SessionVirtualMode>& mode) {
+  if (mode) return 0;  // Driver-managed screens do not advertise initial modes.
   auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
   if (!windows || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_) return 0;
 
@@ -1826,7 +1835,7 @@ void SessionDeviceManager::DestroyDevices() {
   // The worker uses the capturer; let it unplug the output before both go.
   ShutdownSessionVirtualDisplay();
 #endif
-  session_virtual_slot_reserved_ = false;
+  session_virtual_slots_ = 0;
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.SetSharing(false);
   speaker_capture_.Shutdown();

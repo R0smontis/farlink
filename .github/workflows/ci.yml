@@ -141,7 +141,9 @@ jobs:
           set -euo pipefail
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
           xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test shell_drag_test
-          xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test
+          xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test pixel_scroll_and_dispatcher_test stream_prefs_cursor_trackpad_test
+          xmake r pixel_scroll_and_dispatcher_test
+          xmake r stream_prefs_cursor_trackpad_test
           xmake r mac_virtual_display_policy_test
           xmake r display_sources_snapshot_test
           xmake r server_tls_trust_test
@@ -256,6 +258,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
           xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test shell_drag_test windows_mouse_packet_test cursor_presentation_test
+          xmake b -y pixel_scroll_and_dispatcher_test
+          xmake r pixel_scroll_and_dispatcher_test
           xmake r windows_mouse_packet_test
           xmake r cursor_presentation_test
           xmake r server_tls_trust_test

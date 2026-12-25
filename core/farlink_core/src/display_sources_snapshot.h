@@ -23,6 +23,8 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   out["virtual_display_pending"] = false;
   out["virtual_display_error"] = "";
   out["can_create_virtual_display"] = false;
+  out["virtual_display_limit"] = nullptr;
+  out["virtual_display_modes"] = nlohmann::json::array();
   out["owned_virtual_key"] = nullptr;
   out["owned_virtual_keys"] = nlohmann::json::array();
   out["display_binding"] = nullptr;
@@ -35,6 +37,8 @@ inline void AppendDisplaySources(nlohmann::json& out, bool live,
   out["display_binding"] = modes.binding;
   out["display_revision"] = modes.revision;
   out["can_create_virtual_display"] = modes.virtual_supported;
+  if (modes.virtual_limit) out["virtual_display_limit"] = modes.virtual_limit;
+  if (!modes.virtual_modes.empty()) out["virtual_display_modes"] = modes.virtual_modes;
   if (modes.follow) {
     out["follow_display"] = {{"display_id", modes.follow->display_id},
         {"display_key", modes.follow->display_key},

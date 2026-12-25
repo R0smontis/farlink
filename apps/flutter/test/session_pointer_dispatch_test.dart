@@ -5,12 +5,14 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_device_view.dart';
+import 'package:farlink_app/ui/session/floating_ball.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart' show LucideIcons, ShadSlider;
 
 class _Overrides extends MapView<String, RemoteSessionState> {
   _Overrides(super.map);
@@ -84,8 +86,9 @@ class _PointerController extends FarlinkController {
     outputs.add((id, binding, presented));
   }
 
-  void showPq({bool watch = false}) {
+  void showPq({bool watch = false, bool fullscreen = false}) {
     state = state.copyWith(
+      fullscreen: fullscreen,
       showStatsOverlay: true,
       snapshot: CoreSnapshot(
         local: const LocalDeviceState(platform: 'macos'),
@@ -189,7 +192,7 @@ void main() {
   });
 
   testWidgets(
-    'Windows keeps the HDR plane active around the network HUD',
+    'Windows keeps one HDR plane under the HUD, menus and brightness controls',
     variant: const TargetPlatformVariant({TargetPlatform.windows}),
     (tester) async {
       tester.view.physicalSize = const Size(1500, 1110);
@@ -198,7 +201,12 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       const native = MethodChannel('cn.farlink.app/native');
       final calls = <Map<Object?, Object?>>[];
+      var readings = 0;
       messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method == 'hdrLevels') {
+          ++readings;
+          return Float64List.fromList([998.75, 1015.2, 604]);
+        }
         if (call.method != 'hdrViewport') return null;
         calls.add(call.arguments as Map<Object?, Object?>);
         return 1;
@@ -211,10 +219,115 @@ void main() {
       ));
       await tester.pumpAndSettle();
       expect(calls.last['visible'], isTrue);
-      expect(calls.last['hudLeft'] as int, greaterThan(0));
-      expect(calls.last['hudRight'] as int, greaterThan(calls.last['hudLeft'] as int));
-      expect(calls.last['hudBottom'] as int, greaterThan(calls.last['hudTop'] as int));
+      List<int> panels() => calls.last['panels'] as Int32List;
+      expect(panels(), hasLength(5));
+      expect(panels()[0], greaterThan(0));
+      expect(panels()[2], greaterThan(panels()[0]));
+      expect(panels()[3], greaterThan(panels()[1]));
+      expect(panels()[4], 6); // 4 logical pixels at 150% scaling
+      final initial = calls.last;
+      expect(initial['highlights'], 100);
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(10));
+      await tester.tap(find.text('画质'));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(15));
+      expect(readings, 0);
+      await tester.ensureVisible(find.text('HDR 亮度'));
+      await tester.tap(find.text('HDR 亮度'));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(20));
+      expect(find.text('999 nit'), findsOneWidget);
+      expect(find.text('1015 nit'), findsOneWidget);
+      expect(find.text('604 nit'), findsOneWidget);
+      final slider = tester.widget<ShadSlider>(find.byType(ShadSlider));
+      slider.onChanged!(143);
+      await tester.pumpAndSettle();
+      expect(calls.last['highlights'], 143);
+      await tester.tap(find.text('恢复标准亮度'));
+      await tester.pumpAndSettle();
+      expect(calls.last['highlights'], 100);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(5));
+      final count = readings;
+      await tester.pump(const Duration(seconds: 1));
+      expect(readings, count);
+      await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(10));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(LucideIcons.shieldAlert));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(10));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(5));
+      controller.toggleStatsOverlay();
+      await tester.pumpAndSettle();
+      expect(panels(), isEmpty);
+      await tester.tap(find.text('控制中心'));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(5));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(panels(), isEmpty);
+      for (final args in calls) {
+        for (final key in ['visible', 'texture', 'x', 'y', 'width', 'height']) {
+          expect(args[key], initial[key], reason: key);
+        }
+      }
       expect(controller.outputs, [('screen', 17, true)]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
+    'Windows fullscreen toolbar and ball leave the HDR picture fixed',
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const native = MethodChannel('cn.farlink.app/native');
+      final calls = <Map<Object?, Object?>>[];
+      messenger.setMockMethodCallHandler(native, (call) async {
+        if (call.method != 'hdrViewport') return null;
+        calls.add(call.arguments as Map<Object?, Object?>);
+        return 1;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+      final controller = _PointerController(false)
+        ..showPq(fullscreen: true)
+        ..toggleStatsOverlay();
+      await tester.pumpWidget(ProviderScope(
+        overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+        child: const FarlinkApp(),
+      ));
+      await tester.pumpAndSettle();
+      List<int> panels() => calls.last['panels'] as Int32List;
+      expect(panels(), hasLength(5));
+      expect(panels().last, 20);
+      await tester.tap(find.byType(FloatingBallOverlay));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(10));
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(100, 100));
+      await mouse.moveTo(const Offset(100, 5));
+      await tester.pumpAndSettle();
+      expect(panels(), hasLength(10));
+      expect(panels().last, 0);
+      await mouse.removePointer();
+      for (final args in calls) {
+        expect(args['visible'], true);
+        expect(args['width'], 1280);
+        expect(args['height'], 720);
+        expect(args['y'], 0);
+      }
       await tester.pumpWidget(const SizedBox());
     },
   );

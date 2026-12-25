@@ -1338,12 +1338,31 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     NSApp.isActive && activeSessionTargetWindow?.isKeyWindow == true
   }
 
+  // Flutter wraps its keyboard view in a non-interactive NSView. AppKit
+  // suppresses ordinary keyUp: during Command chords. Flutter's local key-up
+  // monitor only compensates when the inner view (or its editor) has focus.
+  @discardableResult
+  private func focusFlutterKeyboard(in window: NSWindow, root: NSView) -> Bool {
+    guard root.window === window else { return false }
+    let target = root.acceptsFirstResponder ? root : root.subviews.first { $0.acceptsFirstResponder }
+    if let target {
+      return window.firstResponder === target || window.makeFirstResponder(target)
+    }
+    // A Flutter text input client may temporarily own first responder.
+    if let editor = window.firstResponder as? NSTextView, editor.window === window { return true }
+    return window.makeFirstResponder(root)
+  }
+
   @discardableResult
   private func setSystemKeyCapture(_ enabled: Bool) -> Bool {
     captureSystemKeys = enabled
     guard enabled else {
       stopSystemKeyTap()
       return true
+    }
+    if sessionHasFocus, let win = activeSessionTargetWindow,
+       let root = sessionViewController?.view ?? mainViewController?.view ?? view {
+      focusFlutterKeyboard(in: win, root: root)
     }
     return startSystemKeyTap()
   }
@@ -1563,7 +1582,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private func lockPointer() -> Bool {
     guard sessionHasFocus, let win = activeSessionTargetWindow,
           let flutterView = sessionViewController?.view ?? mainViewController?.view ?? view,
-          flutterView.window === win, win.makeFirstResponder(flutterView) else { return false }
+          focusFlutterKeyboard(in: win, root: flutterView) else { return false }
     if pointerLocked { return true }
     guard centerPointer(in: flutterView),
           CGAssociateMouseAndMouseCursorPosition(boolean_t(0)) == .success else { return false }
@@ -2123,7 +2142,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     win.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     if let vc = win.contentViewController as? FlutterViewController {
-      win.makeFirstResponder(vc.view)
+      focusFlutterKeyboard(in: win, root: vc.view)
       refreshMouseTrackingRecursive(vc.view)
       if win.isKeyWindow, vc.attached() {
         notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
@@ -2143,9 +2162,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     guard let win = sessionWindow else { return }
     win.acceptsMouseMovedEvents = true
     if let vc = sessionViewController {
-      if win.firstResponder !== vc.view {
-        win.makeFirstResponder(vc.view)
-      }
+      focusFlutterKeyboard(in: win, root: vc.view)
       refreshMouseTrackingRecursive(vc.view)
       if win.isKeyWindow, vc.attached() {
         notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
@@ -2179,7 +2196,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     guard let win = notification.object as? NSWindow else { return }
     win.acceptsMouseMovedEvents = true
     if let vc = win.contentViewController as? FlutterViewController, vc.attached() {
-      win.makeFirstResponder(vc.view)
+      focusFlutterKeyboard(in: win, root: vc.view)
       refreshMouseTrackingRecursive(vc.view)
       notifyEngineWindowKey(viewIdentifier: vc.viewIdentifier, becameKey: true)
     }

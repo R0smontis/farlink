@@ -438,11 +438,15 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
       const int percent = config_center_->GetWheelSensitivityPercent(
           props->device_preference_key_);
       const bool vertical = action.m.flag == MouseFlag::wheel_vertical;
+      const auto remote_platform =
+          props->remote_platform_atomic_.load(std::memory_order_relaxed);
       const float adjusted_delta = TransformTrackpadScrollDelta(
-          vertical, wheel_delta, kLocalPlatform,
-          props->remote_platform_atomic_.load(std::memory_order_relaxed),
+          vertical, wheel_delta, kLocalPlatform, remote_platform,
           props->invert_scroll_enabled_.load(std::memory_order_relaxed));
       if (adjusted_delta == 0.0f) continue;
+      const int steps = WheelFallbackSteps(
+          props->scroll_, binary, vertical, adjusted_delta, percent,
+          kLocalPlatform, remote_platform, action.m.position);
       if (binary) {
         // Pixel-precise path: logical pixel deltas scale by sensitivity and
         // ride the binary wire as exact continuous values — no quantization,
@@ -481,8 +485,6 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
             }
           }
         }
-        const int legacy_steps = std::max(-32767, std::min(32767,
-            static_cast<int>(scaled / ScrollAccumulator::kPixelsPerNotch)));
         const float dx_px = vertical ? 0.0f : static_cast<float>(scaled);
         const float dy_px = vertical ? static_cast<float>(scaled) : 0.0f;
         std::array<char, input_wire::kHeaderBytes> frame{};
@@ -491,8 +493,8 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
           std::lock_guard enc_lock(props->input_encoder_mutex_);
           frame_size = props->input_encoder_.EncodeScrollPixel(
               frame.data(), dx_px, dy_px,
-              static_cast<int16_t>(vertical ? 0 : legacy_steps),
-              static_cast<int16_t>(vertical ? legacy_steps : 0), now_us);
+              static_cast<int16_t>(vertical ? 0 : steps),
+              static_cast<int16_t>(vertical ? steps : 0), now_us);
         }
         if (frame_size == 0) continue;
         {
@@ -505,8 +507,6 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
         if (result != 0) LOG_WARN("Send remote input failed, ret={}", result);
         continue;
       }
-      const int steps = props->scroll_.Consume(vertical,
-          adjusted_delta, percent);
       if (steps == 0) continue;
       RemoteAction scaled{};
       scaled.type = ControlType::mouse;

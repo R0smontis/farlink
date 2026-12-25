@@ -11,6 +11,29 @@ void main() {
 
   const binding = {'display_binding': 2, 'display_revision': 1};
 
+  test('Mac host capabilities survive partial updates and keep native slot numbers', () {
+    final json = {
+      ...binding, 'platform': 'macos', 'can_create_virtual_display': true,
+      'display_sources': rows, 'owned_virtual_keys': ['missing', 'virtual'],
+      'virtual_display_limit': 3,
+      'virtual_display_modes': [[1920, 1080, 60], [3840, 2160, 120], [3840, 2160, 120],
+        [1, 0, 60], [2048, 1200, 0], [0], ['1', '2', '3']],
+    };
+    final desktop = SessionDisplays.parse(json);
+    final mobile = SessionDisplays.mergeMobile(SessionDisplays.unavailable, json, 7);
+    for (final displays in [desktop, mobile]) {
+      expect(displays.virtualLimit, 3);
+      expect(displays.canCreateMoreVirtual, isTrue);
+      expect(displays.removeVirtualLabel(1), '移除显示屏 8（虚拟）');
+      expect(displays.virtualModes.map((m) => m.values), [[1920, 1080, 60], [3840, 2160, 120]]);
+    }
+    final updated = SessionDisplays.mergeMobile(mobile,
+        {'owned_virtual_keys': ['missing', 'virtual', 'new']}, 7);
+    expect(updated.virtualModes, desktop.virtualModes);
+    expect(updated.canCreateMoreVirtual, isFalse);
+    expect(SessionDisplays.parse({...json, 'virtual_display_limit': 50}).virtualLimit, 1);
+  });
+
   test('cycles actual keyed slots rather than a display count or saved preference', () {
     SessionDisplays parse(int received, {int? pending}) => SessionDisplays.parse({
       ...binding,

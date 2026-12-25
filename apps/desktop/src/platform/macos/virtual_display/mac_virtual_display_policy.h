@@ -23,7 +23,9 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string_view>
+#include <vector>
 
 namespace crossdesk {
 namespace mac_virtual_display_policy {
@@ -64,6 +66,85 @@ inline constexpr double kSupportedRefreshRates[] = {30.0, 60.0, 120.0};
 inline constexpr size_t kSupportedRefreshRateCount =
     sizeof(kSupportedRefreshRates) / sizeof(kSupportedRefreshRates[0]);
 inline constexpr double kDefaultRefreshRate = 60.0;
+
+inline constexpr int kMaxSessionVirtualDisplays = 4;
+
+struct SessionMode {
+  uint32_t width = 1920;
+  uint32_t height = 1080;
+  double refresh_rate = kDefaultRefreshRate;
+
+  constexpr bool operator==(const SessionMode& other) const {
+    return width == other.width && height == other.height &&
+           refresh_rate == other.refresh_rate;
+  }
+};
+
+inline constexpr SessionMode kSessionResolutions[] = {
+    {1920, 1080}, {2560, 1440}, {3840, 2160}};
+
+inline constexpr bool ValidSessionMode(SessionMode mode) {
+  for (auto size : kSessionResolutions) {
+    if (mode.width != size.width || mode.height != size.height) continue;
+    for (auto hz : kSupportedRefreshRates)
+      if (mode.refresh_rate == hz) return true;
+  }
+  return false;
+}
+
+// The first mode is the preferred desktop. Register alternatives up front
+// so the ordinary CG mode query/switch path can use the same display ID.
+inline std::vector<SessionMode> SessionModes(SessionMode preferred) {
+  if (!ValidSessionMode(preferred)) return {};
+  std::vector<SessionMode> modes{preferred};
+  const auto append_rate = [&](double hz) {
+    for (auto mode : kSessionResolutions) {
+      mode.refresh_rate = hz;
+      if (!(mode == preferred)) modes.push_back(mode);
+    }
+  };
+  append_rate(kDefaultRefreshRate);
+  for (double hz : kSupportedRefreshRates)
+    if (hz != kDefaultRefreshRate) append_rate(hz);
+  return modes;
+}
+
+// Physical slots precede all session slots. Recycle holes without renaming
+// a surviving stream or changing its display_id on the wire.
+inline int SessionStreamSlot(const std::map<int, uint32_t>& ids, int first,
+                             int limit, uint32_t id) {
+  if (!id || first < 0 || first >= limit) return -1;
+  const int end = std::min(limit, first + kMaxSessionVirtualDisplays);
+  for (const auto& entry : ids)
+    if (entry.second == id)
+      return entry.first >= first && entry.first < end ? entry.first : -1;
+  for (int slot = first; slot < end; ++slot)
+    if (ids.find(slot) == ids.end()) return slot;
+  return -1;
+}
+
+struct RemovedStream {
+  int slot = -1;
+  bool reset_selection = false;
+};
+
+template <class Info>
+RemovedStream RemoveSessionStream(std::map<int, uint32_t>& ids,
+                                  std::vector<Info>& displays, int first,
+                                  int selected, uint32_t id) {
+  if (!id) return {};
+  const auto it = std::find_if(ids.lower_bound(first), ids.end(),
+                               [id](const auto& entry) { return entry.second == id; });
+  if (it == ids.end()) return {};
+  const int slot = it->first;
+  ids.erase(it);
+  // A null handle is omitted from resolution queries. Trim only the suffix
+  // so every surviving display keeps its stream and mouse coordinates.
+  displays[slot] = Info(nullptr, "", false, 0, 0, 0, 0);
+  while (static_cast<int>(displays.size()) > first && !displays.back().handle)
+    displays.pop_back();
+  return {slot, selected == slot};
+}
 
 // Host opt-in configuration is applied only at creation. Reject misspellings,
 // overflow and out-of-envelope sizes instead of silently creating a different
