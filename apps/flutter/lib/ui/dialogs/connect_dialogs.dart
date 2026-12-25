@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
+import '../widgets/macos_dialog_button.dart';
 import '../widgets/form_dialog.dart';
 import '../widgets/home_icon.dart';
 
@@ -259,23 +260,25 @@ class _RenameDeviceDialogState extends State<RenameDeviceDialog> {
       titleTextAlign: mac ? TextAlign.start : null,
       title: Text('修改设备备注', style: mac ? const TextStyle(fontSize: 14) : null),
       actions: [
-        ShadButton.outline(
-          size: ShadButtonSize.sm,
-          height: mac ? 26 : null,
-          width: mac ? 72 : null,
-          backgroundColor: mac ? tokens.softButtonBg : null,
-          foregroundColor: mac ? tokens.textPrimary : null,
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        ShadButton(
-          size: ShadButtonSize.sm,
-          height: mac ? 26 : null,
-          width: mac ? 80 : null,
-          padding: mac ? EdgeInsets.zero : null,
-          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
-          child: Text(mac ? '保存更改' : '保存'),
-        ),
+        if (mac) ...[
+          MacDialogButton('取消', () => Navigator.of(context).pop()),
+          MacDialogButton(
+            '保存更改',
+            () => Navigator.of(context).pop(_ctrl.text.trim()),
+            primary: true,
+          ),
+        ] else ...[
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          ShadButton(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
       ],
       child: mac
           ? Column(
@@ -305,17 +308,11 @@ class _RenameDeviceDialogState extends State<RenameDeviceDialog> {
                       Navigator.of(context).pop(_ctrl.text.trim()),
                 ),
                 const SizedBox(height: 3),
-                DefaultTextStyle(
-                  style: TextStyle(fontSize: 11, color: tokens.textSecondary),
-                  child: Row(
-                    children: [
-                      const Expanded(child: Text('留空可清除备注')),
-                      ValueListenableBuilder<TextEditingValue>(
-                        valueListenable: _ctrl,
-                        builder: (_, value, _) =>
-                            Text('${value.text.characters.length} 个字符'),
-                      ),
-                    ],
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '留空可清除备注',
+                    style: TextStyle(fontSize: 11, color: tokens.textSecondary),
                   ),
                 ),
               ],
