@@ -2449,6 +2449,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   void SendMouse(const std::string& remote_id, int action_flag,
                  float norm_x, float norm_y, float dx, float dy,
                  float wheel_y) {
+    if (action_flag < MouseFlag::move || action_flag > MouseFlag::forward_up) return;
     if (action_flag == MouseFlag::move_relative) {
       SendRelativeMouse(remote_id, dx, dy);
       return;

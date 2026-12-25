@@ -91,6 +91,40 @@ void TestMouseButtonRoundTrip() {
         "absolute click retains its explicit point after relative movement");
 }
 
+void TestSideButtons() {
+  using namespace crossdesk;
+  static_assert(wheel_vertical == 7 && wheel_horizontal == 8 && move_relative == 9);
+  static_assert(back_down == 10 && back_up == 11 &&
+                forward_down == 12 && forward_up == 13);
+  Encoder encoder;
+  encoder.AddRelative(0.5f, -0.25f);
+  std::array<char, 64> buffer{};
+  for (const auto flag : {back_down, back_up, forward_down, forward_up}) {
+    const auto n = encoder.EncodeMouseButton(buffer.data(), 0.2f, 0.6f, flag, 0, 42);
+    Decoded decoded{};
+    Check(n == kHeaderBytes && Decode(buffer.data(), n, decoded) &&
+              decoded.action.m.flag == flag && decoded.action.m.x == 0.2f &&
+              decoded.action.m.position == MousePosition::absolute,
+          "absolute side button preserves identity and position");
+    const auto m = encoder.EncodeMouseButtonCumulative(buffer.data(), flag, 0, 43);
+    Check(m == kHeaderBytes && Decode(buffer.data(), m, decoded) &&
+              decoded.action.m.flag == flag && decoded.button_has_cumulative &&
+              decoded.cum_dx == 32768 && decoded.cum_dy == -16384 &&
+              decoded.action.m.position == MousePosition::current,
+          "captured side button preserves movement and cursor mode");
+
+    RemoteAction parsed{};
+    Check(parsed.from_json(decoded.action.to_json()) && parsed.m.flag == flag &&
+              parsed.m.position == MousePosition::current, "JSON side button round-trip");
+  }
+  for (int flag : {0, 7, 8, 9, 14, 255}) {
+    buffer[28] = static_cast<char>(flag);
+    Decoded decoded{};
+    Check(!Decode(buffer.data(), kHeaderBytes, decoded),
+          "non-button flags rejected even inside a cumulative click");
+  }
+}
+
 void TestScrollPixelRoundTrip() {
   Encoder encoder;
   std::array<char, 64> buffer{};
@@ -538,6 +572,7 @@ void TestCapabilityRoundTrip() {
   crossdesk::RemoteAction action{};
   action.type = crossdesk::ControlType::host_infomation;
   action.i.supports_binary_input = true;
+  action.i.supports_mouse_side_buttons = true;
   // Keep the rest of HostInfo minimally valid.
   action.i.host_name[0] = 'h';
   action.i.host_name[1] = '\0';
@@ -551,6 +586,7 @@ void TestCapabilityRoundTrip() {
   crossdesk::RemoteAction parsed{};
   Check(parsed.from_json(json), "capability host_info parses");
   Check(parsed.i.supports_binary_input, "capability survives round-trip");
+  Check(parsed.i.supports_mouse_side_buttons, "side button capability survives round-trip");
   if (parsed.type == crossdesk::ControlType::host_infomation)
     crossdesk::FreeRemoteAction(parsed);
 
@@ -560,6 +596,7 @@ void TestCapabilityRoundTrip() {
       "\"displays\":[]}}";
   crossdesk::RemoteAction legacy_parsed{};
   Check(legacy_parsed.from_json(legacy), "legacy host_info parses");
+  Check(!legacy_parsed.i.supports_mouse_side_buttons, "old peers do not accept side buttons");
   Check(!legacy_parsed.i.supports_binary_input,
         "legacy defaults binary_input false");
   if (legacy_parsed.type == crossdesk::ControlType::host_infomation)
@@ -639,6 +676,7 @@ int main() {
   TestMoveAbsRoundTrip();
   TestMoveRelCumulativeRoundTrip();
   TestMouseButtonRoundTrip();
+  TestSideButtons();
   TestScrollPixelRoundTrip();
   TestKeyRoundTrip();
   TestKeyStateRoundTrip();

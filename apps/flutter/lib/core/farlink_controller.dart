@@ -13,6 +13,7 @@ import 'app_access_lock.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'foreground_shortcuts.dart';
+import 'remote_mouse_buttons.dart';
 import 'incoming_session.dart';
 import 'local_preferences.dart';
 import 'session_displays.dart';
@@ -5587,11 +5588,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
     _pointerX = normX;
     _pointerY = normY;
-    switch (actionFlag) {
-      case 1 || 3 || 5:
-        _pressedButtons.add(actionFlag);
-      case 2 || 4 || 6:
-        if (!_pressedButtons.remove(actionFlag - 1)) return;
+    if (isRemoteButtonDown(actionFlag)) {
+      _pressedButtons.add(actionFlag);
+    } else if (isRemoteButtonDown(actionFlag - 1) &&
+        !_pressedButtons.remove(actionFlag - 1)) {
+      return;
     }
     if (_mobileAttempt case final attempt?) {
       unawaited(

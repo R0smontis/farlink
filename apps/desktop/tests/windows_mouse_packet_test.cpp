@@ -56,5 +56,30 @@ int main() {
   if (packets.size() != 3 || packets[0].dwFlags != (absolute | MOUSEEVENTF_LEFTDOWN) ||
       packets[1].dwFlags != absolute || packets[2].dwFlags != (absolute | MOUSEEVENTF_LEFTUP))
     return 7;
-  std::cout << "Relative counts, in-place clicks and coalescible drag packets passed.\n";
+  packets.clear();
+  for (const auto edge : {back_down, forward_down, back_up, forward_up}) {
+    action.m.flag = edge;
+    if (mouse.SendMouseCommand(action, 0)) return 8;
+  }
+  if (packets.size() != 4) return 9;
+  for (size_t i = 0; i < packets.size(); ++i) {
+    if (packets[i].dwFlags != (absolute | (i < 2 ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP)) ||
+        packets[i].mouseData != (i % 2 ? XBUTTON2 : XBUTTON1)) return 10;
+  }
+
+  packets.clear();
+  action.m.position = MousePosition::current;
+  for (const auto edge : {back_down, forward_down}) {
+    action.m.flag = edge;
+    if (mouse.SendMouseCommand(action, 0)) return 11;
+  }
+  if (mouse.ReleasePressedButtons(16) != 16 ||
+      mouse.ReleasePressedButtons() != kAllMouseButtons ||
+      mouse.ReleasePressedButtons() != kAllMouseButtons) return 12;
+  if (packets.size() != 4 || packets[0].dwFlags != MOUSEEVENTF_XDOWN ||
+      packets[1].dwFlags != MOUSEEVENTF_XDOWN ||
+      packets[2].dwFlags != MOUSEEVENTF_XUP || packets[2].mouseData != XBUTTON2 ||
+      packets[3].dwFlags != MOUSEEVENTF_XUP || packets[3].mouseData != XBUTTON1)
+    return 13;
+  std::cout << "Relative counts, drag packets and five-button cleanup passed.\n";
 }

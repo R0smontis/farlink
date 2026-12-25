@@ -20,10 +20,9 @@ namespace crossdesk {
 // UI types so the tracking is unit-testable; the caller serializes access.
 class GameModePressedButtons {
  public:
-  // Records one captured edge. Buttons outside the Slint encoding range
-  // (left 1, right 2, middle 3) are ignored, matching the send path.
+  // Capture uses one-based left/right/middle/back/forward button numbers.
   void Update(int button, bool down) {
-    if (button < 1 || button > 3) return;
+    if (button < 1 || button > 5) return;
     if (down) {
       pressed_.insert(button);
     } else {

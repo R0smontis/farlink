@@ -15,6 +15,7 @@
 #include <remote_action.h>
 
 #include "features/input/remote_input_dispatcher.h"
+#include "features/input/remote_mouse_buttons.h"
 #include "features/input/scroll_accumulator.h"
 #include "features/input/trackpad_scroll_policy.h"
 
@@ -386,6 +387,44 @@ void TestLocalConsentPausesAllControllers() {
         "only new input executes after consent closes");
 }
 
+void TestMouseButtonOwnershipAndRecovery() {
+  using namespace crossdesk;
+  RemoteMouseButtons buttons;
+  const auto ok = [] { return InputOutcome::applied; };
+  Check(buttons.Apply("a", back_down, ok) == InputOutcome::applied &&
+            buttons.Apply("b", back_up, ok) == InputOutcome::ignored &&
+            buttons.Apply("b", back_down, ok) == InputOutcome::ignored &&
+            buttons.Apply("b", forward_down, ok) == InputOutcome::applied,
+        "each side button belongs to the controller that pressed it");
+  unsigned mask = 0;
+  auto release = [&](unsigned bits) { mask = bits; return bits; };
+  Check(buttons.ReleaseController("a", release) && mask == 8 &&
+            buttons.Apply("a", forward_up, ok) == InputOutcome::ignored,
+        "disconnect releases only that controller's side button");
+  Check(buttons.ReleaseAll(release) && mask == 31 &&
+            buttons.Apply("b", forward_up, ok) == InputOutcome::ignored,
+        "full cleanup covers all five buttons");
+
+  std::vector<unsigned> repaired;
+  RemoteInputDispatcher dispatcher(
+      [](const std::string&, const RemoteAction&) { return InputOutcome::failed; },
+      [](const std::string&) { return InputOutcome::applied; }, {}, {},
+      [&](const std::string&, unsigned bits) {
+        repaired.push_back(bits);
+        return InputOutcome::applied;
+      });
+  dispatcher.Connect("a");
+  for (const auto flag : {back_up, forward_up}) {
+    RemoteAction up{};
+    up.type = ControlType::mouse;
+    up.m.flag = flag;
+    dispatcher.Push("a", up);
+    dispatcher.WaitIdle();
+  }
+  Check(repaired == std::vector<unsigned>{8, 16},
+        "failed side releases retry only the affected button");
+}
+
 void TestReconnectClearsBlockedCleanupAndCapsRetries() {
   using namespace crossdesk;
   int cleanup_calls = 0;
@@ -429,6 +468,7 @@ int main() {
   TestDispatcherMoveRelativeCoalescing();
   TestDispatcherLegacyWheelNotCoalesced();
   TestLocalConsentPausesAllControllers();
+  TestMouseButtonOwnershipAndRecovery();
   TestReconnectClearsBlockedCleanupAndCapsRetries();
   TestSubNotchAccumulation();
 #if defined(__APPLE__) || defined(_WIN32)

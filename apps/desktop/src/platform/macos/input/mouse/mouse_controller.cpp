@@ -20,6 +20,12 @@ constexpr auto kDoubleClickInterval = std::chrono::milliseconds(500);
 constexpr int kDoubleClickMaxDistance = 8;
 constexpr int kMaxClickState = 3;
 
+CGEventType ButtonEventType(int index, bool down) {
+  if (index == 0) return down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+  if (index == 1) return down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+  return down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+}
+
 bool IsWithinClickDistance(int x1, int y1, int x2, int y2) {
   return std::abs(x1 - x2) <= kDoubleClickMaxDistance &&
          std::abs(y1 - y2) <= kDoubleClickMaxDistance;
@@ -79,36 +85,31 @@ int PlatformMouseController::Init(std::vector<DisplayInfo> display_info_list) {
 }
 
 int PlatformMouseController::Destroy() {
-  const int result = ReleasePressedButtons() == 7 ? 0 : -1;
+  const int result = ReleasePressedButtons() == kAllMouseButtons ? 0 : -1;
   ReleaseEventSource();
   return result;
 }
 
 unsigned PlatformMouseController::ReleasePressedButtons(unsigned mask) {
-  mask &= 7;
+  mask &= kAllMouseButtons;
   const unsigned pressed = pressed_buttons_ & mask;
   if (!pressed) return mask;
   const auto cursor = CGEventCreate(nullptr);
   if (!cursor) return mask & ~pressed;
   const auto point = CGEventGetLocation(cursor);
   CFRelease(cursor);
-  const CGEventType types[] = {kCGEventLeftMouseUp, kCGEventRightMouseUp,
-                               kCGEventOtherMouseUp};
-  const CGMouseButton buttons[] = {kCGMouseButtonLeft, kCGMouseButtonRight,
-                                   kCGMouseButtonCenter};
   CGEventSourceRef source = EnsureEventSource();
-  for (unsigned i = 0; i < 3; ++i) {
+  for (int i = 0; i < kMouseButtonCount; ++i) {
     const unsigned bit = 1u << i;
     if (!(pressed & bit)) continue;
-    const auto event = CGEventCreateMouseEvent(source, types[i], point, buttons[i]);
+    const auto event = CGEventCreateMouseEvent(source, ButtonEventType(i, false),
+                                               point, static_cast<CGMouseButton>(i));
     if (!event) continue;
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, kCrossDeskInjectedEvent);
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
     pressed_buttons_ &= ~bit;
-    if (i == 0) { left_dragging_ = false; left_click_tracker_ = {}; }
-    if (i == 1) { right_dragging_ = false; right_click_tracker_ = {}; }
-    if (i == 2) middle_click_tracker_ = {};
+    click_trackers_[i] = {};
   }
   return mask & ~pressed_buttons_;
 }
@@ -219,12 +220,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         remote_action.m.dx * width_pt, remote_action.m.dy * height_pt,
         base_x, base_y, bounds);
     if (motion.delta_x == 0 && motion.delta_y == 0) return 0;
-    const bool other_dragging = (pressed_buttons_ & 4) != 0;
-    const auto drag = RelativeMoveEventType(
-        left_dragging_ ? RelativeDragState::left
-        : right_dragging_ ? RelativeDragState::right
-        : other_dragging ? RelativeDragState::other
-                         : RelativeDragState::none);
+    const auto drag = RelativeMoveEventType(pressed_buttons_);
     CGEventRef move_event = CGEventCreateMouseEvent(
         EnsureEventSource(), static_cast<CGEventType>(drag.event_type),
         CGPointMake(motion.point_x, motion.point_y),
@@ -309,59 +305,20 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
 
   CGEventSourceRef source = EnsureEventSource();
   CGEventRef mouse_event = nullptr;
-  CGEventType mouse_type;
-  CGMouseButton mouse_button;
-  int click_state = 1;
-
   switch (remote_action.m.flag) {
-    case MouseFlag::left_down:
-      mouse_type = kCGEventLeftMouseDown;
-      click_state = BeginClick(left_click_tracker_, tracked_mouse_pos_x,
-                               tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonLeft);
+    default: {
+      const int index = MouseButtonIndex(remote_action.m.flag);
+      if (index < 0) return -1;
+      const bool down = IsMouseButtonDown(remote_action.m.flag);
+      auto& tracker = click_trackers_[index];
+      const int click_state = down
+          ? BeginClick(tracker, tracked_mouse_pos_x, tracked_mouse_pos_y)
+          : EndClick(tracker, tracked_mouse_pos_x, tracked_mouse_pos_y);
+      mouse_event = CGEventCreateMouseEvent(source, ButtonEventType(index, down),
+                                            mouse_point, static_cast<CGMouseButton>(index));
       SetClickState(mouse_event, click_state);
       break;
-    case MouseFlag::left_up:
-      mouse_type = kCGEventLeftMouseUp;
-      click_state = EndClick(left_click_tracker_, tracked_mouse_pos_x,
-                             tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonLeft);
-      SetClickState(mouse_event, click_state);
-      break;
-    case MouseFlag::right_down:
-      mouse_type = kCGEventRightMouseDown;
-      click_state = BeginClick(right_click_tracker_, tracked_mouse_pos_x,
-                               tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonRight);
-      SetClickState(mouse_event, click_state);
-      break;
-    case MouseFlag::right_up:
-      mouse_type = kCGEventRightMouseUp;
-      click_state = EndClick(right_click_tracker_, tracked_mouse_pos_x,
-                             tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonRight);
-      SetClickState(mouse_event, click_state);
-      break;
-    case MouseFlag::middle_down:
-      mouse_type = kCGEventOtherMouseDown;
-      click_state = BeginClick(middle_click_tracker_, tracked_mouse_pos_x,
-                               tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonCenter);
-      SetClickState(mouse_event, click_state);
-      break;
-    case MouseFlag::middle_up:
-      mouse_type = kCGEventOtherMouseUp;
-      click_state = EndClick(middle_click_tracker_, tracked_mouse_pos_x,
-                             tracked_mouse_pos_y);
-      mouse_event = CGEventCreateMouseEvent(source, mouse_type, mouse_point,
-                                            kCGMouseButtonCenter);
-      SetClickState(mouse_event, click_state);
-      break;
+    }
     case MouseFlag::wheel_vertical:
     case MouseFlag::wheel_horizontal: {
       // Pixel-precise continuous scrolling (binary ScrollPixel wire): the
@@ -415,20 +372,11 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       }
       break;
     }
-    default: {
-      if (left_dragging_) {
-        mouse_type = kCGEventLeftMouseDragged;
-        mouse_button = kCGMouseButtonLeft;
-      } else if (right_dragging_) {
-        mouse_type = kCGEventRightMouseDragged;
-        mouse_button = kCGMouseButtonRight;
-      } else {
-        mouse_type = kCGEventMouseMoved;
-        mouse_button = kCGMouseButtonLeft;
-      }
-
-      mouse_event =
-          CGEventCreateMouseEvent(source, mouse_type, mouse_point, mouse_button);
+    case MouseFlag::move: {
+      const auto drag = RelativeMoveEventType(pressed_buttons_);
+      mouse_event = CGEventCreateMouseEvent(
+          source, static_cast<CGEventType>(drag.event_type), mouse_point,
+          static_cast<CGMouseButton>(drag.mouse_button));
       const auto now = std::chrono::steady_clock::now();
       if (mouse_event && last_abs_valid_ &&
           now - last_abs_time_ < kRelativeAnchorMaxAge) {
@@ -452,14 +400,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
                                 kCrossDeskInjectedEvent);
     CGEventPost(kCGHIDEventTap, mouse_event);
     CFRelease(mouse_event);
-    const int flag = static_cast<int>(remote_action.m.flag);
-    if (flag >= 1 && flag <= 6) {
-      const unsigned bit = 1u << ((flag - 1) / 2);
-      if (flag & 1) pressed_buttons_ |= bit;
-      else pressed_buttons_ &= ~bit;
-      left_dragging_ = (pressed_buttons_ & 1) != 0;
-      right_dragging_ = (pressed_buttons_ & 2) != 0;
-    }
+    pressed_buttons_ = UpdateMouseButtons(pressed_buttons_, remote_action.m.flag);
   } else {
     return -1;
   }

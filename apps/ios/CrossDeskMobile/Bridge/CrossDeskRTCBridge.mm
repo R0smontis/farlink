@@ -111,6 +111,7 @@ struct RTCState {
   std::unordered_map<uint32_t, OutgoingFile> outgoing_files;
   std::unordered_set<NSUInteger> pressed_keys;
   std::unordered_set<int> pressed_buttons;
+  bool supports_mouse_side_buttons = false;
   float pointer_x = 0;
   float pointer_y = 0;
   uint64_t wallpaper_chunk_id = 0;
@@ -1314,11 +1315,13 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         if (action.k.flag == KeyFlag::key_down) self->_state->pressed_keys.insert(action.k.key_value);
         else self->_state->pressed_keys.erase(action.k.key_value);
       } else if (action.type == ControlType::mouse) {
+        if (crossdesk::IsSideMouseButton(action.m.flag) &&
+            !self->_state->supports_mouse_side_buttons) return;
         self->_state->pointer_x = action.m.x;
         self->_state->pointer_y = action.m.y;
         const int flag = static_cast<int>(action.m.flag);
-        if (flag == 1 || flag == 3 || flag == 5) self->_state->pressed_buttons.insert(flag);
-        else if (flag == 2 || flag == 4 || flag == 6) self->_state->pressed_buttons.erase(flag - 1);
+        if (crossdesk::IsMouseButtonDown(flag)) self->_state->pressed_buttons.insert(flag);
+        else if (crossdesk::IsMouseButtonUp(flag)) self->_state->pressed_buttons.erase(flag - 1);
       }
     }
     if (reliable) {
@@ -1369,6 +1372,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   const uint64_t generation = _state->pending_controller_generation;
   if (generation == 0 || generation != _controllerGenerationCounter.load()) return;
   _state->controller_context.generation = generation;
+  _state->supports_mouse_side_buttons = false;
   _activeControllerGeneration.store(generation);
   _state->controller_login = "C-" + _state->identity_base;
   MiniRtcParams params = MakeParams(*_state, _state->controller_login,
@@ -2122,6 +2126,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     if (action.type != ControlType::host_infomation) return;
     const BOOL supports_video_settings = action.i.supports_video_settings;
     const BOOL supports_text_input = action.i.supports_text_input;
+    const bool side_buttons = action.i.supports_mouse_side_buttons;
+    dispatch_async(_rtcQueue, ^{
+      if ([self isControllerGenerationActive:generation])
+        self->_state->supports_mouse_side_buttons = side_buttons;
+    });
     NSString *platform = [NSString stringWithUTF8String:
         crossdesk::HostPlatformName(action.i.platform)];
     NSString *host_name = [[NSString alloc]

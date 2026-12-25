@@ -81,6 +81,7 @@ struct Session {
   }
   std::set<int> pressed_keys;
   unsigned pressed_buttons = 0;
+  std::atomic<bool> supports_mouse_side_buttons{false};
   float pointer_x = .5f, pointer_y = .5f;
   std::mutex wallpaper_chunk_mutex;
   uint64_t wallpaper_chunk_id = 0;
@@ -137,10 +138,10 @@ struct Session {
       const auto data = action.to_json();
       MiniRtcSendReliableDataFrame(controller, data.data(), data.size(), kKeyboardStream);
     }
-    for (int button = 0; button < 3; ++button) {
+    for (int button = 0; button < kMouseButtonCount; ++button) {
       if (!(pressed_buttons & (1u << button))) continue;
       RemoteAction action{}; action.type = mouse;
-      action.m = {pointer_x, pointer_y, 0, static_cast<MouseFlag>(2 + button * 2)};
+      action.m = {pointer_x, pointer_y, 0, kMouseButtons[button].up};
       const auto data = action.to_json();
       MiniRtcSendReliableDataFrame(controller, data.data(), data.size(), kMouseStream);
     }
@@ -314,6 +315,8 @@ void Data(const char* data, size_t size, const char*, size_t,
     }
     RemoteAction action{};
     if (action.from_json(std::string(data, size))) {
+      if (action.type == ControlType::host_infomation)
+        ctx->owner->supports_mouse_side_buttons = action.i.supports_mouse_side_buttons;
       const auto message = action.to_json();
       ctx->owner->Event(4, message.data(), message.size());
       FreeRemoteAction(action);
@@ -594,7 +597,10 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong 
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
     JNIEnv*, jclass, jlong handle, jfloat x, jfloat y, jint flag, jint wheel) {
-  auto* s = From(handle); if (!s || s->stopping || !s->controller || flag < 0 || flag > 8) return;
+  auto* s = From(handle);
+  if (!s || s->stopping || !s->controller) return;
+  if ((flag < 0 || flag > wheel_horizontal) &&
+      !(IsSideMouseButton(flag) && s->supports_mouse_side_buttons)) return;
   RemoteAction action{}; action.type = mouse;
   const bool is_wheel = flag == wheel_vertical || flag == wheel_horizontal;
   action.m = {std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f), wheel, static_cast<MouseFlag>(flag)};
@@ -604,10 +610,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
   } else {
     s->pointer_x = action.m.x; s->pointer_y = action.m.y;
   }
-  if (flag >= 1 && flag <= 6) {
-    const unsigned bit = 1u << ((flag - 1) / 2);
-    if (flag & 1) s->pressed_buttons |= bit; else s->pressed_buttons &= ~bit;
-  }
+  s->pressed_buttons = UpdateMouseButtons(s->pressed_buttons, flag);
   s->Send(kMouseStream, action.to_json());
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nKey)(JNIEnv*, jclass, jlong handle, jint key, jboolean down) {

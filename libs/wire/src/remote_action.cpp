@@ -184,6 +184,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_port_forward = false;
   info.supports_settings_sync = false;
   info.supports_binary_input = false;
+  info.supports_mouse_side_buttons = false;
   info.supports_cursor_modes = false;
   info.supports_microphone_playback = false;
   info.microphone_playback_allowed = false;
@@ -626,6 +627,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_port_forward", action.i.supports_port_forward},
           {"supports_settings_sync", action.i.supports_settings_sync},
           {"supports_binary_input", action.i.supports_binary_input},
+          {"supports_mouse_side_buttons", action.i.supports_mouse_side_buttons},
           {"supports_cursor_modes", action.i.supports_cursor_modes},
           {"supports_cursor_image", action.i.supports_cursor_image}};
       if (action.i.supports_session_virtual_display) {
@@ -830,8 +832,9 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.m.x = mouse_object.at("x").get<float>();
         output.m.y = mouse_object.at("y").get<float>();
         output.m.s = mouse_object.at("s").get<int>();
-        output.m.flag = static_cast<MouseFlag>(
-            mouse_object.at("flag").get<int>());
+        const int flag = mouse_object.at("flag").get<int>();
+        if (flag < MouseFlag::move || flag > MouseFlag::forward_up) return false;
+        output.m.flag = static_cast<MouseFlag>(flag);
         output.m.dx = mouse_object.value("dx", 0.0f);
         output.m.dy = mouse_object.value("dy", 0.0f);
         if (!std::isfinite(output.m.dx) || !std::isfinite(output.m.dy) ||
@@ -1218,6 +1221,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
           output.i.supports_settings_sync = *sync == true;
         output.i.supports_binary_input =
             host_info_object.value("supports_binary_input", false);
+        output.i.supports_mouse_side_buttons =
+            host_info_object.value("supports_mouse_side_buttons", false);
         output.i.supports_cursor_modes =
             host_info_object.value("supports_cursor_modes", false);
         output.i.supports_cursor_image =

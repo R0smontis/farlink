@@ -481,6 +481,19 @@ void main() {
         expect(controller.pointer.map((e) => e.$1), [5, 6]);
 
         controller.pointer.clear();
+        await send(drag.down(p, buttons: kBackMouseButton));
+        await send(drag.move(p, buttons: kBackMouseButton | kForwardMouseButton));
+        await send(drag.move(p, buttons: kForwardMouseButton | kPrimaryButton));
+        await send(drag.move(p, buttons: kForwardMouseButton));
+        await send(drag.cancel());
+        expect(controller.pointer.map((e) => e.$1), [10, 12, 0, 1, 11, 0, 2, 0, 13]);
+
+        controller.pointer.clear();
+        await send(drag.down(p, buttons: kForwardMouseButton));
+        await send(drag.up());
+        expect(controller.pointer.map((e) => e.$1), [12, 13]);
+
+        controller.pointer.clear();
         await send(mouse.scroll(const Offset(17, -24)));
         expect(controller.pointer, hasLength(2));
         expect(controller.pointer[0].$1, 7);
@@ -514,6 +527,8 @@ void main() {
       await tester.pumpAndSettle();
       await send(mouse.hover(picture().center));
       await tester.tapAt(picture().center);
+      await send(drag.down(picture().center, buttons: kBackMouseButton));
+      await send(drag.up());
       expect(controller.pointer, isEmpty);
     },
   );

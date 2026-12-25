@@ -16,6 +16,7 @@ import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
 import '../../core/session_displays.dart';
 import '../../core/foreground_shortcuts.dart';
+import '../../core/remote_mouse_buttons.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
@@ -1909,7 +1910,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       _syncPointerLockAndCursor();
                     }
                   }
-                  if ((flag == 1 || flag == 3 || flag == 5) && _canFocusViewport) {
+                  if (isRemoteButtonDown(flag) && _canFocusViewport) {
                     if (!_focusNode.hasPrimaryFocus) {
                       _focusNode.requestFocus();
                     }
@@ -1929,7 +1930,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     if (!_altPointer && _pointerLockRequested) return;
                     if (session.menuCursor) _showMenuCursor();
                   }
-                  if (_altPointer && (flag == 1 || flag == 3 || flag == 5)) {
+                  if (_altPointer && isRemoteButtonDown(flag)) {
                     _altButtons.add(flag);
                   }
                   ctrl.sendMouse(
@@ -2973,11 +2974,7 @@ class _MobileZoomPointerViewportState
   }
 
   void _buttonsChanged(int next, Offset norm) {
-    for (final (mask, down) in const [
-      (kPrimaryButton, 1),
-      (kSecondaryButton, 3),
-      (kTertiaryButton, 5),
-    ]) {
+    for (final (mask, down) in remoteMouseButtons) {
       if (((_buttons ^ next) & mask) != 0) {
         _sendNorm((next & mask) != 0 ? down : down + 1, norm);
       }
@@ -3781,11 +3778,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   }
 
   void _buttonsChanged(int next, Offset location, [Size? lastSafeSize]) {
-    for (final (mask, down) in const [
-      (kPrimaryButton, 1),
-      (kSecondaryButton, 3),
-      (kTertiaryButton, 5),
-    ]) {
+    for (final (mask, down) in remoteMouseButtons) {
       if (((_buttons ^ next) & mask) != 0) {
         _send((next & mask) != 0 ? down : down + 1, location, 0, lastSafeSize);
       }

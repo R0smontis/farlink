@@ -98,7 +98,7 @@ public:
   bool IsHdrOutputActive() const;
   bool ReleaseRemoteMouseButtons();
   bool ReleaseRemoteMouseButtons(const std::string& remote_id,
-                                 unsigned mask = 7);
+                                 unsigned mask = kAllMouseButtons);
   template <typename Send>
   InputOutcome ApplyRemoteMouse(const std::string& remote_id, MouseFlag flag,
                                  Send send) {

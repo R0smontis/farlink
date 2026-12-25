@@ -377,9 +377,7 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
   if (target_id.empty()) return;
   const bool group = gallery_group_control_id_ == target_id;
   const bool releasing = mouse
-      ? action.m.flag == MouseFlag::left_up ||
-        action.m.flag == MouseFlag::right_up ||
-        action.m.flag == MouseFlag::middle_up
+      ? IsMouseButtonUp(action.m.flag)
       : action.type == ControlType::keyboard
           ? action.k.flag == KeyFlag::key_up : action.ks.pressed_count == 0;
   const auto available = [](const auto& props) {
@@ -412,6 +410,9 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
   std::string message;
   for (const auto& [id, props] : remote_sessions_) {
     if ((!group && id != target_id) || !available(props)) continue;
+    if (mouse && IsSideMouseButton(action.m.flag) &&
+        !props->supports_mouse_side_buttons_.load(std::memory_order_acquire))
+      continue;
     const bool binary = props->supports_binary_input_.load(std::memory_order_acquire);
     // Ctrl<->Command is opt-in per device and resolved per session, so a
     // same-platform group follower never inherits the leader's mapping. Local
@@ -547,6 +548,10 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
           case MouseFlag::right_up:
           case MouseFlag::middle_down:
           case MouseFlag::middle_up:
+          case MouseFlag::back_down:
+          case MouseFlag::back_up:
+          case MouseFlag::forward_down:
+          case MouseFlag::forward_up:
             if (action.m.position == MousePosition::current) {
               frame_size = encoder.EncodeMouseButtonCumulative(
                   frame.data(), action.m.flag, 0, now_us);

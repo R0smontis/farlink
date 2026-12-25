@@ -19,16 +19,8 @@ namespace crossdesk {
 namespace {
 
 int ButtonFromCg(CGMouseButton button) {
-  switch (button) {
-    case kCGMouseButtonLeft:
-      return 1;
-    case kCGMouseButtonRight:
-      return 2;
-    case kCGMouseButtonCenter:
-      return 3;
-    default:
-      return 0;
-  }
+  const auto number = static_cast<unsigned>(button);
+  return number < 5 ? static_cast<int>(number) + 1 : 0;
 }
 
 // Translates the macOS key codes involved in the escape chord into the

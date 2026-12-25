@@ -167,6 +167,32 @@ void main() {
     );
   }
 
+  testWidgets('watch-only releases held side buttons and drops late ups', (
+    tester,
+  ) async {
+    final mobile = _Mobile(tester);
+    await mobile.mount();
+    await mobile.connect('peer');
+    await tester.pumpAndSettle();
+    final attempt = mobile.attempt;
+    final mouse = TestPointer(55, PointerDeviceKind.mouse);
+    await mobile.send(mouse.down(mobile.center, buttons: kBackMouseButton));
+    await mobile.watchOnly(true);
+    await mobile.watchOnly(false);
+    await tester.pumpAndSettle();
+    await mobile.send(mouse.up());
+    await mobile.send(mouse.down(mobile.center, buttons: kForwardMouseButton));
+    await mobile.send(mouse.up());
+    expect(mobile.commands, [
+      (attempt, 'mouse', 10),
+      (attempt, 'releaseInput', null),
+      (attempt, 'watchOnly', null),
+      (attempt, 'watchOnly', null),
+      (attempt, 'mouse', 12),
+      (attempt, 'mouse', 13),
+    ]);
+  });
+
   testWidgets('watch-only round-trip retires the old captured contact', (
     tester,
   ) async {

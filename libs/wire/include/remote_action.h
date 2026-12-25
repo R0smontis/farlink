@@ -109,11 +109,56 @@ enum MouseFlag {
   middle_up,
   wheel_vertical,
   wheel_horizontal,
-  // Relative displacement in host display pixels. Must stay the last
-  // enumerator: legacy hosts treat unknown flags as absolute moves, so this
-  // may only be sent to peers advertising supports_relative_mouse.
-  move_relative,
+  // Flags 0..9 are already on the wire. Only send newer flags to peers
+  // advertising the corresponding capability: old hosts may warp the cursor.
+  move_relative = 9,
+  back_down = 10,
+  back_up = 11,
+  forward_down = 12,
+  forward_up = 13,
 };
+
+// Mouse button state uses dense bits, independent of the wheel and motion
+// flags between middle and back. Keep this order across all input backends.
+struct MouseButtonEdges {
+  MouseFlag down;
+  MouseFlag up;
+};
+inline constexpr MouseButtonEdges kMouseButtons[] = {
+    {left_down, left_up}, {right_down, right_up}, {middle_down, middle_up},
+    {back_down, back_up}, {forward_down, forward_up}};
+inline constexpr int kMouseButtonCount = sizeof(kMouseButtons) / sizeof(kMouseButtons[0]);
+inline constexpr unsigned kAllMouseButtons = (1u << kMouseButtonCount) - 1;
+
+constexpr bool IsSideMouseButton(int flag) {
+  return flag >= back_down && flag <= forward_up;
+}
+
+constexpr int MouseButtonIndex(int flag) {
+  for (int i = 0; i < kMouseButtonCount; ++i)
+    if (flag == kMouseButtons[i].down || flag == kMouseButtons[i].up) return i;
+  return -1;
+}
+
+constexpr unsigned MouseButtonBit(int flag) {
+  const int index = MouseButtonIndex(flag);
+  return index < 0 ? 0u : 1u << index;
+}
+
+constexpr bool IsMouseButtonDown(int flag) {
+  const int index = MouseButtonIndex(flag);
+  return index >= 0 && flag == kMouseButtons[index].down;
+}
+
+constexpr bool IsMouseButtonUp(int flag) {
+  const int index = MouseButtonIndex(flag);
+  return index >= 0 && flag == kMouseButtons[index].up;
+}
+
+constexpr unsigned UpdateMouseButtons(unsigned pressed, int flag) {
+  const unsigned bit = MouseButtonBit(flag);
+  return IsMouseButtonDown(flag) ? pressed | bit : pressed & ~bit;
+}
 
 enum KeyFlag { key_down = 0, key_up };
 enum class ServiceCommandFlag : uint8_t {
@@ -288,6 +333,7 @@ struct HostInfo {
   // input_wire format (input_wire.h) on the same streams; senders must keep
   // emitting exact JSON for peers that do not advertise this.
   bool supports_binary_input;
+  bool supports_mouse_side_buttons;
   // Optional capability; absent means the peer has no runtime capture-cursor
   // switch or cursor-mode state reporting. Controllers must never send
   // cursor_mode_request to a peer that does not advertise it; legacy peers

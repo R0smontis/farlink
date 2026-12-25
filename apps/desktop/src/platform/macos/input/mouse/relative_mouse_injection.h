@@ -13,8 +13,6 @@
 
 namespace crossdesk {
 
-enum class RelativeDragState { none, left, right, other };
-
 // Pure state machine turning wire displacements into Core Graphics event
 // parameters. Kept free of framework calls so the rounding and clamping
 // behaviour is unit-testable.
@@ -112,21 +110,15 @@ struct RelativeDragEvent {
   int mouse_button; // CGMouseButton, same reasoning.
 };
 
-constexpr RelativeDragEvent RelativeMoveEventType(RelativeDragState state) {
-  switch (state) {
-    case RelativeDragState::left:
-      // kCGEventLeftMouseDragged / kCGMouseButtonLeft.
-      return {6, 0};
-    case RelativeDragState::right:
-      // kCGEventRightMouseDragged / kCGMouseButtonRight.
-      return {7, 1};
-    case RelativeDragState::other:
-      // kCGEventOtherMouseDragged / kCGMouseButtonCenter.
-      return {27, 2};
-    default:
-      // kCGEventMouseMoved / kCGMouseButtonLeft (button unused for moves).
-      return {5, 0};
-  }
+// Core Graphics numbers buttons from zero in the same order as our mask.
+// Keep left/right drag priority when a side button is held at the same time.
+constexpr RelativeDragEvent RelativeMoveEventType(unsigned pressed) {
+  if (pressed & 1u) return {6, 0};   // kCGEventLeftMouseDragged
+  if (pressed & 2u) return {7, 1};   // kCGEventRightMouseDragged
+  if (pressed & 4u) return {27, 2};  // kCGEventOtherMouseDragged
+  if (pressed & 8u) return {27, 3};
+  if (pressed & 16u) return {27, 4};
+  return {5, 0};                     // kCGEventMouseMoved
 }
 
 }  // namespace crossdesk

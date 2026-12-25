@@ -296,7 +296,7 @@ int main() {
   // --- Relative mouse (game mode) wire contract ---
   ok &= Expect(static_cast<int>(crossdesk::MouseFlag::move_relative) ==
                        static_cast<int>(crossdesk::MouseFlag::wheel_horizontal) + 1,
-               "move_relative must stay the last MouseFlag enumerator");
+               "move_relative must retain its original wire value");
 
   crossdesk::RemoteAction relative{};
   relative.type = crossdesk::ControlType::mouse;

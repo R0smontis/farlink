@@ -80,9 +80,8 @@ constexpr uint32_t kPointerPressed = 1u;
 constexpr uint32_t kPointerAxisVertical = 0u;
 constexpr uint32_t kPointerAxisHorizontal = 1u;
 
-constexpr int kBtnLeft = 0x110;
-constexpr int kBtnRight = 0x111;
-constexpr int kBtnMiddle = 0x112;
+// evdev BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA.
+constexpr int kWaylandButtons[] = {0x110, 0x111, 0x112, 0x113, 0x114};
 
 std::string MakeToken(const char* prefix) {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -1037,36 +1036,14 @@ int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
       }
       return -3;
     }
-    case MouseFlag::left_down:
-      if (!NotifyWaylandPointerButton(kBtnLeft, kPointerPressed)) {
-        return -3;
-      }
+    default: {
+      const int index = MouseButtonIndex(remote_action.m.flag);
+      if (index < 0) return -1;
+      const auto state = IsMouseButtonDown(remote_action.m.flag)
+                             ? kPointerPressed : kPointerReleased;
+      if (!NotifyWaylandPointerButton(kWaylandButtons[index], state)) return -3;
       break;
-    case MouseFlag::left_up:
-      if (!NotifyWaylandPointerButton(kBtnLeft, kPointerReleased)) {
-        return -3;
-      }
-      break;
-    case MouseFlag::right_down:
-      if (!NotifyWaylandPointerButton(kBtnRight, kPointerPressed)) {
-        return -3;
-      }
-      break;
-    case MouseFlag::right_up:
-      if (!NotifyWaylandPointerButton(kBtnRight, kPointerReleased)) {
-        return -3;
-      }
-      break;
-    case MouseFlag::middle_down:
-      if (!NotifyWaylandPointerButton(kBtnMiddle, kPointerPressed)) {
-        return -3;
-      }
-      break;
-    case MouseFlag::middle_up:
-      if (!NotifyWaylandPointerButton(kBtnMiddle, kPointerReleased)) {
-        return -3;
-      }
-      break;
+    }
     case MouseFlag::wheel_vertical:
     case MouseFlag::wheel_horizontal: {
       // Pixel-precise binary scroll: the portal only carries discrete
