@@ -9,6 +9,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/macos_dialog_button.dart';
 import 'home_devices_provider.dart';
 import 'all_devices_page.dart';
 
@@ -46,39 +47,31 @@ class FavoritesPage extends ConsumerWidget {
         .where((d) => favoriteIds.contains(d.id))
         .toList();
 
-    final addButton = GestureDetector(
-      behavior: macOS ? HitTestBehavior.opaque : null,
-      onTap: onAddFavorite,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        child: Container(
-          // Keep the 34 pt hit area around the 24 pt macOS button.
-          margin: macOS ? const EdgeInsets.symmetric(vertical: 5) : null,
-          constraints: macOS
-              ? const BoxConstraints(minWidth: 120, minHeight: 24)
-              : null,
-          height: macOS ? null : 34,
-          padding: macOS
-              ? const EdgeInsets.symmetric(horizontal: 12, vertical: 2)
-              : const EdgeInsets.symmetric(horizontal: 14),
-          alignment: macOS ? null : Alignment.center,
-          decoration: BoxDecoration(
-            color: light ? const Color(0xFFECECEC) : tokens.softButtonBg,
-            borderRadius: macOS ? BorderRadius.circular(6) : farlinkButtonRadius,
-          ),
-          child: Text(
-            '添加收藏设备',
-            textAlign: macOS ? TextAlign.center : null,
-            style: TextStyle(
-              fontSize: macOS ? 13 : 12.5,
-              height: macOS ? 20 / 13 : null,
-              fontWeight: FontWeight.w500,
-              color: light ? const Color(0xFF262626) : tokens.textPrimary,
+    final addButton = macOS
+        ? MacDialogButton('添加收藏设备', onAddFavorite, minWidth: 120)
+        : GestureDetector(
+            onTap: onAddFavorite,
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: Container(
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: tokens.softButtonBg,
+                  borderRadius: farlinkButtonRadius,
+                ),
+                child: Text(
+                  '添加收藏设备',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    color: tokens.textPrimary,
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ),
-    );
+          );
 
     Widget centeredEmptyState({required Widget child}) => Center(
       child: macOS ? SingleChildScrollView(child: child) : child,
