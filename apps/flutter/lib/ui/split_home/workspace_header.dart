@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -14,6 +17,8 @@ import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
+
+bool get _useMacHeader => defaultTargetPlatform == TargetPlatform.macOS;
 
 /// The title, device actions and window controls share one desktop title bar.
 class WorkspaceHeader extends ConsumerStatefulWidget {
@@ -62,6 +67,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final isWindowsDesktop = Platform.isWindows;
+    final isMac = _useMacHeader;
     final brightness = ShadTheme.of(context).brightness;
     final device = state.section == HomeSection.deviceDetail
         ? ref.watch(homeSelectedDeviceProvider)
@@ -106,7 +112,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     ];
 
     final headerForeground = Padding(
-      padding: EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
+      padding: isMac
+          ? const EdgeInsets.only(left: 36, right: 8)
+          : EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
       child: Row(
         children: [
           Expanded(
@@ -121,7 +129,25 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           if (isWindowsDesktop) ...[
             Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
             const SizedBox(width: 8),
-          ] else
+          ] else if (isMac)
+            Container(
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 1.5),
+              decoration: BoxDecoration(
+                color: isDark ? tokens.softButtonBg : const Color(0xFFECECEC),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: isDark ? tokens.border : const Color(0xFFD1D1D1),
+                  width: 0.5,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 8,
+                children: actionButtons,
+              ),
+            )
+          else
             Container(
               height: 34,
               padding: const EdgeInsets.symmetric(horizontal: 5),
@@ -150,13 +176,20 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     // Pan from anywhere in the title bar, including the spaces around icons.
     // Only the backdrop recognizes double taps, so a button tap is immediate.
     return Container(
-      height: 54,
+      height: isMac ? 52 : 54,
       decoration: BoxDecoration(
-        color: tokens.sidebarBg,
+        color: isMac ? tokens.workspaceBg : tokens.sidebarBg,
         border: isWindowsDesktop
             ? Border(bottom: BorderSide(color: tokens.separator))
             : null,
       ),
+      foregroundDecoration: isMac
+          ? BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: tokens.separator, width: 0.5),
+              ),
+            )
+          : null,
       child: Row(
         children: [
           Expanded(
@@ -203,6 +236,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     FarlinkTokens tokens,
     FarlinkController ctrl,
   ) {
+    final isMac = _useMacHeader;
     if (section == HomeSection.deviceDetail && device != null) {
       final isOnline =
           device.online ||
@@ -212,29 +246,32 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         children: [
           IgnorePointer(
             child: Container(
-              height: 22,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
+              height: isMac ? null : 22,
+              constraints: isMac ? const BoxConstraints(minHeight: 20) : null,
+              padding: isMac
+                  ? const EdgeInsets.only(left: 6, right: 10)
+                  : const EdgeInsets.symmetric(horizontal: 8),
               decoration: BoxDecoration(
                 color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
-                borderRadius: BorderRadius.circular(11),
+                borderRadius: BorderRadius.circular(isMac ? 10 : 11),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    width: 6.5,
-                    height: 6.5,
+                    width: isMac ? 8 : 6.5,
+                    height: isMac ? 8 : 6.5,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       color: isOnline ? tokens.onlineGreen : tokens.tileGray,
                     ),
                   ),
-                  const SizedBox(width: 5),
+                  SizedBox(width: isMac ? 3 : 5),
                   Text(
                     isOnline ? '在线' : '离线',
                     style: TextStyle(
                       fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
+                      fontWeight: isMac ? FontWeight.w600 : FontWeight.w500,
                       color: isOnline
                           ? const Color(0xFFFFFFFF)
                           : tokens.textSecondary,
@@ -244,14 +281,15 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               ),
             ),
           ),
-          const SizedBox(width: 10),
+          SizedBox(width: isMac ? 11 : 10),
           Flexible(
             child: IgnorePointer(
               child: Text(
                 device.displayName.isNotEmpty ? device.displayName : device.id,
+                maxLines: isMac ? 1 : null,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 16,
+                  fontSize: isMac ? 15 : 16,
                   fontWeight: FontWeight.w600,
                   color: tokens.textPrimary,
                 ),
@@ -261,7 +299,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           const SizedBox(width: 4),
           ShadPopover(
             controller: _deviceMoreCtrl,
-            anchor: const ShadAnchorAuto(offset: Offset(0, 6)),
+            anchor: isMac
+                ? const ShadAnchorAuto(offset: Offset.zero)
+                : const ShadAnchorAuto(offset: Offset(0, 6)),
             popover: (_) => _DeviceMorePopover(
               isFavorite: isFav,
               hasWakeMac: device.wakeMac.isNotEmpty,
@@ -290,7 +330,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
             ),
             child: _IconTapTarget(
               icon: HomeGlyph.titleMore,
-              color: tokens.textPrimary,
+              color: isMac ? tokens.textMuted : tokens.textPrimary,
               onTap: _deviceMoreCtrl.toggle,
             ),
           ),
@@ -312,8 +352,10 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     return IgnorePointer(
       child: Text(
         title,
+        maxLines: isMac ? 1 : null,
+        overflow: isMac ? TextOverflow.ellipsis : null,
         style: TextStyle(
-          fontSize: 16,
+          fontSize: isMac ? 15 : 16,
           fontWeight: FontWeight.w600,
           color: tokens.textPrimary,
         ),
@@ -344,20 +386,23 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isMac = _useMacHeader;
+    final hoverBg = isMac ? tokens.softButtonHoverBg : tokens.sidebarHoverBg;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
+        behavior: isMac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
         child: Container(
           width: 36,
-          height: 28,
+          height: isMac ? 36 : 28,
           decoration: BoxDecoration(
-            color: _hovered
-                ? tokens.sidebarHoverBg
-                : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: farlinkButtonRadius,
+            color: _hovered ? hoverBg : hoverBg.withValues(alpha: 0),
+            borderRadius: isMac
+                ? BorderRadius.circular(18)
+                : farlinkButtonRadius,
           ),
           child: Stack(
             alignment: Alignment.center,
@@ -380,7 +425,7 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
               if (widget.dotColor != null)
                 Positioned(
                   right: 7,
-                  top: 4,
+                  top: isMac ? 8 : 4,
                   child: Container(
                     width: 6,
                     height: 6,
@@ -419,26 +464,30 @@ class _IconTapTargetState extends State<_IconTapTarget> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isMac = _useMacHeader;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
+        behavior: isMac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
         child: Container(
-          width: 26,
-          height: 26,
+          width: isMac ? 30 : 26,
+          height: isMac ? 30 : 26,
           decoration: BoxDecoration(
             color: _hovered
                 ? tokens.sidebarHoverBg
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
-            borderRadius: farlinkCompactButtonRadius,
+            borderRadius: isMac
+                ? BorderRadius.circular(15)
+                : farlinkCompactButtonRadius,
           ),
           alignment: Alignment.center,
           child: HomeIcon(
             widget.icon,
             size: 20,
-            color: widget.color,
+            color: isMac && _hovered ? tokens.textPrimary : widget.color,
             semanticLabel: '更多设备操作',
           ),
         ),
@@ -558,20 +607,21 @@ class _DeviceMorePopover extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    return Container(
-      width: 164,
+    final isMac = _useMacHeader;
+    final radius = isMac ? BorderRadius.circular(12) : farlinkPanelRadius;
+    const shadow = [
+      BoxShadow(color: Color(0x1A000000), blurRadius: 16, offset: Offset(0, 6)),
+    ];
+    final panel = Container(
+      width: isMac ? 144 : 164,
       padding: const EdgeInsets.symmetric(vertical: 5),
       decoration: BoxDecoration(
-        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
-        borderRadius: farlinkPanelRadius,
-        border: Border.all(color: tokens.border),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x1A000000),
-            blurRadius: 16,
-            offset: Offset(0, 6),
-          ),
-        ],
+        color: isMac
+            ? tokens.pillBg.withValues(alpha: isDark ? .90 : .82)
+            : (isDark ? tokens.pillBg : const Color(0xFFFFFFFF)),
+        borderRadius: radius,
+        border: Border.all(color: tokens.border, width: isMac ? 0.5 : 1),
+        boxShadow: isMac ? null : shadow,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -599,7 +649,7 @@ class _DeviceMorePopover extends StatelessWidget {
               onTap: onEditPreferences!,
             ),
           Container(
-            height: 1,
+            height: isMac ? 0.5 : 1,
             margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
             color: tokens.separator,
           ),
@@ -610,6 +660,17 @@ class _DeviceMorePopover extends StatelessWidget {
             onTap: onDelete,
           ),
         ],
+      ),
+    );
+    if (!isMac) return panel;
+    return DecoratedBox(
+      decoration: BoxDecoration(borderRadius: radius, boxShadow: shadow),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: panel,
+        ),
       ),
     );
   }
@@ -638,7 +699,8 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final accentHover = Platform.isMacOS && _hovered;
+    final isMac = _useMacHeader;
+    final accentHover = isMac && _hovered;
     final hoverBg = accentHover
         ? (widget.destructive ? tokens.danger : tokens.brandBlue)
         : (_hovered
@@ -652,20 +714,32 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
+        behavior: isMac ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
         child: Container(
-          height: 30,
+          height: isMac ? null : 30,
+          constraints: isMac ? const BoxConstraints(minHeight: 24) : null,
           margin: const EdgeInsets.symmetric(horizontal: 5),
-          padding: const EdgeInsets.symmetric(horizontal: 9),
+          padding: EdgeInsets.symmetric(horizontal: isMac ? 7 : 9),
           decoration: BoxDecoration(
             color: hoverBg,
-            borderRadius: farlinkCompactButtonRadius,
+            borderRadius: isMac
+                ? BorderRadius.circular(5)
+                : farlinkCompactButtonRadius,
           ),
           child: Row(
             children: [
-              HomeIcon(widget.icon, size: 18, color: fg),
-              const SizedBox(width: 8),
-              Text(widget.label, style: TextStyle(fontSize: 12.5, color: fg)),
+              HomeIcon(widget.icon, size: isMac ? 16 : 18, color: fg),
+              SizedBox(width: isMac ? 6 : 8),
+              if (isMac)
+                Flexible(
+                  child: Text(
+                    widget.label,
+                    style: TextStyle(fontSize: 13, color: fg),
+                  ),
+                )
+              else
+                Text(widget.label, style: TextStyle(fontSize: 12.5, color: fg)),
             ],
           ),
         ),
