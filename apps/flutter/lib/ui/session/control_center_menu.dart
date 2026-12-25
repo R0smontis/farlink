@@ -55,6 +55,8 @@ const _panelPadding = 6.0;
 const _mainWidth = 236.0;
 const _narrowWidth = 276.0;
 
+bool _useMacMenuStyle(bool mobile) =>
+    !mobile && defaultTargetPlatform == TargetPlatform.macOS;
 
 double _submenuWidth(_Group group) => switch (group) {
   _Group.display => 256,
@@ -514,6 +516,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final mobile = state.mobileViewer;
+    final macMenu = _useMacMenuStyle(mobile);
     final platform = defaultTargetPlatform;
     final savedShortcuts = state.snapshot.local.foregroundShortcuts;
     final shortcuts = savedShortcuts ?? ForegroundShortcuts.defaults;
@@ -676,7 +679,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
 
     Widget divider() => Container(
       height: 1,
-      margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
+      // Align the macOS divider with the label after the icon and gap.
+      margin: macMenu
+          ? const EdgeInsets.fromLTRB(28, 5, 10, 5)
+          : const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
       color: isDark ? const Color(0x22FFFFFF) : const Color(0x1C000000),
     );
 
@@ -1750,17 +1756,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           width - 2 * _menuMargin,
         );
 
+        final panelRadius = macMenu
+            ? const BorderRadius.all(Radius.circular(12))
+            : farlinkPanelRadius;
+        final panelColor = isDark
+            ? const Color(0xE622252C)
+            : (macMenu ? const Color(0xF0E8EDF4) : const Color(0xEAF2F3F5));
+
         Widget surface(List<Widget> children, {Key? scrollKey, Key? panelKey}) => ClipRRect(
           key: panelKey,
-          borderRadius: farlinkPanelRadius,
+          borderRadius: panelRadius,
           child: BackdropFilter(
             filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
             child: DecoratedBox(
               decoration: BoxDecoration(
-                color: isDark
-                    ? const Color(0xE622252C)
-                    : const Color(0xEAF2F3F5),
-                borderRadius: farlinkPanelRadius,
+                color: panelColor,
+                borderRadius: panelRadius,
                 border: Border.all(
                   color: isDark
                       ? const Color(0x2EFFFFFF)
@@ -2037,6 +2048,12 @@ class _MenuActionRowState extends State<_MenuActionRow> {
         : tokens.textMuted;
 
     final hasSubtitle = widget.subtitle != null && widget.subtitle!.isNotEmpty;
+    final macMenu = _useMacMenuStyle(widget.mobile);
+    final rowRadius = macMenu
+        ? const BorderRadius.all(Radius.circular(6))
+        : farlinkCompactButtonRadius;
+    final singleLineHeight = macMenu ? 24.0 : 28.0;
+    final verticalPadding = hasSubtitle ? 6.0 : (macMenu ? 3.0 : 4.0);
 
     final pointerRow = MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -2052,20 +2069,19 @@ class _MenuActionRowState extends State<_MenuActionRow> {
         onTap: widget.action,
         child: Container(
           constraints: BoxConstraints(
-            minHeight: widget.mobile ? 46 : (hasSubtitle ? 44 : 28),
+            minHeight: widget.mobile ? 46 : (hasSubtitle ? 44 : singleLineHeight),
           ),
-          padding: EdgeInsets.symmetric(
-            horizontal: 8,
-            vertical: hasSubtitle ? 6 : 4,
-          ),
+          padding: macMenu
+              ? EdgeInsets.fromLTRB(6, verticalPadding, 10, verticalPadding)
+              : EdgeInsets.symmetric(horizontal: 8, vertical: verticalPadding),
           decoration: BoxDecoration(
             color: bgColor,
-            borderRadius: farlinkCompactButtonRadius,
+            borderRadius: rowRadius,
           ),
           foregroundDecoration: _focusHighlighted
               ? BoxDecoration(
                   border: Border.all(color: tokens.brandBlue),
-                  borderRadius: farlinkCompactButtonRadius,
+                  borderRadius: rowRadius,
                 )
               : null,
           child: Row(
@@ -2076,7 +2092,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
               Padding(
                 padding: EdgeInsets.only(top: hasSubtitle ? 2 : 0),
                 child: SizedBox(
-                  width: 18,
+                  width: macMenu ? 16 : 18,
                   child: widget.checked == true
                       ? Icon(LucideIcons.check, size: 14, color: fgColor)
                       : widget.icon != null
@@ -2099,6 +2115,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 13,
+                              height: macMenu ? 1.25 : null,
                               fontWeight: widget.selected
                                   ? FontWeight.w500
                                   : FontWeight.w400,
@@ -2140,7 +2157,8 @@ class _MenuActionRowState extends State<_MenuActionRow> {
                 Text(
                   widget.shortcut!,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: macMenu ? 12.5 : 11.5,
+                    height: macMenu ? 1.25 : null,
                     color: mutedFg,
                   ),
                 ),
@@ -2150,7 +2168,7 @@ class _MenuActionRowState extends State<_MenuActionRow> {
                 Icon(
                   LucideIcons.chevronRight,
                   size: 14,
-                  color: widget.selected ? tokens.onBrand : tokens.textMuted,
+                  color: macMenu || widget.selected ? fgColor : tokens.textMuted,
                 ),
               ],
             ],
