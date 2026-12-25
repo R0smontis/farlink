@@ -161,6 +161,7 @@ class SessionNetworkPanel extends ConsumerStatefulWidget {
 
 class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
   final _focusNode = FocusNode();
+  final _details = ScrollController();
   double fontSize = 11.5;
 
   String? _lastRemoteId;
@@ -193,6 +194,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
 
   @override
   void dispose() {
+    _details.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -265,10 +267,15 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     const margin = 8.0;
+    final isMac = defaultTargetPlatform == TargetPlatform.macOS;
     final maxW = math.max(220.0, widget.viewport.width - margin * 2);
     final maxH = math.max(180.0, widget.viewport.height - margin * 2);
-    final w = 340.0.clamp(math.min(240.0, maxW), maxW).toDouble();
-    final h = 520.0.clamp(math.min(180.0, maxH), maxH).toDouble();
+    final w = isMac
+        ? math.min(320.0, widget.viewport.width - margin * 2)
+        : 340.0.clamp(math.min(240.0, maxW), maxW).toDouble();
+    final h = isMac
+        ? math.min(530.0, widget.viewport.height - margin * 2)
+        : 520.0.clamp(math.min(180.0, maxH), maxH).toDouble();
     final anchor = widget.anchor;
     final desiredLeft = anchor != null ? anchor.center.dx - w / 2 : 14.0;
     final desiredTop = anchor != null ? anchor.bottom + 6 : 52.0;
@@ -290,7 +297,109 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       return tokens.danger;
     }
 
+    Widget closeButton() => ShadButton.ghost(
+      width: 24,
+      height: 24,
+      padding: EdgeInsets.zero,
+      onPressed: widget.onClose,
+      child: Icon(
+        LucideIcons.x,
+        size: 13.5,
+        color: tokens.textSecondary,
+      ),
+    );
+
+    final scaledSize = isMac ? MediaQuery.textScalerOf(context).scale(12) : 12.0;
+    // 窄窗或大字号下，标题和复制按钮随详情一起滚动，避免挤占内容区。
+    final stacked = isMac && w < 16 * scaledSize;
+    final scrollAll = isMac && (stacked || h < 180 || scaledSize > 16);
+    final inset = w < 180 ? 8.0 : 14.0;
+    final ink = isDark ? const Color(0xFFF3F4F6) : const Color(0xFF0B111B);
+    final rule = isDark ? const Color(0xFF42454C) : const Color(0xFFE7E8EB);
+
+    Widget macHeader() => Container(
+      padding: const EdgeInsets.symmetric(vertical: 13),
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: rule))),
+      child: Row(
+        children: [
+          Expanded(
+            child: DefaultTextStyle(
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: ink,
+              ),
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 26,
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        for (final bar in const [7.0, 12.0, 16.0])
+                          Container(
+                            width: 3,
+                            height: bar,
+                            margin: const EdgeInsets.only(right: 3.5),
+                            decoration: BoxDecoration(
+                              color: tokens.onlineGreen,
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const Text('网络延时'),
+                  Text(
+                    ': ${_formatRtt(rtt)}',
+                    style: TextStyle(
+                      color: rtt != null && rtt > 40 ? rttColor(rtt) : ink,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (widget.onClose != null) closeButton(),
+        ],
+      ),
+    );
+
     Widget metricRow(String label, String value, {Color? valueColor}) {
+      if (isMac) {
+        const style = TextStyle(fontSize: 12, height: 20 / 12);
+        final name = Text(
+          label,
+          style: style.copyWith(
+            color: isDark ? const Color(0xFFB8BBC3) : const Color(0xFF696E77),
+          ),
+        );
+        final data = Text(
+          value,
+          softWrap: true,
+          textAlign: TextAlign.left,
+          style: style.copyWith(
+            color: valueColor ?? ink,
+            fontWeight: FontWeight.w500,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        );
+        if (stacked) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [name, data],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(width: math.min(100.0, w * 0.36), child: name),
+            Expanded(child: data),
+          ],
+        );
+      }
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),
         child: Row(
@@ -325,9 +434,47 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
     }
 
     Widget divider() => Container(
-      height: 1,
+      height: isMac ? 0.5 : 1,
       margin: const EdgeInsets.symmetric(vertical: 6),
-      color: isDark ? const Color(0x22FFFFFF) : const Color(0x16000000),
+      color: isMac
+          ? rule
+          : (isDark ? const Color(0x22FFFFFF) : const Color(0x16000000)),
+    );
+
+    Widget scrollDetails(Widget content) {
+      if (!isMac) return SingleChildScrollView(child: content);
+      return ScrollConfiguration(
+        behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+        child: RawScrollbar(
+          controller: _details,
+          thumbVisibility: true,
+          thumbColor: tokens.textMuted.withValues(alpha: .5),
+          thickness: 4,
+          radius: const Radius.circular(3),
+          child: SingleChildScrollView(
+            controller: _details,
+            padding: const EdgeInsets.only(right: 7),
+            child: content,
+          ),
+        ),
+      );
+    }
+
+    Widget copyButton() => ShadButton.outline(
+      size: ShadButtonSize.sm,
+      height: scrollAll ? 0 : 28,
+      expands: scrollAll ? true : null,
+      padding: scrollAll ? const EdgeInsets.symmetric(vertical: 7) : null,
+      onPressed: widget.onCopyAll ?? () => _copyDefault(s),
+      leading: Icon(
+        LucideIcons.copy,
+        size: 12.5,
+        color: tokens.textPrimary,
+      ),
+      child: const Text(
+        '复制全部信息',
+        style: TextStyle(fontSize: 11.5),
+      ),
     );
 
     final resolutionStr =
@@ -358,14 +505,19 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
         key: widget.cardKey,
         borderRadius: farlinkPanelRadius,
         child: BackdropFilter(
+          enabled: !isMac,
           filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
           child: DecoratedBox(
             decoration: BoxDecoration(
-              color: isDark
+              color: isMac
+                  ? (isDark ? const Color(0xFF24262B) : const Color(0xFFFFFFFF))
+                  : isDark
                   ? const Color(0xE01D2026)
                   : const Color(0xECF4F5F7),
               border: Border.all(
-                color: isDark
+                color: isMac
+                    ? rule
+                    : isDark
                     ? const Color(0x2BFFFFFF)
                     : const Color(0xAAFFFFFF),
               ),
@@ -379,11 +531,14 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
               ],
             ),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+              padding: isMac
+                  ? EdgeInsets.fromLTRB(inset, 0, inset, 10)
+                  : const EdgeInsets.fromLTRB(12, 10, 12, 10),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
+                  if (isMac && !scrollAll) macHeader(),
+                  if (!isMac) Row(
                     children: [
                       Text(
                         '网络状态',
@@ -413,27 +568,34 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                         ),
                       ),
                       const Spacer(),
-                      if (widget.onClose != null)
-                        ShadButton.ghost(
-                          width: 24,
-                          height: 24,
-                          padding: EdgeInsets.zero,
-                          onPressed: widget.onClose,
-                          child: Icon(
-                            LucideIcons.x,
-                            size: 13.5,
-                            color: tokens.textSecondary,
-                          ),
-                        ),
+                      if (widget.onClose != null) closeButton(),
                     ],
                   ),
-                  const SizedBox(height: 6),
+                  if (!isMac) const SizedBox(height: 6),
                   Expanded(
-                    child: SingleChildScrollView(
-                      child: Column(
+                    child: scrollDetails(
+                      Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          Container(
+                          if (isMac) ...[
+                            if (scrollAll) macHeader(),
+                            metricRow(
+                              '帧延时',
+                              s.frameLatencyMs == null
+                                  ? '—'
+                                  : '${s.frameLatencyMs!.toStringAsFixed(1)} ms',
+                            ),
+                            metricRow(
+                              '平均延时',
+                              _formatRtt(avgRtt),
+                              valueColor: rttColor(avgRtt),
+                            ),
+                            metricRow(
+                              '最高延时',
+                              _formatRtt(maxRtt),
+                              valueColor: rttColor(maxRtt),
+                            ),
+                          ] else Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
                               vertical: 8,
@@ -646,25 +808,18 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                           metricRow('客户端系统', s.platform),
                           metricRow('控制端版本', s.localVersion),
                           metricRow('客户端版本', s.remoteVersion ?? '未知'),
+                          if (scrollAll) ...[
+                            const SizedBox(height: 6),
+                            copyButton(),
+                          ],
                         ],
                       ),
                     ),
                   ),
-                  const SizedBox(height: 6),
-                  ShadButton.outline(
-                    size: ShadButtonSize.sm,
-                    height: 28,
-                    onPressed: widget.onCopyAll ?? () => _copyDefault(s),
-                    leading: Icon(
-                      LucideIcons.copy,
-                      size: 12.5,
-                      color: tokens.textPrimary,
-                    ),
-                    child: const Text(
-                      '复制全部信息',
-                      style: TextStyle(fontSize: 11.5),
-                    ),
-                  ),
+                  if (!scrollAll) ...[
+                    const SizedBox(height: 6),
+                    copyButton(),
+                  ],
                 ],
               ),
             ),
