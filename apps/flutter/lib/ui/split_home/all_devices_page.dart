@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -11,13 +13,10 @@ import 'device_sessions.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
 
-const _deviceCardHeight = 62.0;
-const _deviceCardGap = 10.0;
+bool get _isMacOS => defaultTargetPlatform == TargetPlatform.macOS;
+double _deviceCardHeight(bool macOS) => macOS ? 56.0 : 62.0;
 
-/// All Devices page faithfully matching `06-all-devices.png`:
-/// - Collapsible `电脑 N` / `手机/平板 N` section headers
-/// - `62px` `#F8F8F8` cards with `36×36` blue rounded tile, optional `本机`
-///   pale-blue badge, and distinct `ⓘ` (detail) + `›` (open device home) controls
+/// Collapsible groups of computers and mobile devices, with the local row first.
 class AllDevicesPage extends ConsumerStatefulWidget {
   const AllDevicesPage({
     super.key,
@@ -82,15 +81,27 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        // Match the old centered 760px column with at least 38px gutters.
-        final gutters = math.max(38.0, (constraints.maxWidth - 760) / 2);
+        final macOS = _isMacOS;
+        // 40 pt on each side at the reference width, less in narrow windows.
+        final gutters = math.max(
+          macOS ? math.min(40.0, constraints.maxWidth / 12) : 38.0,
+          (constraints.maxWidth - 760) / 2,
+        );
+        final headerGap = SliverToBoxAdapter(
+          child: SizedBox(height: macOS ? 8 : 10),
+        );
         return CustomScrollView(
           semanticChildCount:
               (_computersExpanded ? computers.length : 0) +
               (_mobileExpanded ? mobiles.length : 0),
           slivers: [
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(gutters, 22, gutters, 36),
+              padding: EdgeInsets.fromLTRB(
+                gutters,
+                macOS ? 24 : 22,
+                gutters,
+                36,
+              ),
               sliver: SliverMainAxisGroup(
                 slivers: [
                   const SliverToBoxAdapter(child: DeviceSessions()),
@@ -106,11 +117,11 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
                     ),
                   ),
                   if (_computersExpanded) ...[
-                    const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                    headerGap,
                     _deviceCards(computers, key: const ValueKey('computers')),
                   ],
                   if (mobiles.isNotEmpty) ...[
-                    const SliverToBoxAdapter(child: SizedBox(height: 14)),
+                    SliverToBoxAdapter(child: SizedBox(height: macOS ? 8 : 14)),
                     SliverToBoxAdapter(
                       key: const ValueKey('mobiles-header'),
                       child: _CollapsibleGroupHeader(
@@ -122,7 +133,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
                       ),
                     ),
                     if (_mobileExpanded) ...[
-                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      headerGap,
                       _deviceCards(
                         mobiles,
                         key: const ValueKey('mobiles'),
@@ -149,10 +160,13 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
     // Preserve mounted card state if the device changes order. The local row
     // is distinct even when a recent record has the same device ID.
     Map<(bool, String), int>? indices;
+    final macOS = _isMacOS;
+    final gap = macOS ? 8.0 : 10.0;
+    final padding = EdgeInsets.only(bottom: gap);
     return SliverFixedExtentList.builder(
       key: key,
       itemCount: devices.length,
-      itemExtent: _deviceCardHeight + _deviceCardGap,
+      itemExtent: _deviceCardHeight(macOS) + gap,
       semanticIndexOffset: semanticIndexOffset,
       findChildIndexCallback: (key) {
         if (key is! ValueKey<(bool, String)>) return null;
@@ -165,8 +179,9 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
         final (device, isLocal) = devices[index];
         return Padding(
           key: ValueKey((isLocal, device.id)),
-          padding: const EdgeInsets.only(bottom: _deviceCardGap),
-          child: AllDevicesCardRow(
+          padding: padding,
+          child: AllDevicesCardRow._list(
+            macOS: macOS,
             device: device,
             isLocal: isLocal,
             onInfo: () => widget.onShowDeviceInfo(device, isLocal),
@@ -197,35 +212,52 @@ class _CollapsibleGroupHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final macOS = _isMacOS;
+    final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final foreground = light ? const Color(0xFF1A1A1A) : tokens.textPrimary;
+    final useUpArrow = macOS && !HomeIcon.isMobile(context);
     return GestureDetector(
       onTap: onTap,
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: Row(
           children: [
+            // Keep a minimum hit height while allowing larger text to grow.
+            if (macOS) const SizedBox(width: 4, height: 32),
             AnimatedRotation(
-              turns: expanded ? 0.25 : 0.0,
+              turns: (useUpArrow ? 0.25 : 0.0) + (expanded ? 0.25 : 0.0),
               duration: farlinkButtonFeedback,
               curve: Curves.easeOutCubic,
-              child: HomeIcon(
-                HomeGlyph.right,
-                size: 18,
-                color: tokens.textPrimary,
-              ),
+              child: useUpArrow
+                  ? SizedBox.square(
+                      dimension: 20,
+                      child: Center(
+                        child: HomeIcon(
+                          HomeGlyph.up,
+                          width: 12,
+                          size: 6.75,
+                          color: foreground,
+                        ),
+                      ),
+                    )
+                  : HomeIcon(HomeGlyph.right, size: 18, color: foreground),
             ),
             const SizedBox(width: 6),
             Text(
               title,
               style: TextStyle(
-                fontSize: 14.5,
-                fontWeight: FontWeight.w600,
-                color: tokens.textPrimary,
+                fontSize: macOS ? 14 : 14.5,
+                fontWeight: macOS ? FontWeight.w500 : FontWeight.w600,
+                color: foreground,
               ),
             ),
-            const SizedBox(width: 6),
+            SizedBox(width: macOS ? 4 : 6),
             Text(
               '$count',
-              style: TextStyle(fontSize: 13, color: tokens.textMuted),
+              style: TextStyle(
+                fontSize: macOS ? 14 : 13,
+                color: light ? const Color(0xFF666666) : tokens.textMuted,
+              ),
             ),
           ],
         ),
@@ -242,8 +274,19 @@ class AllDevicesCardRow extends StatefulWidget {
     required this.onInfo,
     required this.onOpen,
     this.onEditPreferences,
-  });
+  }) : _macOS = false;
 
+  // Favorites uses the public constructor and keeps its own row layout.
+  const AllDevicesCardRow._list({
+    required bool macOS,
+    required this.device,
+    required this.isLocal,
+    required this.onInfo,
+    required this.onOpen,
+    this.onEditPreferences,
+  }) : _macOS = macOS;
+
+  final bool _macOS;
   final DeviceEntry device;
   final bool isLocal;
   final VoidCallback onInfo;
@@ -261,6 +304,18 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final d = widget.device;
+    final macOS = widget._macOS;
+    final mobile = HomeIcon.isMobile(context);
+    final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final blueBadge = light &&
+        widget.isLocal &&
+        FarlinkTokens.accentOf(context) == FarlinkAccent.glacierBlue;
+    // The desktop detail and arrow artwork already includes its gray opacity.
+    final actionTint = light && !mobile
+        ? const Color(0xFF000000)
+        : tokens.textPrimary;
+    final background = light ? const Color(0xFFFAFAFA) : tokens.cardBg;
+    final hover = light ? const Color(0xFFF2F2F2) : tokens.cardHoverBg;
     return MouseRegion(
       cursor: widget.onOpen != null ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
@@ -269,57 +324,69 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
         onTap: widget.onOpen,
         child: AnimatedContainer(
           duration: farlinkButtonFeedback,
-          height: _deviceCardHeight,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          height: _deviceCardHeight(macOS),
+          padding: macOS
+              ? const EdgeInsets.only(left: 15, right: 13)
+              : const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
-            color: _hovered && widget.onOpen != null
-                ? tokens.cardHoverBg
-                : tokens.cardBg,
-            borderRadius: farlinkPanelRadius,
-            border: Border.all(color: tokens.border),
+            color: _hovered && widget.onOpen != null ? hover : background,
+            borderRadius: macOS ? BorderRadius.circular(5) : farlinkPanelRadius,
+            border: Border.all(
+              color: light ? const Color(0xFFEBEBEB) : tokens.border,
+            ),
           ),
           child: Row(
             children: [
               PlatformRoundedTile(
                 device: d,
-                size: HomeIcon.isMobile(context) ? 36 : 32,
+                size: mobile ? 36 : 32,
                 active: widget.isLocal ||
                     d.online ||
                     d.connected ||
                     (d.lan && !d.presenceKnown),
               ),
-              const SizedBox(width: 14),
+              SizedBox(width: macOS ? 6 : 14),
               Expanded(
                 child: Row(
                   children: [
                     Flexible(
                       child: Text(
                         d.displayName.isNotEmpty ? d.displayName : d.id,
+                        maxLines: macOS ? 1 : null,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 14,
-                          fontWeight: FontWeight.w500,
-                          color: tokens.textPrimary,
+                          fontWeight: macOS ? FontWeight.w400 : FontWeight.w500,
+                          color: light
+                              ? const Color(0xFF1A1A1A)
+                              : tokens.textPrimary,
                         ),
                       ),
                     ),
                     if (widget.isLocal) ...[
-                      const SizedBox(width: 8),
+                      SizedBox(width: macOS ? 4 : 8),
                       Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 2,
-                        ),
+                        padding: macOS
+                            ? const EdgeInsets.symmetric(horizontal: 4)
+                            : const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
                         decoration: BoxDecoration(
-                          color: tokens.keycapBg,
-                          borderRadius: BorderRadius.circular(5),
+                          color: blueBadge
+                              ? const Color(0xFFDFEEFF)
+                              : tokens.keycapBg,
+                          borderRadius: BorderRadius.circular(macOS ? 3 : 5),
                         ),
                         child: Text(
                           '本机',
                           style: TextStyle(
                             fontSize: 11,
+                            height: macOS ? 13 / 11 : null,
                             fontWeight: FontWeight.w500,
-                            color: tokens.keycapText,
+                            color: blueBadge
+                                ? const Color(0xFF407FFF)
+                                : tokens.keycapText,
                           ),
                         ),
                       ),
@@ -353,7 +420,7 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                     child: HomeIcon(
                       HomeGlyph.detail,
                       size: 24,
-                      color: tokens.textPrimary,
+                      color: actionTint,
                       semanticLabel: '设备详情',
                     ),
                   ),
@@ -364,9 +431,10 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                 HomeIcon(
                   HomeGlyph.arrowRight,
                   size: 20,
-                  color: tokens.textPrimary,
+                  color: actionTint,
                 ),
-              ],
+              ] else if (macOS)
+                const SizedBox(width: 28),
             ],
           ),
         ),
