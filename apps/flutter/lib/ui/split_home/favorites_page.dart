@@ -115,7 +115,9 @@ class FavoritesPage extends ConsumerWidget {
                             ),
                           ),
                           const SizedBox(height: 14),
-                        ] else
+                        ] else if (macOS)
+                          const _MacEmptyFavorites()
+                        else
                           const HomeIcon(HomeGlyph.emptyFavorites, width: 140, size: 100),
                         Text(
                           '暂无收藏',
@@ -180,4 +182,52 @@ class FavoritesPage extends ConsumerWidget {
       },
     );
   }
+}
+
+
+class _MacEmptyFavorites extends StatelessWidget {
+  const _MacEmptyFavorites();
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: SizedBox(
+      width: 140,
+      height: 100,
+      child: CustomPaint(
+        painter: const _FavoriteBox(),
+        child: Align(
+          alignment: const Alignment(.04, .32),
+          child: Image.asset('assets/app_icon.png', width: 24, height: 24,
+              color: const Color(0xFAFFFFFF)),
+        ),
+      ),
+    ),
+  );
+}
+
+class _FavoriteBox extends CustomPainter {
+  const _FavoriteBox();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawOval(
+      const Rect.fromLTWH(24, 74, 92, 9),
+      Paint()..color = const Color(0x163784DD),
+    );
+    void face(List<Offset> points, Color start, Color end) {
+      final path = Path()..addPolygon(points, true);
+      canvas.drawPath(path, Paint()..shader = LinearGradient(
+        begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [start, end],
+      ).createShader(path.getBounds()));
+    }
+    face(const [Offset(38, 36),Offset(50, 22),Offset(95, 22),Offset(105, 36)],
+        const Color(0xFF90CBFF),const Color(0xFF438DE6));
+    face(const [Offset(38, 36),Offset(105, 36),Offset(100, 77),Offset(43, 77)],
+        const Color(0xFF85C9FF),const Color(0xFF3D85F3));
+    face(const [Offset(38, 36),Offset(105, 36),Offset(113, 48),Offset(30, 48)],
+        const Color(0xFFDAF1FF),const Color(0xFFA1D2FF));
+  }
+
+  @override
+  bool shouldRepaint(_FavoriteBox oldDelegate) => false;
 }
