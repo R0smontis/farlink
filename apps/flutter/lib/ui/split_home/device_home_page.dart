@@ -438,6 +438,7 @@ class _ToolbarSegmentButton extends StatefulWidget {
 
 class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
@@ -456,13 +457,18 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
     final button = MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() => _hovered = _pressed = false),
       child: GestureDetector(
         onTap: widget.enabled ? widget.onTap : null,
+        onTapDown: _macPreview && widget.enabled ? (_) => setState(() => _pressed = true) : null,
+        onTapCancel: _macPreview && widget.enabled ? () => setState(() => _pressed = false) : null,
+        onTapUp: _macPreview && widget.enabled ? (_) => setState(() => _pressed = false) : null,
         child: AnimatedContainer(
           duration: farlinkButtonFeedback,
           height: double.infinity,
-          color: _hovered && widget.enabled
+          color: _pressed && widget.enabled
+              ? tokens.textPrimary.withValues(alpha: .12)
+              : _hovered && widget.enabled
               ? tokens.sidebarHoverBg.withValues(alpha: 0.65)
               : tokens.sidebarHoverBg.withValues(alpha: 0),
           child: Row(
