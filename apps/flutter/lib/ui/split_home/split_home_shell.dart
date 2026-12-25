@@ -21,6 +21,7 @@ import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
 import '../dialogs/quick_launch_picker_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
+import '../widgets/home_icon.dart';
 import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
 import 'device_home_page.dart';
@@ -195,6 +196,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final confirmed = await showShadDialog<bool>(
       context: context,
       builder: (ctx) => ShadDialog(
+        closeIcon: const HomeDialogClose(),
         title: Text('确认$verb设备？'),
         description: Text('将向「$name」发送远程$verb指令，未保存的工作可能会丢失。'),
         actions: [
@@ -1003,6 +1005,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
+        closeIcon: const HomeDialogClose(),
         title: const Text('设备详情'),
         actions: [
           if (!isLocal)
@@ -1150,6 +1153,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     showShadDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
+        closeIcon: const HomeDialogClose(),
         title: const Text('添加收藏设备'),
         actions: [
           ShadButton(
@@ -1344,7 +1348,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     }
 
     final sidebar = SplitHomeSidebar(
-      onOpenLanConnect: _openLanConnect,
       onOpenSettings: () => _openSettingsDialog(),
     );
 

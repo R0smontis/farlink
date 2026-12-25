@@ -147,7 +147,7 @@ void main() {
         ),
       );
       expect(find.text('被控需授予系统权限'), findsOneWidget);
-      await tester.tap(find.byIcon(LucideIcons.x));
+      await tester.tap(find.bySemanticsLabel('关闭权限提示'));
       await tester.pump();
       expect(dismissed, isTrue);
     },

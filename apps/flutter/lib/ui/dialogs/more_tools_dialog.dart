@@ -3,6 +3,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 /// More Tools sheet faithfully matching `09-more-tools.png`:
 /// Spacious rows with icon + title + right chevron, disabled state for
@@ -36,6 +37,7 @@ class MoreToolsDialog extends StatelessWidget {
         (device.lan && !device.presenceKnown);
 
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: const Text('更多工具'),
       actions: [
         ShadButton.outline(
@@ -52,7 +54,7 @@ class MoreToolsDialog extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               _MoreToolRow(
-                icon: LucideIcons.folderSync,
+                icon: HomeGlyph.moreFileTransfer,
                 label: '文件传输',
                 enabled: isOnline,
                 onTap: () {
@@ -61,7 +63,7 @@ class MoreToolsDialog extends StatelessWidget {
                 },
               ),
               _MoreToolRow(
-                icon: LucideIcons.monitorPlay,
+                icon: HomeGlyph.moreViewMode,
                 label: '观看模式',
                 enabled: isOnline,
                 onTap: () {
@@ -70,7 +72,7 @@ class MoreToolsDialog extends StatelessWidget {
                 },
               ),
               _MoreToolRow(
-                icon: LucideIcons.cable,
+                icon: HomeGlyph.morePortMapping,
                 label: '端口映射',
                 enabled: isOnline,
                 onTap: () {
@@ -80,7 +82,7 @@ class MoreToolsDialog extends StatelessWidget {
               ),
               const SizedBox(height: 6),
               _MoreToolRow(
-                icon: LucideIcons.power,
+                icon: HomeGlyph.moreWake,
                 label: '远程开机',
                 enabled: canWake,
                 onTap: () {
@@ -89,7 +91,7 @@ class MoreToolsDialog extends StatelessWidget {
                 },
               ),
               _MoreToolRow(
-                icon: LucideIcons.copy,
+                icon: HomeGlyph.copy,
                 label: '复制设备地址',
                 enabled: (device.lan ? device.endpoint : device.id).trim().isNotEmpty,
                 onTap: () {
@@ -113,7 +115,7 @@ class _MoreToolRow extends StatefulWidget {
     this.enabled = true,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final String label;
   final VoidCallback onTap;
   final bool enabled;
@@ -152,7 +154,16 @@ class _MoreToolRowState extends State<_MoreToolRow> {
             ),
             child: Row(
               children: [
-                Icon(widget.icon, size: 17, color: fg),
+                SizedBox.square(
+                  dimension: 24,
+                  child: Center(
+                    child: HomeIcon(
+                      widget.icon,
+                      size: widget.icon == HomeGlyph.copy ? 18 : 24,
+                      color: fg,
+                    ),
+                  ),
+                ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
@@ -164,8 +175,8 @@ class _MoreToolRowState extends State<_MoreToolRow> {
                     ),
                   ),
                 ),
-                Icon(
-                  LucideIcons.chevronRight,
+                HomeIcon(
+                  HomeGlyph.right,
                   size: 15,
                   color: tokens.textMuted,
                 ),

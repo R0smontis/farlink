@@ -11,6 +11,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
 
@@ -80,7 +81,8 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
         popover: (_) => StatusDetailPopover(onClose: _statusPopoverCtrl.hide),
         child: _CapsuleIconButton(
-          icon: LucideIcons.server,
+          key: const ValueKey('home-status-button'),
+          icon: HomeGlyph.server,
           dotColor: state.signalConnected
               ? (state.requiresGuide ? tokens.warning : null)
               : (state.signalTlsError ? tokens.warning : tokens.danger),
@@ -88,7 +90,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         ),
       ),
       _CapsuleIconButton(
-        icon: LucideIcons.circleUser,
+        icon: HomeGlyph.account,
         dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
         onTap: widget.onOpenAccount,
       ),
@@ -97,7 +99,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           label: '立即锁定',
           button: true,
           child: _CapsuleIconButton(
-            icon: LucideIcons.lock,
+            icon: HomeGlyph.lock,
             onTap: () => ctrl.changeAppLock(AppLockAction.lock),
           ),
         ),
@@ -287,7 +289,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               },
             ),
             child: _IconTapTarget(
-              icon: LucideIcons.ellipsisVertical,
+              icon: HomeGlyph.titleMore,
               color: tokens.textPrimary,
               onTap: _deviceMoreCtrl.toggle,
             ),
@@ -322,12 +324,13 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
 
 class _CapsuleIconButton extends StatefulWidget {
   const _CapsuleIconButton({
+    super.key,
     required this.icon,
     required this.onTap,
     this.dotColor,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final VoidCallback onTap;
   final Color? dotColor;
 
@@ -359,7 +362,21 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
           child: Stack(
             alignment: Alignment.center,
             children: [
-              Icon(widget.icon, size: 16, color: tokens.textSecondary),
+              HomeIcon(
+                widget.icon,
+                size: widget.icon == HomeGlyph.account ? 22 : 20,
+                width: widget.icon == HomeGlyph.account ? 34 : null,
+                color: _hovered
+                    ? tokens.textPrimary
+                    : widget.icon == HomeGlyph.server
+                    ? tokens.textMuted
+                    : tokens.textSecondary,
+                semanticLabel: switch (widget.icon) {
+                  HomeGlyph.server => '服务状态',
+                  HomeGlyph.account => '账号与同步',
+                  _ => null,
+                },
+              ),
               if (widget.dotColor != null)
                 Positioned(
                   right: 7,
@@ -388,7 +405,7 @@ class _IconTapTarget extends StatefulWidget {
     required this.onTap,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final Color color;
   final VoidCallback onTap;
 
@@ -417,7 +434,13 @@ class _IconTapTargetState extends State<_IconTapTarget> {
                 : tokens.sidebarHoverBg.withValues(alpha: 0),
             borderRadius: farlinkCompactButtonRadius,
           ),
-          child: Icon(widget.icon, size: 15, color: widget.color),
+          alignment: Alignment.center,
+          child: HomeIcon(
+            widget.icon,
+            size: 20,
+            color: widget.color,
+            semanticLabel: '更多设备操作',
+          ),
         ),
       ),
     );
@@ -554,24 +577,24 @@ class _DeviceMorePopover extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           _PopoverMenuItem(
-            icon: LucideIcons.bookmark,
+            icon: HomeGlyph.bookmark,
             label: isFavorite ? '取消收藏' : '添加到收藏',
             onTap: onToggleFavorite,
           ),
           if (hasWakeMac)
             _PopoverMenuItem(
-              icon: LucideIcons.power,
+              icon: HomeGlyph.wakeMenu,
               label: '远程开机',
               onTap: onWake,
             ),
           _PopoverMenuItem(
-            icon: LucideIcons.pencil,
+            icon: HomeGlyph.rename,
             label: '修改备注',
             onTap: onRename,
           ),
           if (onEditPreferences != null)
             _PopoverMenuItem(
-              icon: LucideIcons.slidersHorizontal,
+              icon: HomeGlyph.preferences,
               label: '设备偏好设置',
               onTap: onEditPreferences!,
             ),
@@ -581,7 +604,7 @@ class _DeviceMorePopover extends StatelessWidget {
             color: tokens.separator,
           ),
           _PopoverMenuItem(
-            icon: LucideIcons.trash2,
+            icon: HomeGlyph.delete,
             label: '删除设备',
             destructive: true,
             onTap: onDelete,
@@ -600,7 +623,7 @@ class _PopoverMenuItem extends StatefulWidget {
     this.destructive = false,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final String label;
   final VoidCallback onTap;
   final bool destructive;
@@ -640,7 +663,7 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
           ),
           child: Row(
             children: [
-              Icon(widget.icon, size: 14, color: fg),
+              HomeIcon(widget.icon, size: 18, color: fg),
               const SizedBox(width: 8),
               Text(widget.label, style: TextStyle(fontSize: 12.5, color: fg)),
             ],

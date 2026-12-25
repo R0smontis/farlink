@@ -3,6 +3,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 /// ⑨ 引导体系 (`AppPermissionFloatingBarPanel` in 05-界面结构.md):
 /// Domain-specific macOS permission bar; renders nothing when all permissions
@@ -44,7 +45,7 @@ class PermissionGuideBar extends StatelessWidget {
           ),
           child: Row(
             children: [
-              Icon(LucideIcons.shieldAlert, size: 15, color: tokens.warning),
+              const HomeIcon(HomeGlyph.warning, size: 15),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -87,7 +88,12 @@ class PermissionGuideBar extends StatelessWidget {
                   height: 24,
                   padding: EdgeInsets.zero,
                   onPressed: onDismiss,
-                  child: Icon(LucideIcons.x, size: 13.5, color: tokens.textMuted),
+                  child: HomeIcon(
+                    HomeGlyph.close,
+                    size: 13.5,
+                    color: tokens.textMuted,
+                    semanticLabel: '关闭权限提示',
+                  ),
                 ),
               ],
             ],

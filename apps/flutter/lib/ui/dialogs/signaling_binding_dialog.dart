@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/signaling_binding.dart';
+import '../widgets/home_icon.dart';
 
 /// Local preview only: pasting a link never opens it or contacts the host.
 class SignalingBindingDialog extends StatefulWidget {
@@ -17,6 +18,7 @@ class _SignalingBindingDialogState extends State<SignalingBindingDialog> {
 
   @override
   Widget build(BuildContext context) => ShadDialog(
+    closeIcon: const HomeDialogClose(),
     title: const Text('绑定信令服务器'),
     description: const Text(
       '仅用于首次配置。请核对管理员提供的地址：确认后，本机会连接此信令服务器。绑定不会登录账号或信任远程设备。',

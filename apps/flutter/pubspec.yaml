@@ -24,3 +24,4 @@ flutter:
   uses-material-design: false
   assets:
     - assets/app_icon.png
+    - assets/home_icons/

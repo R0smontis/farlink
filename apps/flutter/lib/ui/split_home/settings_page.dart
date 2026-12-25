@@ -22,6 +22,7 @@ import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
 import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
+import '../widgets/home_icon.dart';
 import '../widgets/settings_dropdown.dart';
 import 'receive_directory_setting.dart';
 
@@ -352,7 +353,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     child: switch (tab) {
                       0 => _buildGeneralTab(tokens, state, ctrl, isDark),
                       1 => _buildSecurityTab(tokens, state, ctrl, isDark),
-                      2 => const KeyboardShortcutSettings(),
+                      2 => const KeyboardShortcutSettings(useHomeIcons: true),
                       _ => _buildNetworkTab(tokens, state, ctrl, isDark),
                     },
                   ),
@@ -414,8 +415,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   children: [
                     Row(
                       children: [
-                        Icon(
-                          LucideIcons.palette,
+                        HomeIcon(
+                          HomeGlyph.palette,
                           size: 18,
                           color: tokens.textPrimary,
                         ),
@@ -440,8 +441,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 )
               : Row(
                   children: [
-                    Icon(
-                      LucideIcons.palette,
+                    HomeIcon(
+                      HomeGlyph.palette,
                       size: 18,
                       color: tokens.textPrimary,
                     ),
@@ -561,7 +562,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       isDark: isDark,
       children: [
         _WinSwitchRow(
-          icon: LucideIcons.image,
+          icon: HomeGlyph.preview,
           title: '保存远端桌面预览图',
           subtitle: savePreviews == null
               ? '当前客户端不提供预览图保存设置。'
@@ -626,7 +627,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             isDark: isDark,
             children: [
               _WinSwitchRow(
-                icon: LucideIcons.logOut,
+                icon: HomeGlyph.logout,
                 title: '关闭远控窗口弹窗确认',
                 value: !state.skipCloseSessionConfirm,
                 onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
@@ -645,8 +646,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     children: [
                       Row(
                         children: [
-                          Icon(
-                            LucideIcons.refreshCw,
+                          HomeIcon(
+                            HomeGlyph.refresh,
                             size: 16,
                             color: tokens.textSecondary,
                           ),
@@ -779,7 +780,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.power,
+              icon: HomeGlyph.shutdown,
               title: '开机自动启动',
               subtitle: loginDetail,
               value: switch (preferences.loginItemStatus) {
@@ -827,7 +828,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.monitor,
+              icon: HomeGlyph.display,
               title: '防止被控端休眠',
               subtitle: switch (local.captureSleepProtection) {
                 CaptureSleepProtection.notRequested || CaptureSleepProtection.requestAccepted => null,
@@ -844,7 +845,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.refreshCw,
+              icon: HomeGlyph.update,
               title: '自动检查更新',
               subtitle: updateDetail,
               value: preferences.automaticUpdateChecks,
@@ -968,7 +969,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
               ),
             _SettingsLinkRow(
-              icon: LucideIcons.info,
+              icon: HomeGlyph.about,
               title: '关于 Farlink',
               detail: '版本 ${local.version}',
               onPressed: () => showFarlinkAboutDialog(context, local),
@@ -980,7 +981,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.pictureInPicture2,
+              icon: HomeGlyph.smallWindow,
               title: '被控时拖拽文件显示发送浮窗',
               subtitle: preferences.dragDropPrompt == null
                   ? '当前客户端不提供被控端拖放提示。'
@@ -995,7 +996,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.clipboardCheck,
+              icon: HomeGlyph.clipboard,
               title: '远程协助剪贴板识别',
               subtitle: preferences.clipboardAssistDetect == null
                   ? '当前客户端不提供协助信息识别。'
@@ -1034,13 +1035,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       return _WinCard(isDark: isDark, children: const [MobileTrustedDevices()]);
     }
     final trustedDevices = _SettingsLinkRow(
-      icon: LucideIcons.shieldCheck,
+      icon: HomeGlyph.security,
       title: '受信任设备',
       detail: '${state.snapshot.trustedDevices.length} 台',
       onPressed: _openTrustedDialog,
     );
     final trustedOnly = _WinSwitchRow(
-      icon: LucideIcons.userCheck,
+      icon: HomeGlyph.trusted,
       title: '仅允许受信任设备连接',
       subtitle: '开启后，未配对且未通过账号同步信任的设备无法接入本机',
       value: local.trustedDevicesOnly,
@@ -1065,7 +1066,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.monitorSmartphone,
+              icon: HomeGlyph.myDevices,
               title: '允许同账号控制本设备',
               subtitle: switch ((sameAccount, local.sameAccountControlEffective)) {
                 (null, _) => '当前核心不支持同账号控制。',
@@ -1082,7 +1083,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.scan,
+              icon: HomeGlyph.assistance,
               title: '允许他人远程协助',
               subtitle: state.configuredRemoteAssist == null
                   ? '当前核心未报告入站协助设置。'
@@ -1097,7 +1098,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.shieldCheck,
+              icon: HomeGlyph.security,
               title: '连接前本机弹窗确认',
               subtitle: state.configuredConfirmIncomingConnections == null
                   ? '当前核心不支持连接前本机弹窗确认。'
@@ -1109,8 +1110,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               child: Row(
                 children: [
-                  Icon(
-                    LucideIcons.lock,
+                  HomeIcon(
+                    HomeGlyph.lock,
                     size: 18,
                     color: tokens.textPrimary,
                   ),
@@ -1148,7 +1149,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.folderSync,
+              icon: HomeGlyph.fileTransfer,
               title: '被远程协助时允许文件互传',
               subtitle: hostFileTransfer == null
                   ? '当前核心无法设置本机的文件互传权限。'
@@ -1165,7 +1166,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             isDark: isDark,
             children: [
               _WinSwitchRow(
-                icon: LucideIcons.mic,
+                icon: HomeGlyph.mic,
                 title: '允许播放控制端麦克风',
                 subtitle: playbackBlock == null
                     ? '仅在本次运行期间有效。关闭会立即停止播放。'
@@ -1184,7 +1185,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             trustedOnly,
             trustedDevices,
             _WinSwitchRow(
-              icon: LucideIcons.eyeOff,
+              icon: HomeGlyph.privacy,
               title: '被控时自动开启隐私屏',
               subtitle: '连接建立后隐藏本机显示内容，保护本地操作隐私',
               value: local.privacyOnConnect,
@@ -1198,7 +1199,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             isDark: isDark,
             children: [
               _WinSwitchRow(
-                icon: LucideIcons.lock,
+                icon: HomeGlyph.lock,
                 title: '客户端锁定',
                 subtitle: appLockSubtitle,
                 value: appLock?.enabled ?? false,
@@ -1298,8 +1299,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 children: [
                   Row(
                     children: [
-                      Icon(
-                        LucideIcons.globe,
+                      HomeIcon(
+                        HomeGlyph.network,
                         size: 18,
                         color: tokens.textPrimary,
                       ),
@@ -1408,7 +1409,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
-              icon: LucideIcons.server,
+              icon: HomeGlyph.server,
               title: '使用自建信令服务器',
               subtitle: '配置自定义信令服务地址和端口以替代默认服务器',
               value: _selfHosted,
@@ -1712,6 +1713,7 @@ void showFarlinkAboutDialog(BuildContext context, LocalDeviceState local) {
   showShadDialog<void>(
     context: context,
     builder: (ctx) => ShadDialog(
+      closeIcon: const HomeDialogClose(),
       constraints: const BoxConstraints(maxWidth: 360),
       title: const Text('关于 Farlink'),
       actions: [
@@ -1765,7 +1767,7 @@ class _SettingsLinkRow extends StatelessWidget {
     required this.onPressed,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final String title;
   final String detail;
   final VoidCallback onPressed;
@@ -1780,7 +1782,7 @@ class _SettingsLinkRow extends StatelessWidget {
       onPressed: onPressed,
       child: Row(
         children: [
-          Icon(icon, size: 18, color: tokens.textPrimary),
+          HomeIcon(icon, size: 18, color: tokens.textPrimary),
           const SizedBox(width: 14),
           Text(
             title,
@@ -1805,7 +1807,7 @@ class _SettingsLinkRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-          Icon(LucideIcons.chevronRight, size: 14, color: tokens.textMuted),
+          HomeIcon(HomeGlyph.right, size: 14, color: tokens.textMuted),
         ],
       ),
     );
@@ -1859,7 +1861,7 @@ class _WinSwitchRow extends StatelessWidget {
     this.enabled = true,
   });
 
-  final IconData? icon;
+  final HomeGlyph? icon;
   final bool indentWithoutIcon;
   final String title;
   final String? subtitle;
@@ -1878,8 +1880,8 @@ class _WinSwitchRow extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          if (icon != null) ...[
-            Icon(icon, size: 18, color: tokens.textPrimary),
+          if (icon case final glyph?) ...[
+            HomeIcon(glyph, size: 18, color: tokens.textPrimary),
             const SizedBox(width: 14),
           ] else if (indentWithoutIcon)
             const SizedBox(width: 32),
@@ -2094,8 +2096,8 @@ class _AccentSwatchState extends State<_AccentSwatch> {
                 ),
                 child: widget.selected
                     ? Center(
-                        child: Icon(
-                          LucideIcons.check,
+                        child: HomeIcon(
+                          HomeGlyph.check,
                           size: 13,
                           color: checkColor,
                         ),

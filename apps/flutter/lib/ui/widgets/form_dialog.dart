@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
+import 'home_icon.dart';
 
 const formBackdrop = Color(0x61121A27);
 
@@ -21,6 +22,7 @@ class FormDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ShadDialog(
+    closeIcon: const HomeDialogClose(),
     title: title,
     description: description,
     actionsAxis: Axis.vertical,
@@ -82,9 +84,9 @@ class _PasswordInputState extends State<PasswordInput> {
       size: ShadButtonSize.sm,
       padding: EdgeInsets.zero,
       onPressed: () => setState(() => _hidden = !_hidden),
-      child: Icon(
-        _hidden ? LucideIcons.eye : LucideIcons.eyeOff,
-        size: 15,
+      child: HomeIcon(
+        _hidden ? HomeGlyph.eye : HomeGlyph.eyeOff,
+        size: 20,
         semanticLabel: _hidden ? '显示密码' : '隐藏密码',
       ),
     ),

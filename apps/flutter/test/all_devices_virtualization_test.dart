@@ -183,6 +183,7 @@ void main() {
       final first = _card('peer-0');
       final second = _card('peer-1');
       final phone = _card('peer-2');
+      expect(find.byKey(const ValueKey('home-status-button')), findsOneWidget);
       expect(tester.getSize(local).width, 760);
       expect(tester.getTopLeft(local).dx, 482);
       expect(tester.getSize(local).height, 62);
@@ -221,7 +222,7 @@ void main() {
 
       final info = find.descendant(
         of: local,
-        matching: find.byIcon(LucideIcons.info),
+        matching: find.byKey(const ValueKey('device-info-button')),
       );
       await tester.tap(info);
       await tester.pumpAndSettle();

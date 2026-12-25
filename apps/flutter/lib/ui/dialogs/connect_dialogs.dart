@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../widgets/form_dialog.dart';
+import '../widgets/home_icon.dart';
 
 class ConnectPasswordDialog extends StatefulWidget {
   const ConnectPasswordDialog({
@@ -233,6 +234,7 @@ class _RenameDeviceDialogState extends State<RenameDeviceDialog> {
   @override
   Widget build(BuildContext context) {
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: const Text('修改设备备注'),
       actions: [
         ShadButton.outline(

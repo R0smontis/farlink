@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/incoming_session.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 class IncomingSessionsButton extends ConsumerWidget {
   const IncomingSessionsButton({super.key});
@@ -21,7 +22,7 @@ class IncomingSessionsButton extends ConsumerWidget {
       padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
       child: ShadButton.outline(
         foregroundColor: FarlinkTokens.of(context).brandBlue,
-        leading: const Icon(LucideIcons.monitor, size: 16),
+        leading: const HomeIcon(HomeGlyph.session, size: 16),
         onPressed: () => showShadDialog<void>(
           context: context,
           builder: (_) => const _IncomingSessionsDialog(),
@@ -46,6 +47,7 @@ class _IncomingSessionsDialog extends ConsumerWidget {
       ),
     );
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: const Text('正在控制本机的设备'),
       actions: [
         if (rows.length > 1 && rows.every((row) => row.canDisconnect))

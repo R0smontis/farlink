@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/incoming_session.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 class IncomingConfirmationPrompt extends ConsumerStatefulWidget {
   const IncomingConfirmationPrompt({super.key, required this.child});
@@ -137,7 +138,7 @@ class _ConfirmationCard extends StatelessWidget {
       children: [
         Row(
           children: [
-            Icon(LucideIcons.shieldAlert, size: 18, color: tokens.textPrimary),
+            HomeIcon(HomeGlyph.security, size: 18, color: tokens.textPrimary),
             const SizedBox(width: 8),
             Expanded(
               child: Text(

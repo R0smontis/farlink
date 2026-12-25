@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 typedef _DirectoryOpener = Future<bool> Function(
   String path,
@@ -141,7 +142,7 @@ class _ReceiveDirectorySettingState
         children: [
           Row(
             children: [
-              Icon(LucideIcons.folderDown, size: 18, color: tokens.textPrimary),
+              const HomeIcon(HomeGlyph.folder, size: 18),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -174,8 +175,8 @@ class _ReceiveDirectorySettingState
                   height: 30,
                   padding: EdgeInsets.zero,
                   onPressed: saved != null && !editing ? _edit : null,
-                  child: Icon(
-                    LucideIcons.pencil,
+                  child: HomeIcon(
+                    HomeGlyph.edit,
                     size: 15,
                     color: tokens.textSecondary,
                   ),
@@ -193,9 +194,10 @@ class _ReceiveDirectorySettingState
                   onPressed: saved?.isNotEmpty == true && !_opening
                       ? _openSaved
                       : null,
-                  child: Icon(
-                    LucideIcons.folder,
-                    size: 15,
+                  child: HomeIcon(
+                    HomeGlyph.openFolder,
+                    width: 28,
+                    size: 22,
                     color: tokens.textSecondary,
                   ),
                 ),

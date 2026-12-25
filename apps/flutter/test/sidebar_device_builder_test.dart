@@ -11,6 +11,7 @@ import 'package:farlink_app/ui/split_home/settings_page.dart';
 import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
 import 'package:farlink_app/ui/split_home/workspace_header.dart';
 import 'package:farlink_app/ui/widgets/device_platform_icon.dart';
+import 'package:farlink_app/ui/widgets/home_icon.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -28,6 +29,7 @@ class _SidebarController extends FarlinkController {
     bool reorder = false,
     String accountInfo = '',
     String recentInfo = '',
+    String recentPlatform = 'windows',
   }) {
     state = state.copyWith(
       snapshot: CoreSnapshot(
@@ -42,7 +44,7 @@ class _SidebarController extends FarlinkController {
             DeviceEntry(
               id: 'peer-${reorder && i < 2 ? 1 - i : i}',
               displayName: 'Saved peer ${reorder && i < 2 ? 1 - i : i}',
-              platform: 'windows',
+              platform: recentPlatform,
               deviceInfoJson: recentInfo,
             ),
         ],
@@ -165,7 +167,7 @@ void main() {
       expect(find.byIcon(LucideIcons.menu), findsNothing);
       final server = find.descendant(
         of: header,
-        matching: find.byIcon(LucideIcons.server),
+        matching: find.byKey(const ValueKey('home-status-button')),
       );
       await drag(tester.getCenter(server));
       expect(find.text('连接与本机状态'), findsNothing);
@@ -204,35 +206,67 @@ void main() {
     'device icon refreshes on version-only sync and falls back safely',
     (tester) async {
       final ctrl = await _open(tester, 1);
-      final icon = find.descendant(
+      final tile = find.descendant(
         of: _sidebar,
+        matching: find.byType(PlatformRoundedTile),
+      );
+      final asset = find.descendant(of: tile, matching: find.byType(HomeIcon));
+      final fallback = find.descendant(
+        of: tile,
         matching: find.byType(DevicePlatformIcon),
       );
-      Type painter() => tester
-          .widget<CustomPaint>(
-            find.descendant(of: icon, matching: find.byType(CustomPaint)),
-          )
-          .painter
-          .runtimeType;
-      final square = painter();
+      void expectWindowsAsset() {
+        expect(fallback, findsNothing);
+        expect(asset, findsOneWidget);
+        expect(tester.getSize(asset), const Size.square(20));
+      }
+
+      LinearGradient gradient() {
+        final box = tester.widget<Container>(
+          find.descendant(of: tile, matching: find.byType(Container)),
+        );
+        return (box.decoration as BoxDecoration).gradient as LinearGradient;
+      }
+
+      expectWindowsAsset();
       const win10 = '{"os_version":"Windows 10 Home 64 位"}';
       ctrl.publish(accountInfo: win10);
       await tester.pumpAndSettle();
+      expect(asset, findsNothing);
       expect(
-        tester.widget<DevicePlatformIcon>(icon).osVersion,
+        tester.widget<DevicePlatformIcon>(fallback).osVersion,
         'Windows 10 Home 64 位',
       );
-      final tilted = painter();
-      expect(tilted, isNot(square));
+      final panes = find.descendant(
+        of: fallback,
+        matching: find.byType(CustomPaint),
+      );
+      expect(panes, findsOneWidget);
+      final offline = gradient();
+
       ctrl.publish(accountInfo: '{"os_version":"Windows 11 Pro 64 位"}');
       await tester.pumpAndSettle();
-      expect(painter(), square);
+      expectWindowsAsset();
       ctrl.publish(recentInfo: '{');
       await tester.pumpAndSettle();
-      expect(painter(), square);
-      ctrl.publish(recentInfo: win10);
+      expectWindowsAsset();
+      ctrl.publish(recentInfo: win10, online: true);
       await tester.pumpAndSettle();
-      expect(painter(), tilted);
+      expect(asset, findsNothing);
+      expect(panes, findsOneWidget);
+      expect(gradient().colors, isNot(offline.colors));
+
+      ctrl.publish(recentPlatform: 'other');
+      await tester.pumpAndSettle();
+      expect(asset, findsNothing);
+      expect(
+        find.descendant(
+          of: fallback,
+          matching: find.byIcon(LucideIcons.monitor),
+        ),
+        findsOneWidget,
+      );
+      expect(gradient().colors, offline.colors);
     },
   );
 
@@ -258,6 +292,14 @@ void main() {
     expect(find.byType(SettingsPage), findsOneWidget);
     await _tap(tester, '开始协助');
     expect(find.byType(RemoteAssistPage), findsOneWidget);
+    expect(label('局域网 / IP 直连'), findsNothing);
+    expect(find.byKey(const ValueKey('lan-connect')), findsNothing);
+    await tester.tap(find.text('IP 直连'));
+    await tester.pumpAndSettle();
+    expect(find.text('局域网 / IP 直连'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('局域网 / IP 直连'), findsNothing);
   });
 
   testWidgets(
@@ -323,7 +365,7 @@ void main() {
         find.descendant(of: _sidebar, matching: find.byType(ListView)),
       );
       expect(list.childrenDelegate, isA<SliverChildBuilderDelegate>());
-      expect(list.childrenDelegate.estimatedChildCount, 1009);
+      expect(list.childrenDelegate.estimatedChildCount, 1008);
       expect(_deviceRows.evaluate().length, lessThan(36));
       expect(label('Saved peer 999'), findsNothing);
 

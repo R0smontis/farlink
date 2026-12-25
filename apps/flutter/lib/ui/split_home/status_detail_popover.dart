@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/server_certificate_dialog.dart';
+import '../widgets/home_icon.dart';
 
 /// ⑩ 状态即入口 (Control.StateDetailView in 05-界面结构.md):
 /// Consolidates connection health, LAN listener, permissions, local ID/password,
@@ -84,13 +85,18 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
                 size: ShadButtonSize.sm,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 onPressed: widget.onClose,
-                child: Icon(LucideIcons.x, size: 14, color: tokens.textMuted),
+                child: HomeIcon(
+                  HomeGlyph.close,
+                  size: 14,
+                  color: tokens.textMuted,
+                  semanticLabel: '关闭连接与本机状态',
+                ),
               ),
             ],
           ),
           const SizedBox(height: 10),
           _StatusInfoRow(
-            icon: LucideIcons.radio,
+            icon: HomeIcon(HomeGlyph.network, size: 14, color: tokens.textMuted),
             label: '信令服务',
             value: local.signalConnected
                 ? (local.selfHosted ? '已连接 (自建)' : '已连接')
@@ -151,7 +157,7 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
                     : null),
           ),
           _StatusInfoRow(
-            icon: LucideIcons.network,
+            icon: HomeIcon(HomeGlyph.lan, size: 14, color: tokens.textMuted),
             label: '局域网监听',
             value: switch (lanListening) {
               true => '监听中',
@@ -164,7 +170,7 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
           ),
           if (perms.platform == 'macos') ...[
             _StatusInfoRow(
-              icon: LucideIcons.monitorCheck,
+              icon: const HomeIcon(HomeGlyph.screenCapture, size: 14),
               label: '屏幕录制权限',
               value: perms.screenRecording ? '已授权' : '未授权',
               valueColor: perms.screenRecording
@@ -181,7 +187,7 @@ class _StatusDetailPopoverState extends ConsumerState<StatusDetailPopover> {
                   : null,
             ),
             _StatusInfoRow(
-              icon: LucideIcons.mousePointerClick,
+              icon: const HomeIcon(HomeGlyph.accessibility, size: 14),
               label: '辅助功能权限',
               value: perms.accessibility ? '已授权' : '未授权',
               valueColor: perms.accessibility
@@ -272,7 +278,7 @@ class _StatusInfoRow extends StatelessWidget {
     this.trailing,
   });
 
-  final IconData icon;
+  final HomeIcon icon;
   final String label;
   final String value;
   final Color valueColor;
@@ -285,7 +291,7 @@ class _StatusInfoRow extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
         children: [
-          Icon(icon, size: 14, color: tokens.textMuted),
+          icon,
           const SizedBox(width: 8),
           Text(label, style: TextStyle(fontSize: 12, color: tokens.textMuted)),
           const Spacer(),
@@ -355,10 +361,11 @@ class _CopyFieldRow extends StatelessWidget {
             height: 24,
             padding: const EdgeInsets.symmetric(horizontal: 6),
             onPressed: onToggleVisible,
-            child: Icon(
-              visible ? LucideIcons.eye : LucideIcons.eyeOff,
+            child: HomeIcon(
+              visible ? HomeGlyph.eye : HomeGlyph.eyeOff,
               size: 13,
               color: tokens.textMuted,
+              semanticLabel: visible ? '隐藏$label' : '显示$label',
             ),
           ),
         if (onCopy != null)
@@ -367,7 +374,12 @@ class _CopyFieldRow extends StatelessWidget {
             height: 24,
             padding: const EdgeInsets.symmetric(horizontal: 6),
             onPressed: onCopy,
-            child: Icon(LucideIcons.copy, size: 13, color: tokens.textMuted),
+            child: HomeIcon(
+              HomeGlyph.copy,
+              size: 13,
+              color: tokens.textMuted,
+              semanticLabel: '复制$label',
+            ),
           ),
       ],
     );

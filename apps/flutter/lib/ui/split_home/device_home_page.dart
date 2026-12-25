@@ -9,6 +9,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
 
 /// Device Home page:
@@ -127,7 +128,7 @@ class DeviceHomePage extends ConsumerWidget {
                               ? [
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.powerOff,
+                                      icon: HomeGlyph.shutdown,
                                       label: '关机',
                                       enabled: powerSupported && onShutdown != null,
                                       onTap: onShutdown,
@@ -136,7 +137,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.rotateCw,
+                                      icon: HomeGlyph.reboot,
                                       label: '重启',
                                       enabled: powerSupported && onReboot != null,
                                       onTap: onReboot,
@@ -145,7 +146,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.monitorPlay,
+                                      icon: HomeGlyph.viewMode,
                                       label: '观看模式',
                                       onTap: onWatchMode,
                                     ),
@@ -153,7 +154,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.folderSync,
+                                      icon: HomeGlyph.fileTransfer,
                                       label: '文件传输',
                                       onTap: onFileTransfer,
                                     ),
@@ -162,7 +163,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   SizedBox(
                                     width: 52,
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.layoutGrid,
+                                      icon: HomeGlyph.tools,
                                       onTap: onOpenMoreTools,
                                     ),
                                   ),
@@ -170,7 +171,7 @@ class DeviceHomePage extends ConsumerWidget {
                               : [
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.power,
+                                      icon: HomeGlyph.wake,
                                       label: '远程开机',
                                       enabled: ctrl.canWakeDevice(device),
                                       onTap: () => ctrl.wakeDevice(
@@ -182,7 +183,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.folderSync,
+                                      icon: HomeGlyph.fileTransfer,
                                       label: '文件传输',
                                       enabled: false,
                                       onTap: onFileTransfer,
@@ -191,7 +192,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.monitorPlay,
+                                      icon: HomeGlyph.viewMode,
                                       label: '观看模式',
                                       enabled: false,
                                       onTap: onWatchMode,
@@ -200,7 +201,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   _VerticalHairline(color: tokens.separator),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.cable,
+                                      icon: HomeGlyph.portMapping,
                                       label: '端口映射',
                                       enabled: false,
                                       onTap: onPortForward,
@@ -210,7 +211,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   SizedBox(
                                     width: 52,
                                     child: _ToolbarSegmentButton(
-                                      icon: LucideIcons.layoutGrid,
+                                      icon: HomeGlyph.tools,
                                       onTap: onOpenMoreTools,
                                     ),
                                   ),
@@ -278,7 +279,6 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
   @override
   Widget build(BuildContext context) {
     _evictIfThumbnailUpdated();
-    final tokens = FarlinkTokens.of(context);
     final thumbFile = widget.device.thumbnailPath.isNotEmpty
         ? File(widget.device.thumbnailPath)
         : null;
@@ -372,7 +372,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 ColoredBox(
                   color: const Color(0x77000000),
                   child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    const Icon(LucideIcons.monitorCheck, color: Color(0xFFFFFFFF), size: 36),
+                    const HomeIcon(HomeGlyph.controlled, color: Color(0xFFFFFFFF), size: 36),
                     const SizedBox(height: 12),
                     const Text('已建立远程连接', style: TextStyle(
                         fontSize: 16, fontWeight: FontWeight.w500, color: Color(0xFFFFFFFF))),
@@ -409,9 +409,10 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                           ),
                         ),
                         SizedBox(width: 8),
-                        Icon(
-                          LucideIcons.arrowRight,
-                          size: 16,
+                        HomeIcon(
+                          HomeGlyph.enterDesktop,
+                          width: 26,
+                          size: 19.5,
                           color: Color(0xFFFFFFFF),
                         ),
                       ],
@@ -425,6 +426,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     curve: Curves.easeOutCubic,
                     width: 54,
                     height: 54,
+                    alignment: Alignment.center,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
                       color: _hovered && widget.onWake != null
@@ -438,10 +440,10 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                         ),
                       ],
                     ),
-                    child: Icon(
-                      LucideIcons.power,
-                      size: 22,
-                      color: tokens.brandBlue,
+                    child: const HomeIcon(
+                      HomeGlyph.restartPreview,
+                      size: 28,
+                      width: 27,
                       semanticLabel: '远程开机',
                     ),
                   ),
@@ -462,7 +464,7 @@ class _ToolbarSegmentButton extends StatefulWidget {
     this.enabled = true,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final String? label;
   final VoidCallback? onTap;
   final bool enabled;
@@ -493,7 +495,16 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(widget.icon, size: 16, color: fg),
+              HomeIcon(
+                widget.icon,
+                size: 20,
+                color: widget.enabled
+                    ? (ShadTheme.of(context).brightness == Brightness.dark
+                          ? const Color(0xFFFFFFFF)
+                          : const Color(0xFF000000))
+                    : fg,
+                semanticLabel: widget.label == null ? '更多工具' : null,
+              ),
               if (widget.label != null) ...[
                 const SizedBox(width: 7),
                 Text(
@@ -581,9 +592,9 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(
-                        managing ? LucideIcons.check : LucideIcons.layoutGrid,
-                        size: 14,
+                      HomeIcon(
+                        managing ? HomeGlyph.check : HomeGlyph.manageApps,
+                        size: 16,
                         color: tokens.brandBlue,
                       ),
                       const SizedBox(width: 5),
@@ -664,22 +675,10 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
                     child: _QuickLaunchIcon(iconBase64: widget.item.iconBase64),
                   ),
                   if (widget.managing)
-                    Positioned(
+                    const Positioned(
                       top: -6,
                       right: -6,
-                      child: Container(
-                        width: 20,
-                        height: 20,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: tokens.danger,
-                        ),
-                        child: const Icon(
-                          LucideIcons.minus,
-                          size: 13,
-                          color: Color(0xFFFFFFFF),
-                        ),
-                      ),
+                      child: HomeIcon(HomeGlyph.removeApp, size: 20),
                     ),
                 ],
               ),
@@ -739,16 +738,7 @@ class _QuickLaunchIconState extends State<_QuickLaunchIcon> {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    final fallback = Container(
-      width: _quickLaunchIconSize,
-      height: _quickLaunchIconSize,
-      decoration: BoxDecoration(
-        color: tokens.softButtonBg,
-        borderRadius: farlinkFieldRadius,
-      ),
-      child: Icon(LucideIcons.appWindow, size: 28, color: tokens.tileBlue),
-    );
+    const fallback = HomeIcon(HomeGlyph.defaultApp, size: _quickLaunchIconSize);
     final bytes = _bytes;
     if (bytes == null) return fallback;
     return Image.memory(
@@ -790,19 +780,15 @@ class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: _quickLaunchIconSize,
-                height: _quickLaunchIconSize,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _hovered
-                      ? tokens.softButtonHoverBg
-                      : tokens.softButtonBg,
-                ),
-                child: Icon(
-                  LucideIcons.plus,
-                  size: 24,
-                  color: tokens.textSecondary,
+              // The artwork includes its own circle. Keep the full tile tappable.
+              SizedBox.square(
+                dimension: _quickLaunchIconSize,
+                child: Center(
+                  child: HomeIcon(
+                    HomeGlyph.addApp,
+                    size: 48,
+                    color: _hovered ? tokens.brandBlue : tokens.textPrimary,
+                  ),
                 ),
               ),
               const SizedBox(height: 10),

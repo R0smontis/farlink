@@ -7,6 +7,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/form_dialog.dart';
+import '../widgets/home_icon.dart';
 
 /// 改版后的 Remote Assist page:
 /// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
@@ -279,7 +280,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   if (local.deviceId.isNotEmpty) ...[
                                     const SizedBox(width: 4),
                                     _SubtleIconBtn(
-                                      icon: LucideIcons.copy,
+                                      icon: HomeGlyph.copy,
                                       tooltip: '复制设备 ID',
                                       onTap: () {
                                         Clipboard.setData(
@@ -381,8 +382,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   if (hasPassword) ...[
                                     _SubtleIconBtn(
                                       icon: _showPassword
-                                          ? LucideIcons.eye
-                                          : LucideIcons.eyeOff,
+                                          ? HomeGlyph.eye
+                                          : HomeGlyph.eyeOff,
                                       tooltip: _showPassword ? '隐藏密码' : '显示密码',
                                       onTap: () => setState(
                                         () => _showPassword = !_showPassword,
@@ -391,7 +392,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     const SizedBox(width: 2),
                                   ],
                                   _SubtleIconBtn(
-                                    icon: LucideIcons.refreshCw,
+                                    icon: HomeGlyph.refreshPassword,
                                     tooltip: '随机刷新访问密码',
                                     enabled:
                                         local.signalConnected &&
@@ -400,7 +401,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   ),
                                   const SizedBox(width: 2),
                                   _SubtleIconBtn(
-                                    icon: LucideIcons.pencil,
+                                    icon: HomeGlyph.edit,
                                     tooltip: '自定义访问密码',
                                     enabled:
                                         local.signalConnected &&
@@ -412,7 +413,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   ),
                                   const SizedBox(width: 2),
                                   _SubtleIconBtn(
-                                    icon: LucideIcons.settings,
+                                    icon: HomeGlyph.preferences,
                                     tooltip: '安全验证设置',
                                     onTap: widget.onOpenSecuritySettings,
                                   ),
@@ -483,8 +484,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                             Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
-                                  LucideIcons.network,
+                                HomeIcon(
+                                  HomeGlyph.lan,
                                   size: 15,
                                   color: local.lanListening
                                       ? tokens.onlineGreen
@@ -589,8 +590,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 if (local.lanPassword.isNotEmpty) ...[
                                   _SubtleIconBtn(
                                     icon: _showLanPassword
-                                        ? LucideIcons.eye
-                                        : LucideIcons.eyeOff,
+                                        ? HomeGlyph.eye
+                                        : HomeGlyph.eyeOff,
                                     tooltip: _showLanPassword
                                         ? '隐藏直连密码'
                                         : '显示直连密码',
@@ -600,7 +601,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                     ),
                                   ),
                                   _SubtleIconBtn(
-                                    icon: LucideIcons.copy,
+                                    icon: HomeGlyph.copy,
                                     tooltip: '复制局域网直连密码',
                                     onTap: () {
                                       Clipboard.setData(
@@ -611,7 +612,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   ),
                                 ],
                                 _SubtleIconBtn(
-                                  icon: LucideIcons.refreshCw,
+                                  icon: HomeGlyph.refreshPassword,
                                   tooltip: '刷新局域网直连密码',
                                   enabled:
                                       local.lanAvailable &&
@@ -619,7 +620,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                   onTap: ctrl.refreshLanPassword,
                                 ),
                                 _SubtleIconBtn(
-                                  icon: LucideIcons.pencil,
+                                  icon: HomeGlyph.edit,
                                   tooltip: '自定义局域网直连密码',
                                   enabled:
                                       local.lanAvailable &&
@@ -762,10 +763,13 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                         color: tokens.softButtonBg,
                                         borderRadius: BorderRadius.circular(5),
                                       ),
-                                      child: Icon(
-                                        LucideIcons.chevronDown,
-                                        size: 13,
-                                        color: tokens.textSecondary,
+                                      child: Center(
+                                        child: HomeIcon(
+                                          HomeGlyph.down,
+                                          size: 13,
+                                          color: tokens.textSecondary,
+                                          semanticLabel: '历史设备',
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -1021,13 +1025,13 @@ class _SubtleIconBtn extends StatefulWidget {
   const _SubtleIconBtn({
     required this.icon,
     required this.onTap,
-    this.tooltip,
+    required this.tooltip,
     this.enabled = true,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final VoidCallback onTap;
-  final String? tooltip;
+  final String tooltip;
   final bool enabled;
 
   @override
@@ -1040,6 +1044,12 @@ class _SubtleIconBtnState extends State<_SubtleIconBtn> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final isEye = widget.icon == HomeGlyph.eye || widget.icon == HomeGlyph.eyeOff;
+    final iconSize = switch (widget.icon) {
+      HomeGlyph.eye || HomeGlyph.eyeOff => 21.0,
+      HomeGlyph.copy => 15.0,
+      _ => 18.0,
+    };
     final child = MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
@@ -1048,25 +1058,27 @@ class _SubtleIconBtnState extends State<_SubtleIconBtn> {
         onTap: widget.enabled ? widget.onTap : null,
         child: AnimatedContainer(
           duration: farlinkButtonFeedback,
-          padding: const EdgeInsets.all(5),
+          width: 25,
+          height: 25,
+          alignment: Alignment.center,
           decoration: BoxDecoration(
             color: widget.enabled && _hovered
                 ? tokens.softButtonBg
                 : tokens.softButtonBg.withValues(alpha: 0),
             borderRadius: farlinkCompactButtonRadius,
           ),
-          child: Icon(
+          child: HomeIcon(
             widget.icon,
-            size: 15,
+            size: iconSize,
+            semanticLabel: widget.tooltip,
             color: widget.enabled
-                ? (_hovered ? tokens.textPrimary : tokens.textSecondary)
+                ? (_hovered || isEye ? tokens.textPrimary : tokens.textSecondary)
                 : tokens.textMuted.withValues(alpha: 0.45),
           ),
         ),
       ),
     );
-    if (widget.tooltip == null) return child;
-    return ShadTooltip(builder: (_) => Text(widget.tooltip!), child: child);
+    return ShadTooltip(builder: (_) => Text(widget.tooltip), child: child);
   }
 }
 

@@ -8,6 +8,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/server_certificate.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 /// Shows the target server's TLS certificate details and lets the user decide
 /// whether to trust it (or revoke an existing custom trust).
@@ -144,6 +145,7 @@ class _ServerCertificateDialogState
         local.trustedServerCertManaged;
 
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: const Text('服务器 TLS 证书'),
       description: Text(
         displayHost.isNotEmpty
@@ -293,10 +295,10 @@ class _ServerCertificateDialogState
                       onTap: () => setState(() => _showChain = !_showChain),
                       child: Row(
                         children: [
-                          Icon(
+                          HomeIcon(
                             _showChain
-                                ? LucideIcons.chevronDown
-                                : LucideIcons.chevronRight,
+                                ? HomeGlyph.down
+                                : HomeGlyph.right,
                             size: 14,
                             color: tokens.textMuted,
                           ),
@@ -505,7 +507,7 @@ class _FingerprintCard extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(LucideIcons.copy, size: 12, color: tokens.textMuted),
+                    HomeIcon(HomeGlyph.copy, size: 14, color: tokens.textMuted),
                     const SizedBox(width: 4),
                     Text(
                       '复制',

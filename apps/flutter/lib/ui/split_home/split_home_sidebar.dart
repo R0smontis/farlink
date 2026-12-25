@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../../core/farlink_controller.dart';
@@ -13,6 +12,7 @@ import '../../theme/farlink_theme.dart';
 import 'device_sessions.dart';
 import '../session/floating_ball.dart';
 import '../widgets/device_platform_icon.dart';
+import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'incoming_sessions_button.dart';
 
@@ -23,14 +23,9 @@ import 'incoming_sessions_button.dart';
 ///   platform tiles + `全部设备`
 /// - Collapsible `远程协助` tree with `开始协助` + `收藏设备`
 class SplitHomeSidebar extends ConsumerWidget {
-  const SplitHomeSidebar({
-    super.key,
-    required this.onOpenSettings,
-    required this.onOpenLanConnect,
-  });
+  const SplitHomeSidebar({super.key, required this.onOpenSettings});
 
   final VoidCallback onOpenSettings;
-  final VoidCallback onOpenLanConnect;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -57,7 +52,7 @@ class SplitHomeSidebar extends ConsumerWidget {
     final leading = <Widget>[
       _SectionTreeHeader(
         key: const ValueKey('my-devices'),
-        icon: LucideIcons.monitorSmartphone,
+        icon: HomeGlyph.myDevices,
         label: '我的设备',
         expanded: state.myDevicesExpanded,
         onTap: ctrl.toggleMyDevicesExpanded,
@@ -68,10 +63,7 @@ class SplitHomeSidebar extends ConsumerWidget {
       if (state.myDevicesExpanded)
         _SidebarNavRow(
           key: const ValueKey('all-devices'),
-          leading: _FourDotAllDevicesIcon(
-            primary: tokens.tileBlue,
-            secondary: tokens.tileBlue.withValues(alpha: 0.45),
-          ),
+          leading: const HomeIcon(HomeGlyph.allDevices, size: 20),
           label: '全部设备',
           selected: state.section == HomeSection.allDevices,
           onTap: () => ctrl.selectSection(HomeSection.allDevices),
@@ -79,7 +71,7 @@ class SplitHomeSidebar extends ConsumerWidget {
       const SizedBox(height: 14),
       _SectionTreeHeader(
         key: const ValueKey('remote-assist'),
-        icon: LucideIcons.scan,
+        icon: HomeGlyph.assistance,
         label: '远程协助',
         expanded: state.remoteAssistExpanded,
         onTap: ctrl.toggleRemoteAssistExpanded,
@@ -88,28 +80,14 @@ class SplitHomeSidebar extends ConsumerWidget {
         const SizedBox(height: 2),
         _SidebarNavRow(
           key: const ValueKey('start-assist'),
-          leading: _SmallTileIcon(
-            color: tokens.tileBlue,
-            icon: LucideIcons.radio,
-          ),
+          leading: const HomeIcon(HomeGlyph.startAssist, size: 20),
           label: '开始协助',
           selected: state.section == HomeSection.remoteAssist,
           onTap: () => ctrl.selectSection(HomeSection.remoteAssist),
         ),
-        if (!state.mobileViewer)
-          _SidebarNavRow(
-            key: const ValueKey('lan-connect'),
-            leading: _SmallTileIcon(color: tokens.tileBlue, icon: LucideIcons.cable),
-            label: '局域网 / IP 直连',
-            selected: false,
-            onTap: onOpenLanConnect,
-          ),
         _SidebarNavRow(
           key: const ValueKey('favorites'),
-          leading: _SmallTileIcon(
-            color: tokens.tileBlue,
-            icon: LucideIcons.bookmark,
-          ),
+          leading: const HomeIcon(HomeGlyph.favorites, size: 20),
           label: '收藏设备',
           selected: state.section == HomeSection.favorites,
           onTap: () => ctrl.selectSection(HomeSection.favorites),
@@ -234,7 +212,7 @@ class _SectionTreeHeader extends StatefulWidget {
     required this.onTap,
   });
 
-  final IconData icon;
+  final HomeGlyph icon;
   final String label;
   final bool expanded;
   final VoidCallback onTap;
@@ -266,7 +244,7 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
           ),
           child: Row(
             children: [
-              Icon(widget.icon, size: 16, color: tokens.textPrimary),
+              HomeIcon(widget.icon, size: 18, color: tokens.textPrimary),
               const SizedBox(width: 9),
               Expanded(
                 child: Text(
@@ -279,13 +257,19 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
                 ),
               ),
               AnimatedRotation(
-                turns: widget.expanded ? 0.5 : 0.0,
+                turns: widget.expanded ? 0.0 : -0.5,
                 duration: farlinkButtonFeedback,
                 curve: Curves.easeOutCubic,
-                child: Icon(
-                  LucideIcons.chevronDown,
-                  size: 13,
-                  color: tokens.textMuted,
+                child: SizedBox.square(
+                  dimension: 13,
+                  child: Center(
+                    child: HomeIcon(
+                      HomeGlyph.up,
+                      size: 4.5,
+                      width: 8,
+                      color: tokens.textPrimary,
+                    ),
+                  ),
                 ),
               ),
             ],
@@ -319,8 +303,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final d = widget.device;
-    final activeOnline =
-        d.online || d.connected || (d.lan && !d.presenceKnown);
+    final activeOnline = d.online || d.connected || (d.lan && !d.presenceKnown);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 2),
@@ -341,8 +324,8 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
               color: widget.selected
                   ? tokens.sidebarSelectedBg
                   : _hovered
-                      ? tokens.sidebarHoverBg
-                      : tokens.sidebarHoverBg.withValues(alpha: 0),
+                  ? tokens.sidebarHoverBg
+                  : tokens.sidebarHoverBg.withValues(alpha: 0),
               borderRadius: farlinkButtonRadius,
             ),
             child: Row(
@@ -376,11 +359,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                       : null,
                 ),
                 const SizedBox(width: 4),
-                PlatformRoundedTile(
-                  device: d,
-                  size: 21,
-                  active: activeOnline,
-                ),
+                PlatformRoundedTile(device: d, size: 20, active: activeOnline),
                 const SizedBox(width: 9),
                 Expanded(
                   child: Text(
@@ -388,8 +367,9 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 13,
-                      fontWeight:
-                          widget.selected ? FontWeight.w500 : FontWeight.w400,
+                      fontWeight: widget.selected
+                          ? FontWeight.w500
+                          : FontWeight.w400,
                       color: activeOnline || widget.selected
                           ? tokens.textPrimary
                           : tokens.textSecondary,
@@ -449,8 +429,8 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
               color: widget.selected
                   ? tokens.sidebarSelectedBg
                   : _hovered
-                      ? tokens.sidebarHoverBg
-                      : tokens.sidebarHoverBg.withValues(alpha: 0),
+                  ? tokens.sidebarHoverBg
+                  : tokens.sidebarHoverBg.withValues(alpha: 0),
               borderRadius: farlinkButtonRadius,
             ),
             child: Row(
@@ -469,7 +449,10 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                   const SizedBox(width: 23),
                 ] else
                   const SizedBox(width: 16),
-                SizedBox(width: 21, height: 21, child: Center(child: widget.leading)),
+                SizedBox.square(
+                  dimension: 20,
+                  child: Center(child: widget.leading),
+                ),
                 const SizedBox(width: 9),
                 Expanded(
                   child: Text(
@@ -477,8 +460,9 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 13,
-                      fontWeight:
-                          widget.selected ? FontWeight.w500 : FontWeight.w400,
+                      fontWeight: widget.selected
+                          ? FontWeight.w500
+                          : FontWeight.w400,
                       color: tokens.textPrimary,
                     ),
                   ),
@@ -493,10 +477,7 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
 }
 
 class _SidebarSettingsRow extends StatefulWidget {
-  const _SidebarSettingsRow({
-    required this.selected,
-    required this.onTap,
-  });
+  const _SidebarSettingsRow({required this.selected, required this.onTap});
 
   final bool selected;
   final VoidCallback onTap;
@@ -547,12 +528,12 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                 ),
                 const SizedBox(width: 9),
               ],
-              Icon(
-                LucideIcons.settings,
-                size: 16,
-                color: widget.selected
-                    ? tokens.textPrimary
-                    : tokens.textSecondary,
+              HomeIcon(
+                widget.selected
+                    ? HomeGlyph.settingsSelected
+                    : HomeGlyph.settings,
+                size: 17,
+                color: widget.selected ? tokens.brandBlue : tokens.textPrimary,
               ),
               const SizedBox(width: 9),
               Expanded(
@@ -561,8 +542,9 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 13,
-                    fontWeight:
-                        widget.selected ? FontWeight.w500 : FontWeight.w400,
+                    fontWeight: widget.selected
+                        ? FontWeight.w500
+                        : FontWeight.w400,
                     color: tokens.textPrimary,
                   ),
                 ),
@@ -589,85 +571,51 @@ class PlatformRoundedTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
+    final mobile = HomeIcon.isMobile(context);
+    final osVersion = device.osVersion;
+    final BoxDecoration decoration;
+    if (mobile) {
+      final tokens = FarlinkTokens.of(context);
+      decoration = BoxDecoration(
+        color: active ? tokens.tileBlue : tokens.tileGray,
+        borderRadius: BorderRadius.circular(size * 0.22),
+      );
+    } else {
+      final platform = DevicePlatformIcon.normalizePlatform(
+        device.platform,
+        osVersion: osVersion,
+      );
+      final glyph = HomeIcon.platformGlyph(
+        platform,
+        online: active,
+        size: size,
+      );
+      if (glyph != null) return HomeIcon(glyph, size: size);
+
+      // Match the UU tile behind the Windows 10 panes and unknown-platform monitor.
+      decoration = BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: active
+              ? const [Color(0xFF4992FF), Color(0xFF1E75F6)]
+              : const [Color(0xFFB4B4B9), Color(0xFFA6A6AB)],
+        ),
+        borderRadius: BorderRadius.circular(size * 0.2),
+      );
+    }
     return Container(
       width: size,
       height: size,
-      decoration: BoxDecoration(
-        color: active ? tokens.tileBlue : tokens.tileGray,
-        borderRadius: BorderRadius.circular(size * 0.22),
-      ),
+      decoration: decoration,
       child: Center(
         child: DevicePlatformIcon(
           platform: device.platform,
-          osVersion: device.osVersion,
-          size: size * 0.56,
+          osVersion: osVersion,
+          size: size * (mobile ? 0.56 : 0.68),
           color: const Color(0xFFFFFFFF),
         ),
       ),
     );
   }
-}
-
-class _SmallTileIcon extends StatelessWidget {
-  const _SmallTileIcon({required this.color, required this.icon});
-
-  final Color color;
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 21,
-      height: 21,
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(5),
-      ),
-      child: Icon(icon, size: 12, color: const Color(0xFFFFFFFF)),
-    );
-  }
-}
-
-class _FourDotAllDevicesIcon extends StatelessWidget {
-  const _FourDotAllDevicesIcon({
-    required this.primary,
-    required this.secondary,
-  });
-
-  final Color primary;
-  final Color secondary;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 16,
-      height: 16,
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _dot(primary),
-              _dot(secondary),
-            ],
-          ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              _dot(secondary),
-              _dot(primary),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _dot(Color c) => Container(
-        width: 6.5,
-        height: 6.5,
-        decoration: BoxDecoration(shape: BoxShape.circle, color: c),
-      );
 }

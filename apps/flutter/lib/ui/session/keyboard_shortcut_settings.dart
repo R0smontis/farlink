@@ -7,11 +7,14 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import '../widgets/settings_dropdown.dart';
 import '../widgets/form_dialog.dart';
 
 class KeyboardShortcutSettings extends ConsumerStatefulWidget {
-  const KeyboardShortcutSettings({super.key});
+  const KeyboardShortcutSettings({super.key, this.useHomeIcons = false});
+
+  final bool useHomeIcons;
 
   @override
   ConsumerState<KeyboardShortcutSettings> createState() =>
@@ -65,8 +68,12 @@ class _KeyboardShortcutSettingsState
       farlinkControllerProvider.select((s) => s.macModifierOrder),
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
+    Widget glyph(HomeGlyph icon, {required double size, Color? color, String? label}) =>
+        widget.useHomeIcons
+            ? HomeIcon(icon, size: size, color: color, semanticLabel: label)
+            : Icon(icon.mobileIcon, size: size, color: color, semanticLabel: label);
     Widget group(
-      IconData icon,
+      HomeGlyph icon,
       String title,
       Widget? button,
       List<Widget> rows,
@@ -84,7 +91,7 @@ class _KeyboardShortcutSettingsState
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
               child: Row(
                 children: [
-                  Icon(icon, size: 18, color: tokens.textPrimary),
+                  glyph(icon, size: 18, color: tokens.textPrimary),
                   const SizedBox(width: 14),
                   Expanded(
                     child: Text(
@@ -126,14 +133,14 @@ class _KeyboardShortcutSettingsState
         style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
       ),
     );
-    Widget iconButton(String label, IconData icon, VoidCallback onTap) =>
+    Widget iconButton(String label, HomeGlyph icon, VoidCallback onTap) =>
         ShadButton.ghost(
           key: ValueKey(label),
           width: 30,
           height: 30,
           padding: EdgeInsets.zero,
           onPressed: onTap,
-          child: Icon(icon, size: 16, semanticLabel: label),
+          child: glyph(icon, size: 16, label: label),
         );
     final overridden = SessionShortcut.values.any(
       (a) => current.chord(a) != a.defaultChord,
@@ -162,7 +169,7 @@ class _KeyboardShortcutSettingsState
       spacing: 10,
       children: [
         group(
-          LucideIcons.keyboard,
+          HomeGlyph.keyboard,
           '仅控制端响应的快捷键',
           editable
               ? button(
@@ -189,7 +196,7 @@ class _KeyboardShortcutSettingsState
                   if (editable)
                     iconButton(
                       '移除 ${shortcutLabel(chord, platform)}',
-                      LucideIcons.trash2,
+                      HomeGlyph.delete,
                       () => _save(current, current.removeLocal(chord)),
                     ),
                 ],
@@ -197,7 +204,7 @@ class _KeyboardShortcutSettingsState
           ],
         ),
         group(
-          LucideIcons.command,
+          HomeGlyph.shortcuts,
           '功能快捷键',
           editable ? button('还原默认按键', overridden ? restore : null) : null,
           [
@@ -225,7 +232,7 @@ class _KeyboardShortcutSettingsState
                       const SizedBox(width: 6),
                       iconButton(
                         '编辑${action.label}',
-                        LucideIcons.pencil,
+                        HomeGlyph.edit,
                         () => _edit(current, action),
                       ),
                     ],
@@ -235,7 +242,7 @@ class _KeyboardShortcutSettingsState
         ),
         if (available)
           group(
-            LucideIcons.monitor,
+            HomeGlyph.display,
             '远控 macOS 按键映射',
             button(
               '还原默认按键',
@@ -254,6 +261,7 @@ class _KeyboardShortcutSettingsState
                       ),
                     ),
                     SettingsDropdown(
+                      useHomeIcons: widget.useHomeIcons,
                       items: const ['⌘ Command', '⌥ Option', '⌃ Control'],
                       selectedIndex: order[i],
                       onSelected: (target) {

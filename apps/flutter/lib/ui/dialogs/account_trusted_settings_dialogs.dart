@@ -8,6 +8,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/server_certificate.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'server_certificate_dialog.dart';
 
 /// Account Login / Register / Auto-Mesh Sync Dialog.
@@ -109,6 +110,7 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
 
     if (acct.signedIn) {
       return ShadDialog(
+        closeIcon: const HomeDialogClose(),
         title: Text(acct.username),
         actions: [
           ShadButton.outline(
@@ -279,9 +281,10 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
                                 size: ShadButtonSize.sm,
                                 onPressed: () =>
                                     ctrl.accountRevokeDevice(d.deviceId),
-                                child: Icon(
-                                  LucideIcons.trash2,
-                                  size: 14,
+                                child: HomeIcon(
+                                  HomeGlyph.delete,
+                                  size: 17,
+                                  semanticLabel: '移除账号设备',
                                   color: tokens.danger,
                                 ),
                               ),
@@ -574,6 +577,7 @@ class TrustedDevicesDialog extends ConsumerWidget {
     final list = state.snapshot.trustedDevices;
 
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: const Text('受信任设备'),
       actions: [
         ShadButton(
@@ -766,7 +770,12 @@ class _TrustedDeviceTile extends StatelessWidget {
             ShadButton.ghost(
               size: ShadButtonSize.sm,
               onPressed: onRemove,
-              child: Icon(LucideIcons.trash2, size: 14, color: tokens.danger),
+              child: HomeIcon(
+                HomeGlyph.delete,
+                size: 17,
+                color: tokens.danger,
+                semanticLabel: '移除信任设备',
+              ),
             ),
         ],
       ),

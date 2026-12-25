@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
+import 'home_icon.dart';
 
 class SettingsDropdown extends StatefulWidget {
   const SettingsDropdown({
@@ -11,10 +12,12 @@ class SettingsDropdown extends StatefulWidget {
     required this.selectedIndex,
     required this.onSelected,
     this.width,
+    this.useHomeIcons = true,
   }) : assert(items.length > 0);
 
   final List<String> items;
   final double? width;
+  final bool useHomeIcons;
   final int selectedIndex;
   final ValueChanged<int> onSelected;
 
@@ -219,11 +222,10 @@ class _SettingsDropdownState extends State<SettingsDropdown> {
                         ),
                       ),
                     ),
-                    Icon(
-                      LucideIcons.chevronDown,
-                      size: 14,
-                      color: tokens.textSecondary,
-                    ),
+                    if (widget.useHomeIcons)
+                      HomeIcon(HomeGlyph.down, size: 16, color: tokens.textPrimary)
+                    else
+                      Icon(LucideIcons.chevronDown, size: 14, color: tokens.textSecondary),
                   ],
                 ),
               ),

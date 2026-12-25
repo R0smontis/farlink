@@ -2,11 +2,11 @@ import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
@@ -207,9 +207,9 @@ class _CollapsibleGroupHeader extends StatelessWidget {
               turns: expanded ? 0.25 : 0.0,
               duration: farlinkButtonFeedback,
               curve: Curves.easeOutCubic,
-              child: Icon(
-                LucideIcons.chevronRight,
-                size: 15,
+              child: HomeIcon(
+                HomeGlyph.right,
+                size: 18,
                 color: tokens.textPrimary,
               ),
             ),
@@ -282,7 +282,7 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
             children: [
               PlatformRoundedTile(
                 device: d,
-                size: 36,
+                size: HomeIcon.isMobile(context) ? 36 : 32,
                 active: widget.isLocal ||
                     d.online ||
                     d.connected ||
@@ -333,36 +333,38 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                   child: MouseRegion(
                     cursor: SystemMouseCursors.click,
                     child: Padding(
-                      padding: const EdgeInsets.all(6),
-                      child: Icon(
-                        LucideIcons.slidersHorizontal,
-                        size: 15.5,
-                        color: tokens.textMuted,
+                      padding: const EdgeInsets.all(5),
+                      child: HomeIcon(
+                        HomeGlyph.preferences,
+                        size: 18,
+                        color: tokens.textSecondary,
                         semanticLabel: '偏好设置',
                       ),
                     ),
                   ),
                 ),
               GestureDetector(
+                key: const ValueKey('device-info-button'),
                 onTap: widget.onInfo,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
                   child: Padding(
-                    padding: const EdgeInsets.all(6),
-                    child: Icon(
-                      LucideIcons.info,
-                      size: 16,
-                      color: tokens.textMuted,
+                    padding: const EdgeInsets.all(2),
+                    child: HomeIcon(
+                      HomeGlyph.detail,
+                      size: 24,
+                      color: tokens.textPrimary,
+                      semanticLabel: '设备详情',
                     ),
                   ),
                 ),
               ),
               if (widget.onOpen != null) ...[
                 const SizedBox(width: 8),
-                Icon(
-                  LucideIcons.chevronRight,
-                  size: 16,
-                  color: tokens.textMuted,
+                HomeIcon(
+                  HomeGlyph.arrowRight,
+                  size: 20,
+                  color: tokens.textPrimary,
                 ),
               ],
             ],

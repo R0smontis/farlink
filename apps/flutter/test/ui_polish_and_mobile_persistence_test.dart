@@ -346,7 +346,7 @@ void main() {
     expect(controller.requests, 2);
     expect(find.text('MacBook Pro'), findsOneWidget);
     expect(find.text('11:22:33'), findsOneWidget);
-    expect(find.byIcon(LucideIcons.trash2), findsNothing);
+    expect(find.bySemanticsLabel('移除信任设备'), findsNothing);
     controller.showAccount(false);
     await tester.pumpAndSettle();
     expect(find.text('MacBook Pro'), findsNothing);

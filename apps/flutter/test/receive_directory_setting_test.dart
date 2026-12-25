@@ -16,6 +16,8 @@ const _draft = r'C:\FarlinkFixture\Draft';
 const _other = r'C:\FarlinkFixture\Updated';
 const _unknown = '当前客户端未提供接收目录设置';
 const _default = '默认接收目录';
+const _editLabel = '编辑接收目录';
+const _openLabel = '打开已保存的接收目录';
 
 CoreSnapshot _snapshot(Map<String, dynamic> local) =>
     CoreSnapshot.fromJsonString(jsonEncode({'local': local}));
@@ -92,18 +94,17 @@ Future<void> _mount(
   await tester.pumpAndSettle();
 }
 
-Finder _icon(IconData icon) => find.descendant(
-  of: find.byType(ReceiveDirectorySetting),
-  matching: find.byIcon(icon),
+Finder _button(String label) => find.descendant(
+  of: find.byWidgetPredicate(
+    (widget) => widget is Semantics && widget.properties.label == label,
+  ),
+  matching: find.byType(ShadButton),
 );
 
 Finder _entry() => find.descendant(
   of: find.byType(ReceiveDirectorySetting),
   matching: find.byType(EditableText),
 );
-
-Finder _button(IconData icon) =>
-    find.ancestor(of: _icon(icon), matching: find.byType(ShadButton)).first;
 
 Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.ensureVisible(target);
@@ -112,7 +113,7 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 Future<void> _edit(WidgetTester tester, String path) async {
-  await _tap(tester, _icon(LucideIcons.pencil));
+  await _tap(tester, _button(_editLabel));
   await tester.ensureVisible(_entry());
   await tester.enterText(_entry(), path);
   await tester.pump();
@@ -193,7 +194,7 @@ void main() {
     );
     expect(find.text(_unknown), findsOneWidget);
     expect(
-      tester.widget<ShadButton>(_button(LucideIcons.pencil)).onPressed,
+      tester.widget<ShadButton>(_button(_editLabel)).onPressed,
       isNull,
     );
     fixture.publish(_old);
@@ -202,7 +203,7 @@ void main() {
 
     await _edit(tester, _draft);
     expect(find.text(_old), findsOneWidget);
-    await _tap(tester, _icon(LucideIcons.folder));
+    await _tap(tester, _button(_openLabel));
     expect(opened, [_old]);
     expect(fixture.writes, isEmpty);
     await _tap(tester, find.text('取消'));
@@ -210,7 +211,7 @@ void main() {
 
     fixture.publish(_other);
     await tester.pump();
-    await _tap(tester, _icon(LucideIcons.pencil));
+    await _tap(tester, _button(_editLabel));
     expect(tester.widget<EditableText>(_entry()).controller.text, _other);
     expect(fixture.writes, isEmpty);
   });
@@ -246,7 +247,7 @@ void main() {
       expect(fixture.writes.last, '');
       expect(find.text(_default), findsOneWidget);
       expect(
-        tester.widget<ShadButton>(_button(LucideIcons.folder)).onPressed,
+        tester.widget<ShadButton>(_button(_openLabel)).onPressed,
         isNull,
       );
     },
@@ -269,7 +270,7 @@ void main() {
       },
     );
     await _edit(tester, _draft);
-    await _tap(tester, _icon(LucideIcons.folder));
+    await _tap(tester, _button(_openLabel));
     fixture.publish(_other);
     aboutToOpen.complete();
     await tester.pumpAndSettle();
@@ -312,11 +313,11 @@ void main() {
       } else {
         expect(find.text(_unknown), findsOneWidget);
         expect(
-          tester.widget<ShadButton>(_button(LucideIcons.pencil)).onPressed,
+          tester.widget<ShadButton>(_button(_editLabel)).onPressed,
           isNull,
         );
         expect(
-          tester.widget<ShadButton>(_button(LucideIcons.folder)).onPressed,
+          tester.widget<ShadButton>(_button(_openLabel)).onPressed,
           isNull,
         );
       }

@@ -1,10 +1,10 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'all_devices_page.dart';
 
@@ -75,20 +75,23 @@ class FavoritesPage extends ConsumerWidget {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Container(
-                          width: 68,
-                          height: 68,
-                          decoration: BoxDecoration(
-                            color: tokens.keycapBg,
-                            borderRadius: BorderRadius.circular(18),
+                        if (HomeIcon.isMobile(context)) ...[
+                          Container(
+                            width: 68,
+                            height: 68,
+                            decoration: BoxDecoration(
+                              color: tokens.keycapBg,
+                              borderRadius: BorderRadius.circular(18),
+                            ),
+                            child: HomeIcon(
+                              HomeGlyph.emptyFavorites,
+                              size: 32,
+                              color: tokens.brandBlue,
+                            ),
                           ),
-                          child: Icon(
-                            LucideIcons.packageOpen,
-                            size: 32,
-                            color: tokens.brandBlue,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
+                          const SizedBox(height: 14),
+                        ] else
+                          const HomeIcon(HomeGlyph.emptyFavorites, width: 140, size: 100),
                         Text(
                           '暂无收藏',
                           style: TextStyle(

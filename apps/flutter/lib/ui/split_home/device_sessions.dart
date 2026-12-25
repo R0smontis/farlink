@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 import 'incoming_sessions_button.dart';
 
 class ControlledBadge extends ConsumerWidget {
@@ -41,7 +42,7 @@ class ControlledBadge extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         spacing: 3,
         children: [
-          Icon(LucideIcons.monitor, color: color, size: 12),
+          HomeIcon(HomeGlyph.session, color: color, size: 12),
           Text(
             '$count',
             semanticsLabel: '被控中 $count',
@@ -90,7 +91,7 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
       child: Row(
         spacing: 12,
         children: [
-          Icon(LucideIcons.monitor, color: tokens.textSecondary, size: 16),
+          HomeIcon(HomeGlyph.session, color: tokens.textSecondary, size: 16),
           Expanded(
             flex: 3,
             child: Text(
@@ -192,8 +193,8 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
                     child: Row(
                       spacing: 8,
                       children: [
-                        Icon(
-                          LucideIcons.radio,
+                        HomeIcon(
+                          HomeGlyph.network,
                           size: 16,
                           color: tokens.brandBlue,
                         ),
@@ -208,11 +209,14 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
                             color: tokens.brandBlue,
                           ),
                         ),
-                        Icon(
-                          _expanded
-                              ? LucideIcons.chevronUp
-                              : LucideIcons.chevronDown,
-                          size: 14,
+                        RotatedBox(
+                          quarterTurns: _expanded ? 2 : 0,
+                          child: HomeIcon(
+                            HomeGlyph.down,
+                            size: 14,
+                            color: tokens.brandBlue,
+                            semanticLabel: _expanded ? '收起会话' : '展开会话',
+                          ),
                         ),
                       ],
                     ),

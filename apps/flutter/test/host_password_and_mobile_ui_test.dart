@@ -111,6 +111,8 @@ void main() {
       expect(find.text('配置服务器'), findsOneWidget);
       expect(find.text('192.168.1.55:52888'), findsOneWidget);
       expect(find.text('LanPass99'), findsOneWidget);
+      expect(find.bySemanticsLabel('复制设备 ID'), findsNothing);
+      expect(find.bySemanticsLabel('复制局域网直连密码'), findsOneWidget);
 
       await tester.tap(find.text('配置服务器'));
       await tester.pumpAndSettle();
@@ -163,13 +165,23 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.bySemanticsLabel('复制设备 ID'), findsOneWidget);
       expect(find.text('HostPw42'), findsOneWidget);
-      await tester.tap(find.byIcon(LucideIcons.eye).first);
+      await tester.tap(find.bySemanticsLabel('隐藏密码'));
       await tester.pumpAndSettle();
       expect(find.text('HostPw42'), findsNothing);
       expect(find.text('••••••••'), findsOneWidget);
+      expect(find.text('LanPw42'), findsOneWidget);
 
-      await tester.tap(find.byIcon(LucideIcons.refreshCw).first);
+      await tester.tap(find.bySemanticsLabel('显示密码'));
+      await tester.pumpAndSettle();
+      expect(find.text('HostPw42'), findsOneWidget);
+
+      await tester.tap(find.bySemanticsLabel('刷新局域网直连密码'));
+      await tester.pumpAndSettle();
+      expect(ctrl.commands.last, {'op': 'refresh_lan_password'});
+
+      await tester.tap(find.bySemanticsLabel('随机刷新访问密码'));
       await tester.pumpAndSettle();
       expect(ctrl.commands.last, {'op': 'refresh_host_password'});
 

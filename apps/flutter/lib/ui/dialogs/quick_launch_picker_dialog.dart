@@ -8,6 +8,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 /// UU-Remote-style installed application picker for Quick Launch:
 /// - Displays discovered apps from the remote host (Start Menu + Desktop on
@@ -181,8 +182,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                             placeholder: const Text('搜索已安装应用'),
                             leading: Padding(
                               padding: const EdgeInsets.only(left: 4),
-                              child: Icon(
-                                LucideIcons.search,
+                              child: HomeIcon(
+                                HomeGlyph.search,
                                 size: 14,
                                 color: tokens.textMuted,
                               ),
@@ -196,8 +197,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                             placeholder: const Text('搜索'),
                             leading: Padding(
                               padding: const EdgeInsets.only(left: 4),
-                              child: Icon(
-                                LucideIcons.search,
+                              child: HomeIcon(
+                                HomeGlyph.search,
                                 size: 14,
                                 color: tokens.textMuted,
                               ),
@@ -232,8 +233,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(
-                          LucideIcons.refreshCw,
+                        HomeIcon(
+                          HomeGlyph.refresh,
                           size: 13,
                           color: tokens.textSecondary,
                         ),
@@ -297,8 +298,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            LucideIcons.loaderCircle,
+                          HomeIcon(
+                            HomeGlyph.loading,
                             size: 26,
                             color: tokens.brandBlue,
                           ),
@@ -320,11 +321,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(
-                              LucideIcons.appWindow,
-                              size: 30,
-                              color: tokens.textMuted,
-                            ),
+                            const HomeIcon(HomeGlyph.defaultApp, size: 30),
                             const SizedBox(height: 10),
                             Text(
                               _loadError.isNotEmpty
@@ -359,6 +356,10 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                         final selected =
                             alreadyAdded || _selectedIndices.contains(idx);
                         final bytes = _iconBytes(app);
+                        const fallbackIcon = HomeIcon(
+                          HomeGlyph.defaultApp,
+                          size: 36,
+                        );
                         return GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: alreadyAdded
@@ -410,8 +411,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                     ),
                                   ),
                                   child: selected
-                                      ? const Icon(
-                                          LucideIcons.check,
+                                      ? const HomeIcon(
+                                          HomeGlyph.check,
                                           size: 12,
                                           color: Color(0xFFFFFFFF),
                                         )
@@ -429,9 +430,9 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                           filterQuality: FilterQuality.medium,
                                           gaplessPlayback: true,
                                           errorBuilder: (_, _, _) =>
-                                              _FallbackAppIcon(tokens: tokens),
+                                              fallbackIcon,
                                         )
-                                      : _FallbackAppIcon(tokens: tokens),
+                                      : fallbackIcon,
                                 ),
                                 const SizedBox(width: 12),
                                 Expanded(
@@ -505,31 +506,9 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
         );
     if (widget.embedded) return body;
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
       child: SizedBox(width: 520, height: 540, child: body),
-    );
-  }
-}
-
-class _FallbackAppIcon extends StatelessWidget {
-  const _FallbackAppIcon({required this.tokens});
-
-  final FarlinkTokens tokens;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 36,
-      height: 36,
-      decoration: BoxDecoration(
-        color: tokens.softButtonBg,
-        borderRadius: farlinkFieldRadius,
-      ),
-      child: Icon(
-        LucideIcons.appWindow,
-        size: 18,
-        color: tokens.brandBlue,
-      ),
     );
   }
 }

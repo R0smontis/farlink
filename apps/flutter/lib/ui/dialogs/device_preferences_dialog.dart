@@ -6,6 +6,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/route_preferences.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/home_icon.dart';
 
 /// 设备偏好设置编辑弹窗（预设连接方式：自动 / 直连 / 打洞 / 中继，及默认画质与帧率）。
 class DevicePreferencesDialog extends ConsumerStatefulWidget {
@@ -101,6 +102,7 @@ class _DevicePreferencesDialogState
         : widget.device.id;
 
     return ShadDialog(
+      closeIcon: const HomeDialogClose(),
       title: Text('设备偏好设置 · $name'),
       description: const Text('配置此设备的默认连接方式及预设画质参数。'),
       actions: [
