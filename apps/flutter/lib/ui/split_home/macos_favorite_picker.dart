@@ -167,7 +167,11 @@ class _MacFavoritePickerState extends State<MacFavoritePicker> {
               ),
               child: Align(
                 alignment: Alignment.centerRight,
-                child: MacDialogButton('完成', () => Navigator.of(context).pop()),
+                child: MacDialogButton(
+                  '完成',
+                  () => Navigator.of(context).pop(),
+                  primary: true,
+                ),
               ),
             ),
           ],
