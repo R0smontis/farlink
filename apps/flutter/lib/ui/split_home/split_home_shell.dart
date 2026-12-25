@@ -33,6 +33,7 @@ import 'favorites_page.dart';
 import 'macos_favorite_picker.dart';
 import 'mobile_home_shell.dart';
 import 'remote_assist_page.dart';
+import 'partner_target.dart';
 import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 import 'workspace_header.dart';
@@ -129,6 +130,57 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     await showShadDialog<bool>(
       context: context,
       builder: (_) => DevicePreferencesDialog(device: device),
+    );
+  }
+
+  Future<void> _openPartner(String input, {bool retryLan = false}) async {
+    if (defaultTargetPlatform != TargetPlatform.macOS) {
+      return retryLan ? _openLanConnect() : _openQuickConnect(input);
+    }
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final PartnerTarget target;
+    try {
+      target = parsePartnerTarget(input);
+    } on FormatException catch (error) {
+      ctrl.emitToast(error.message, isError: true);
+      return;
+    }
+    final port = target.port;
+    final host = target.address;
+    if (port == null) {
+      if (retryLan) return _openLanConnect();
+      return _openQuickConnect(host);
+    }
+
+    // Only reuse the existing LAN authentication flow for an exact, discovered
+    // endpoint. An address typed by the user does not establish device trust.
+    if (!retryLan) {
+      for (final device in ref.read(farlinkControllerProvider).snapshot.devices) {
+        if (!device.lan || device.lanAddress != host || device.lanPort != port) {
+          continue;
+        }
+        final route = ctrl.connectionPreference(device);
+        if (route.address == host && route.port == port) {
+          return _connectDevice(device);
+        }
+      }
+    }
+    final credentials = await showShadDialog<
+        ({String password, bool remember, bool viewOnly})>(
+      context: context,
+      barrierColor: formBackdrop,
+      builder: (_) => ConnectPasswordDialog(
+        targetLabel: host.contains(':') ? '[$host]:$port' : '$host:$port',
+        initialViewOnly: false,
+      ),
+    );
+    if (!mounted || credentials == null) return;
+    await ctrl.connectLan(
+      address: host,
+      port: port,
+      password: credentials.password,
+      rememberPassword: credentials.remember,
+      viewOnly: credentials.viewOnly,
     );
   }
 
@@ -1344,7 +1396,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             ref.read(farlinkControllerProvider.notifier).clearError();
             Navigator.of(ctx).pop();
             if (error.isLan) {
-              _openLanConnect();
+              _openPartner(error.targetId, retryLan: true);
             } else {
               _openQuickConnect(error.targetId, forcePasswordPrompt: true);
             }
@@ -1418,7 +1470,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           Expanded(
             child: MobileHomeShell(
               onConnectDevice: _connectDevice,
-              onConnectPartner: (id) => _openQuickConnect(id),
+              onConnectPartner: _openPartner,
               onOpenLanConnect: _openLanConnect,
               onOpenAccount: _openAccountDialog,
               onFileTransfer: (d) => _connectTool(d, SessionToolIntent.files),
@@ -1476,7 +1528,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           );
         } else {
           body = RemoteAssistPage(
-            onConnectPartner: (id) => _openQuickConnect(id),
+            onConnectPartner: _openPartner,
             onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
             onOpenLanConnect: _openLanConnect,
             onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
@@ -1490,7 +1542,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         );
       case HomeSection.remoteAssist:
         body = RemoteAssistPage(
-          onConnectPartner: (id) => _openQuickConnect(id),
+          onConnectPartner: _openPartner,
           onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
           onOpenLanConnect: _openLanConnect,
           onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),

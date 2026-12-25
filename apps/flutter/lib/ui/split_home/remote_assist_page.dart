@@ -14,7 +14,7 @@ import '../widgets/home_icon.dart';
 /// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
 ///   `复制并分享` soft button + live LAN direct host endpoint & password block.
 /// - Lower card `远控伙伴设备`: subtitle + rounded ID input with history chevron +
-///   `连接` + `IP 直连` + recent quick-pick chips.
+///   a unified Mac target field or separate direct-connect action, and recent devices.
 class RemoteAssistPage extends ConsumerStatefulWidget {
   const RemoteAssistPage({
     super.key,
@@ -178,6 +178,14 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
           ModalRoute.isCurrentOf(context) == true &&
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
     );
+    void submit(String input) {
+      final target = defaultTargetPlatform == TargetPlatform.macOS &&
+              input.contains(RegExp(r'[:.：]'))
+          ? input.trim()
+          : input.replaceAll(' ', '').trim();
+      if (target.isNotEmpty) widget.onConnectPartner(target);
+    }
+
     final canConnect = _partnerCtrl.text.replaceAll(' ', '').trim().isNotEmpty;
     final recentIds = state.snapshot.devices
         .where((d) => !d.lan && d.id.isNotEmpty)
@@ -672,7 +680,8 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                     Text('远控伙伴设备', style: titleStyle),
                     SizedBox(height: mac ? 4 : 6),
                     Text(
-                      '通过其他设备的【设备 ID】及【访问密码】启动远程控制',
+                      mac ? '输入设备 ID 或 IP 地址。直连默认使用 52888 端口，也可输入 IP:端口。'
+                          : '通过其他设备的【设备 ID】及【访问密码】启动远程控制',
                       style: TextStyle(
                         fontSize: mac ? 12 : 12.5,
                         height: mac ? 1.4 : null,
@@ -689,7 +698,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                       color: rule,
                     ),
                     Text(
-                      '伙伴的设备 ID',
+                      mac ? '伙伴的设备 ID 或 IP 地址' : '伙伴的设备 ID',
                       style: TextStyle(
                         fontSize: mac ? 12 : 12.5,
                         height: mac ? 1.4 : null,
@@ -700,7 +709,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                     _partnerControls(
                       mac: mac,
                       input: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: mac ? 180 : 260),
+                        constraints: BoxConstraints(maxWidth: 260),
                         child: ShadPopover(
                           controller: _historyPopoverCtrl,
                           anchor: const ShadAnchorAuto(offset: Offset(0, 6)),
@@ -769,7 +778,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           },
                           child: ShadInput(
                             controller: _partnerCtrl,
-                            placeholder: const Text('请输入设备 ID'),
+                            placeholder: Text(mac ? '请输入设备 ID 或 IP 地址' : '请输入设备 ID'),
                             style: mac ? const TextStyle(fontSize: 13) : null,
                             placeholderStyle: mac
                                 ? TextStyle(
@@ -784,12 +793,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 ? _macInputDecoration(tokens)
                                 : null,
                             onChanged: (_) => setState(() {}),
-                            onSubmitted: (v) {
-                              final id = v.replaceAll(' ', '').trim();
-                              if (id.isNotEmpty) {
-                                widget.onConnectPartner(id);
-                              }
-                            },
+                            onSubmitted: submit,
                             trailing: GestureDetector(
                               behavior: mac ? HitTestBehavior.opaque : null,
                               onTap: _historyPopoverCtrl.toggle,
@@ -822,9 +826,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                       connect: GestureDetector(
                         behavior: mac ? HitTestBehavior.opaque : null,
                         onTap: canConnect
-                            ? () => widget.onConnectPartner(
-                                _partnerCtrl.text.replaceAll(' ', '').trim(),
-                              )
+                            ? () => submit(_partnerCtrl.text)
                             : null,
                         child: MouseRegion(
                           cursor: canConnect
@@ -1124,11 +1126,7 @@ Widget _partnerControls({
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
       input,
-      Wrap(
-        spacing: 10,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [connect, direct],
-      ),
+      connect,
     ],
   );
 }
