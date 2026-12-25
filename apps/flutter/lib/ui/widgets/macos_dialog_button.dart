@@ -95,7 +95,7 @@ class _MacDialogButtonState extends State<MacDialogButton> {
             style: TextStyle(
               fontSize: 13,
               height: 1.3,
-              fontWeight: FontWeight.w500,
+              fontWeight: FontWeight.w400,
               color: enabled ? text : tokens.textSecondary,
             ),
           ),

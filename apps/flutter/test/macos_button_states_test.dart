@@ -33,6 +33,10 @@ void main() {
           Color color() =>
               (tester.widget<Container>(face).decoration! as BoxDecoration)
                   .color!;
+          expect(
+            tester.widget<Text>(find.text('保存更改')).style?.fontWeight,
+            FontWeight.w400,
+          );
           final normal = color();
           final rect = tester.getRect(face);
           expect(rect.size, const Size(72, 24));
