@@ -4541,7 +4541,7 @@ class _SessionTopBar extends StatelessWidget {
     final tab = Container(
       height: height - 3,
       width: owned ? math.max(width, compact ? 68.0 : 104.0) : width,
-      padding: EdgeInsets.only(left: compact ? 7 : mac ? 9 : 15, right: compact ? 6 : 11),
+      padding: EdgeInsets.only(left: compact ? 7 : 15, right: compact ? 6 : 11),
       color: active && !mac ? tokens.workspaceBg : null,
       child: Row(
         children: [
@@ -4584,11 +4584,9 @@ class _SessionTopBar extends StatelessWidget {
           children: [
             Positioned.fill(
               top: (height - 31).clamp(0.0, 3.0),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: tokens.workspaceBg,
-                  borderRadius: const BorderRadius.vertical(top: Radius.circular(10)),
-                ),
+              child: ClipPath(
+                clipper: const _DisplayTabClipper(),
+                child: ColoredBox(color: tokens.workspaceBg),
               ),
             ),
             tab,
