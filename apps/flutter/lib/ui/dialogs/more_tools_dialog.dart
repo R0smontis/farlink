@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -5,9 +7,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 
-/// More Tools sheet faithfully matching `09-more-tools.png`:
-/// Spacious rows with icon + title + right chevron, disabled state for
-/// unavailable actions, and bottom footer action.
+/// Device tools available for the selected device.
 class MoreToolsDialog extends StatelessWidget {
   const MoreToolsDialog({
     super.key,
@@ -30,6 +30,7 @@ class MoreToolsDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isMacOS = defaultTargetPlatform == TargetPlatform.macOS;
     final canWake = canWakeOverride ?? device.wakeMac.isNotEmpty;
     final isOnline =
         device.online ||
@@ -37,21 +38,50 @@ class MoreToolsDialog extends StatelessWidget {
         (device.lan && !device.presenceKnown);
 
     return ShadDialog(
+      constraints: isMacOS ? const BoxConstraints(maxWidth: 540) : null,
+      padding: isMacOS ? EdgeInsets.zero : null,
+      gap: isMacOS ? 0 : null,
+      radius: isMacOS ? BorderRadius.circular(16) : null,
+      removeBorderRadiusWhenTiny: isMacOS ? false : null,
+      border: isMacOS ? const Border() : null,
+      backgroundColor: isMacOS ? FarlinkTokens.of(context).workspaceBg : null,
       closeIcon: const HomeDialogClose(),
-      title: const Text('更多工具'),
+      titleTextAlign: isMacOS ? TextAlign.start : null,
+      titlePinned: isMacOS ? true : null,
+      title: isMacOS
+          ? const Padding(
+              padding: EdgeInsets.fromLTRB(18, 25, 44, 35),
+              child: Text(
+                '更多工具',
+                style: TextStyle(
+                  fontSize: 19,
+                  height: 26 / 19,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            )
+          : const Text('更多工具'),
+      actionsAxis: isMacOS ? Axis.vertical : null,
+      expandActionsWhenTiny: isMacOS ? false : null,
       actions: [
-        ShadButton.outline(
-          size: ShadButtonSize.sm,
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('关闭'),
-        ),
+        if (isMacOS)
+          _macFooter(context)
+        else
+          ShadButton.outline(
+            size: ShadButtonSize.sm,
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
       ],
       child: SizedBox(
-        width: 380,
+        width: isMacOS ? 540 : 380,
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+          padding: isMacOS
+              ? const EdgeInsets.fromLTRB(20, 0, 20, 26)
+              : const EdgeInsets.symmetric(vertical: 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            spacing: isMacOS ? 9 : 0,
             children: [
               _MoreToolRow(
                 icon: HomeGlyph.moreFileTransfer,
@@ -80,7 +110,7 @@ class MoreToolsDialog extends StatelessWidget {
                   onPortForward();
                 },
               ),
-              const SizedBox(height: 6),
+              if (!isMacOS) const SizedBox(height: 6),
               _MoreToolRow(
                 icon: HomeGlyph.moreWake,
                 label: '远程开机',
@@ -101,6 +131,41 @@ class MoreToolsDialog extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _macFooter(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final isDark = ShadTheme.of(context).brightness == Brightness.dark;
+    return Container(
+      alignment: Alignment.centerRight,
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 15),
+      decoration: BoxDecoration(
+        border: Border(
+          top: BorderSide(
+            color: isDark ? tokens.border : const Color(0xFFF0F0F0),
+          ),
+        ),
+      ),
+      child: ShadButton.ghost(
+        // Let the label grow, keeping a 36 pt hit area for the 24 pt fill.
+        height: 0,
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        foregroundColor: tokens.textPrimary,
+        hoverForegroundColor: tokens.textPrimary,
+        hoverBackgroundColor: tokens.textPrimary.withValues(alpha: .06),
+        onPressed: () => Navigator.of(context).pop(),
+        child: Container(
+          alignment: Alignment.center,
+          constraints: const BoxConstraints(minWidth: 80, minHeight: 24),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0x18FFFFFF) : const Color(0x13000000),
+            borderRadius: farlinkPanelRadius,
+          ),
+          child: const Text('关闭', style: TextStyle(fontSize: 13, height: 1.4)),
         ),
       ),
     );
@@ -129,14 +194,29 @@ class _MoreToolRowState extends State<_MoreToolRow> {
 
   @override
   Widget build(BuildContext context) {
+    final isMacOS = defaultTargetPlatform == TargetPlatform.macOS;
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
-    final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
-    final bg = widget.enabled && _hovered ? tokens.softButtonHoverBg : baseBg;
+    final muted = isMacOS && !isDark
+        ? const Color(0xFF95989D)
+        : tokens.textMuted;
+    final fg = widget.enabled ? tokens.textPrimary : muted;
+    final hovered = widget.enabled && _hovered;
+    final Color bg;
+    if (isMacOS && !isDark) {
+      final inToolbar =
+          widget.icon == HomeGlyph.moreFileTransfer ||
+          widget.icon == HomeGlyph.moreWake;
+      final fill = inToolbar ? const Color(0xFFE7EAF0) : const Color(0xFFFAFAFA);
+      bg = hovered ? Color.alphaBlend(const Color(0x0D000000), fill) : fill;
+    } else {
+      final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
+      bg = hovered ? tokens.softButtonHoverBg : baseBg;
+    }
+    final iconSize = isMacOS ? 32.0 : 24.0;
 
     return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: isMacOS ? EdgeInsets.zero : const EdgeInsets.only(bottom: 8),
       child: MouseRegion(
         cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
         onEnter: widget.enabled ? (_) => setState(() => _hovered = true) : null,
@@ -146,30 +226,42 @@ class _MoreToolRowState extends State<_MoreToolRow> {
         child: GestureDetector(
           onTap: widget.enabled ? widget.onTap : null,
           child: Container(
-            height: 48,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
+            height: isMacOS ? null : 48,
+            constraints: isMacOS ? const BoxConstraints(minHeight: 60) : null,
+            padding: isMacOS
+                ? const EdgeInsets.fromLTRB(19, 8, 18, 8)
+                : const EdgeInsets.symmetric(horizontal: 14),
             decoration: BoxDecoration(
               color: bg,
-              borderRadius: farlinkButtonRadius,
+              borderRadius: isMacOS
+                  ? BorderRadius.circular(5)
+                  : farlinkButtonRadius,
+              border: isMacOS
+                  ? Border.all(
+                      color: isDark ? tokens.border : const Color(0x0D000000),
+                    )
+                  : null,
             ),
             child: Row(
               children: [
                 SizedBox.square(
-                  dimension: 24,
+                  dimension: iconSize,
                   child: Center(
                     child: HomeIcon(
                       widget.icon,
-                      size: widget.icon == HomeGlyph.copy ? 18 : 24,
+                      size: widget.icon == HomeGlyph.copy
+                          ? iconSize * .75
+                          : iconSize,
                       color: fg,
                     ),
                   ),
                 ),
-                const SizedBox(width: 12),
+                SizedBox(width: isMacOS ? 16 : 12),
                 Expanded(
                   child: Text(
                     widget.label,
                     style: TextStyle(
-                      fontSize: 13.5,
+                      fontSize: isMacOS ? 15 : 13.5,
                       fontWeight: FontWeight.w500,
                       color: fg,
                     ),
@@ -177,8 +269,12 @@ class _MoreToolRowState extends State<_MoreToolRow> {
                 ),
                 HomeIcon(
                   HomeGlyph.right,
-                  size: 15,
-                  color: tokens.textMuted,
+                  size: isMacOS ? 16 : 15,
+                  color: isMacOS
+                      ? tokens.textPrimary.withValues(
+                          alpha: widget.enabled ? .38 : .19,
+                        )
+                      : tokens.textMuted,
                 ),
               ],
             ),
