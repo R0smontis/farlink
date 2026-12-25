@@ -329,7 +329,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   child: Opacity(
                     opacity: widget.isOnline
                         ? (_hovered ? 0.92 : 0.98)
-                        : (_macPreview ? 0.85 : 0.45),
+                        : (_macPreview ? 0.92 : 0.45),
                     child: Image.file(
                       thumbFile,
                       key: ValueKey(
@@ -357,7 +357,9 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                           ],
                         )
                       : null,
-                  color: widget.isOnline ? null : const Color(0x44000000),
+                  color: widget.isOnline || (_macPreview && hasThumb)
+                      ? null
+                      : const Color(0x44000000),
                 ),
               ),
               if (endpointText.isNotEmpty)
@@ -438,7 +440,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     ),
                   ),
                 )
-              else
+              else if (!_macPreview || widget.onWake != null)
                 Center(
                   child: AnimatedContainer(
                     duration: farlinkButtonFeedback,
