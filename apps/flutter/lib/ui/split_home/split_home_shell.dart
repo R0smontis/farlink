@@ -27,6 +27,7 @@ import '../widgets/mobile_page_route.dart';
 import 'all_devices_page.dart';
 import 'device_home_page.dart';
 import 'favorites_page.dart';
+import 'macos_favorite_picker.dart';
 import 'mobile_home_shell.dart';
 import 'remote_assist_page.dart';
 import 'settings_page.dart';
@@ -1174,6 +1175,23 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                   ),
               ],
             );
+          },
+        ),
+      );
+      return;
+    }
+    if (MacFavoritePicker.enabled) {
+      showShadDialog<void>(
+        context: context,
+        barrierColor: ShadTheme.of(context).brightness == Brightness.dark
+            ? const Color(0x66000000)
+            : const Color(0x33000000),
+        builder: (ctx) => MacFavoritePicker(
+          candidates: candidates,
+          favorites: state.favoriteDeviceIds,
+          onToggle: (id) {
+            ctrl.toggleFavorite(id);
+            Navigator.of(ctx).pop();
           },
         ),
       );
