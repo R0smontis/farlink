@@ -1,0 +1,265 @@
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/main.dart';
+import 'package:farlink_app/theme/farlink_theme.dart';
+import 'package:farlink_app/ui/dialogs/macos_device_info_dialog.dart';
+import 'package:farlink_app/ui/split_home/all_devices_page.dart';
+import 'package:farlink_app/ui/split_home/device_home_page.dart';
+import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
+import 'package:farlink_app/ui/split_home/workspace_header.dart';
+import 'package:farlink_app/ui/widgets/home_icon.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _ReviewController extends FarlinkController {
+  _ReviewController(FarlinkThemeMode mode) : super(autoStartCore: false) {
+    state = FarlinkAppState(
+      themeMode: mode,
+      selectedDeviceId: 'pc',
+      snapshot: CoreSnapshot(
+        coreLoaded: true,
+        local: LocalDeviceState(
+          deviceId: 'self',
+          platform: defaultTargetPlatform.name.toLowerCase(),
+        ),
+        devices: const [
+          DeviceEntry(
+            id: 'pc',
+            displayName: 'Workstation',
+            platform: 'windows',
+            online: true,
+            presenceKnown: true,
+            deviceInfoJson:
+                '{"os_version":"Windows 11","cpu":"CPU model",'
+                '"memory_gb":48,"gpu":"GPU A | USB virtual display | GPU B"}',
+          ),
+          DeviceEntry(id: 'phone', displayName: 'Phone', platform: 'ios'),
+        ],
+      ),
+      quickLaunchByDevice: {
+        'pc': [
+          for (var i = 0; i < 5; i++)
+            QuickLaunchItem(id: 'app-$i', title: 'App $i', command: ''),
+        ],
+      },
+    );
+  }
+}
+
+Future<void> _open(
+  WidgetTester tester, [
+  FarlinkThemeMode mode = FarlinkThemeMode.light,
+]) async {
+  addTearDown(tester.view.reset);
+  tester.view.devicePixelRatio = 2;
+  tester.view.physicalSize = const Size(1840, 1360);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        farlinkControllerProvider.overrideWith((_) => _ReviewController(mode)),
+      ],
+      child: const FarlinkApp(),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Finder _inside(Type region, Finder target) =>
+    find.descendant(of: find.byType(region), matching: target);
+
+Finder _title(String text) => _inside(WorkspaceHeader, find.text(text));
+Finder _app(int i) => find.byKey(ValueKey('app-$i'));
+Finder _previewPart(Type type) => _inside(
+  DeviceHomePage,
+  find.ancestor(of: find.text('进入桌面'), matching: find.byType(type)),
+);
+
+Future<void> _tap(WidgetTester tester, Finder target) async {
+  await tester.tap(target);
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  const mac = TargetPlatformVariant({TargetPlatform.macOS});
+
+  for (final mode in [FarlinkThemeMode.light, FarlinkThemeMode.dark]) {
+    testWidgets('sidebar and workspace titles in ${mode.name} mode', (
+      tester,
+    ) async {
+      await _open(tester, mode);
+      final dark = mode == FarlinkThemeMode.dark;
+      final tokens = dark ? FarlinkTokens.dark : FarlinkTokens.light;
+      expect(tester.getSize(find.byType(SplitHomeSidebar)).width, 240);
+      expect(tester.getSize(find.byType(WorkspaceHeader)).height, 52);
+      final device = tester.widget<Text>(_title('Workstation'));
+      expect(device.style?.fontSize, 15);
+      expect(device.style?.color, tokens.textPrimary);
+      expect(device.maxLines, 1);
+      expect(device.overflow, TextOverflow.ellipsis);
+      expect(_title('在线'), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.text('快速启动')).style?.color,
+        tokens.textPrimary,
+      );
+
+      await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+      final title = tester.widget<Text>(_title('全部设备'));
+      expect(title.style?.fontSize, 15);
+      expect(title.style?.color, tokens.textPrimary);
+      final group = tester.widget<Text>(
+        _inside(AllDevicesPage, find.text('电脑')),
+      );
+      expect(
+        group.style?.color,
+        dark ? tokens.textPrimary : const Color(0xFF1A1A1A),
+      );
+    }, variant: mac);
+  }
+
+  testWidgets('desktop preview and toolbar share a centered card', (
+    tester,
+  ) async {
+    await _open(tester);
+    final preview = tester.getRect(_previewPart(Stack));
+    final card = tester.getRect(_previewPart(ClipRRect));
+    expect(preview.size, const Size(600, 240));
+    expect(preview.center.dx, tester.getCenter(find.byType(DeviceHomePage)).dx);
+    expect(card.bottom - preview.bottom, 52);
+    expect(
+      tester.getCenter(find.text('文件传输')).dy,
+      inExclusiveRange(preview.bottom, card.bottom),
+    );
+  }, variant: mac);
+
+  testWidgets('five launch tiles span the row at regular and uneven widths', (
+    tester,
+  ) async {
+    await _open(tester);
+    final icon = find.descendant(of: _app(0), matching: find.byType(HomeIcon));
+    expect(tester.getSize(icon), const Size.square(48));
+    // At 2x, an odd physical width also exercises fractional logical pixels.
+    for (final width in [1840.0, 1874.0, 1827.0]) {
+      tester.view.physicalSize = Size(width, 1360);
+      await tester.pumpAndSettle();
+      final bounds = tester.getRect(_previewPart(ClipRRect));
+      final first = tester.getRect(_app(0));
+      expect(first.width, 84);
+      for (var i = 0; i < 5; i++) {
+        final tile = tester.getRect(_app(i));
+        expect(
+          tile.top,
+          closeTo(first.top, 0.01),
+          reason: 'tile $i at $width px',
+        );
+        expect(
+          tile.left,
+          closeTo(bounds.left + i * (bounds.width - first.width) / 4, 0.01),
+        );
+      }
+      final add = tester.getCenter(find.text('添加'));
+      expect(add.dy, greaterThan(first.bottom));
+      expect(add.dx, closeTo(first.center.dx, 0.01));
+    }
+  }, variant: mac);
+
+  testWidgets('All Devices groups collapse and reopen independently', (
+    tester,
+  ) async {
+    await _open(tester);
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+    Finder row(String name) => _inside(AllDevicesPage, find.text(name));
+    final local = tester.getRect(find.widgetWithText(AllDevicesCardRow, '本机'));
+    final pc = tester.getRect(
+      find.widgetWithText(AllDevicesCardRow, 'Workstation'),
+    );
+    expect(local.size, const Size(600, 56));
+    expect(pc.top - local.bottom, 8);
+    await _tap(tester, row('电脑'));
+    expect(row('本机'), findsNothing);
+    expect(row('Workstation'), findsNothing);
+    expect(row('Phone'), findsOneWidget);
+    await _tap(tester, row('手机/平板'));
+    expect(find.byType(AllDevicesCardRow), findsNothing);
+    await _tap(tester, row('电脑'));
+    expect(row('Workstation'), findsOneWidget);
+    expect(row('Phone'), findsNothing);
+    await _tap(tester, row('手机/平板'));
+    expect(row('Phone'), findsOneWidget);
+    expect(find.byType(AllDevicesCardRow), findsNWidgets(3));
+  }, variant: mac);
+
+  testWidgets(
+    'Local details are read-only and remote details preserve actions',
+    (tester) async {
+      await _open(tester, FarlinkThemeMode.dark);
+      await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+      final details = find.byKey(const ValueKey('device-info-button'));
+      await _tap(tester, details.first);
+      expect(find.byType(MacDeviceInfoDialog), findsOneWidget);
+      expect(find.text('修改备注'), findsNothing);
+      expect(find.text('删除设备'), findsNothing);
+      await _tap(tester, find.text('完成'));
+      await _tap(tester, details.at(1));
+      expect(find.text('CPU model'), findsOneWidget);
+      expect(find.text('48 GB'), findsOneWidget);
+      expect(find.textContaining('USB virtual display'), findsOneWidget);
+      expect(find.text('删除设备').hitTestable(), findsOneWidget);
+      await _tap(tester, find.text('修改备注'));
+      final editable = tester.widget<EditableText>(find.byType(EditableText));
+      expect(
+        editable.controller.selection.textInside(editable.controller.text),
+        'Workstation',
+      );
+      await tester.enterText(find.byType(EditableText), '新名称');
+      await tester.pump();
+      expect(find.text('3 个字符'), findsOneWidget);
+      await _tap(tester, find.text('取消'));
+      expect(_inside(AllDevicesPage, find.text('Workstation')), findsOneWidget);
+      await _tap(tester, details.last);
+      expect(find.text('处理器'), findsNothing);
+      expect(find.text('设备 ID'), findsOneWidget);
+      await _tap(tester, find.text('完成'));
+    },
+    variant: mac,
+  );
+
+  testWidgets(
+    'Favorites can filter by identifier and toggle the chosen device',
+    (tester) async {
+      await _open(tester);
+      await _tap(tester, _inside(SplitHomeSidebar, find.text('收藏设备')));
+      await _tap(tester, find.text('添加收藏设备'));
+      await tester.enterText(find.byType(EditableText), 'unknown');
+      await tester.pumpAndSettle();
+      expect(find.text('未找到匹配的设备'), findsOneWidget);
+      await tester.enterText(find.byType(EditableText), 'PC');
+      await tester.pumpAndSettle();
+      await _tap(tester, find.text('收藏'));
+      expect(
+        find.widgetWithText(AllDevicesCardRow, 'Workstation'),
+        findsOneWidget,
+      );
+      await _tap(tester, find.text('添加收藏设备'));
+      await _tap(tester, find.text('取消收藏'));
+      expect(find.text('暂无收藏'), findsOneWidget);
+    },
+    variant: mac,
+  );
+
+  testWidgets('Windows retains its desktop layout', (tester) async {
+    await _open(tester);
+    expect(tester.getSize(find.byType(SplitHomeSidebar)).width, 224);
+    expect(tester.getSize(find.byType(WorkspaceHeader)).height, 54);
+    expect(tester.widget<Text>(_title('Workstation')).style?.fontSize, 16);
+    expect(tester.getSize(_previewPart(Stack)), const Size(620, 268));
+    expect(tester.getSize(_app(0)).width, 104);
+    expect(tester.getCenter(_app(1)).dx - tester.getCenter(_app(0)).dx, 126);
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+    expect(
+      tester.getSize(find.widgetWithText(AllDevicesCardRow, '本机')),
+      const Size(620, 62),
+    );
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+}
