@@ -205,15 +205,6 @@ class _MacToolPanelState extends State<_MacToolPanel> {
                     ),
                   ),
                 ),
-                if (!editing && widget.onSave != null)
-                  ShadButton.ghost(
-                    size: ShadButtonSize.sm,
-                    onPressed: () => setState(() => _draft = [..._order]),
-                    child: Text(
-                      '调整顺序',
-                      style: TextStyle(color: tokens.brandBlue),
-                    ),
-                  ),
               ],
             ),
           ),
@@ -292,6 +283,14 @@ class _MacToolPanelState extends State<_MacToolPanel> {
             ),
             child: Row(
               children: [
+                if (!editing && widget.onSave != null) ...[
+                  MacDialogButton(
+                    '调整顺序',
+                    () => setState(() => _draft = [..._order]),
+                    minWidth: 80,
+                  ),
+                  const SizedBox(width: 12),
+                ],
                 Expanded(
                   child: Text(
                     editing ? '前四项显示在主页' : '灰色背景表示已在主页显示',
@@ -309,7 +308,11 @@ class _MacToolPanelState extends State<_MacToolPanel> {
                     });
                   }, primary: true),
                 ] else
-                  MacDialogButton('关闭', () => Navigator.of(context).pop()),
+                  MacDialogButton(
+                    '关闭',
+                    () => Navigator.of(context).pop(),
+                    minWidth: 80,
+                  ),
               ],
             ),
           ),
@@ -342,6 +345,7 @@ class _MoreToolRow extends StatefulWidget {
 
 class _MoreToolRowState extends State<_MoreToolRow> {
   bool _hovered = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
@@ -361,7 +365,16 @@ class _MoreToolRowState extends State<_MoreToolRow> {
           : (widget.inToolbar
                 ? const Color(0xFFE7EAF0)
                 : const Color(0xFFFAFAFA));
-      bg = hovered ? Color.alphaBlend(const Color(0x0D000000), fill) : fill;
+      bg = Color.alphaBlend(
+        (isDark ? const Color(0xFFFFFFFF) : const Color(0xFF000000)).withValues(
+          alpha: interactive && _pressed
+              ? .12
+              : hovered
+              ? .05
+              : 0,
+        ),
+        fill,
+      );
     } else {
       final baseBg = isDark ? tokens.cardBg : const Color(0xFFF5F6F8);
       bg = hovered ? tokens.softButtonHoverBg : baseBg;
@@ -376,10 +389,19 @@ class _MoreToolRowState extends State<_MoreToolRow> {
             : SystemMouseCursors.basic,
         onEnter: interactive ? (_) => setState(() => _hovered = true) : null,
         onExit: (_) {
-          if (_hovered) setState(() => _hovered = false);
+          if (_hovered || _pressed) setState(() => _hovered = _pressed = false);
         },
         child: GestureDetector(
           onTap: interactive ? widget.onTap : null,
+          onTapDown: interactive && isMacOS
+              ? (_) => setState(() => _pressed = true)
+              : null,
+          onTapUp: interactive && isMacOS
+              ? (_) => setState(() => _pressed = false)
+              : null,
+          onTapCancel: interactive && isMacOS
+              ? () => setState(() => _pressed = false)
+              : null,
           child: Container(
             height: isMacOS ? null : 48,
             constraints: isMacOS ? const BoxConstraints(minHeight: 60) : null,
