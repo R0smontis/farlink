@@ -19,6 +19,7 @@ import '../dialogs/connect_error_dialog.dart';
 import '../dialogs/device_preferences_dialog.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
+import '../dialogs/macos_device_info_dialog.dart';
 import '../dialogs/quick_launch_picker_dialog.dart';
 import '../dialogs/permission_guide_bar.dart';
 import '../widgets/home_icon.dart';
@@ -998,6 +999,34 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                     ),
                   )
               : null,
+        ),
+      );
+      return;
+    }
+    if (MacDeviceInfoDialog.enabled) {
+      showShadDialog<void>(
+        context: context,
+        barrierColor: Color(isDark ? 0x66000000 : 0x33000000),
+        builder: (ctx) => MacDeviceInfoDialog(
+          name: name,
+          hardware: [
+            if (deviceModel.isNotEmpty) ('型号', deviceModel),
+            if (cpu.isNotEmpty) ('处理器', cpu),
+            if (device.wakeMac.isNotEmpty) ('唤醒 MAC', device.wakeMac),
+            if (memGb != null && memGb > 0) ('总内存', '$memGb GB'),
+            if (systemLine.isNotEmpty) ('系统版本', systemLine),
+            if (gpu.isNotEmpty) ('显卡', gpu),
+          ],
+          connection: [
+            if (appVersion.isNotEmpty) ('客户端版本', appVersion),
+            ('设备 ID', device.id),
+            if (lanIp.isNotEmpty) ('局域网 IP', lanIp),
+            if (device.endpoint.isNotEmpty && device.endpoint != lanIp)
+              ('直连端点', device.endpoint),
+            ('连接类型', isLocal ? '本机' : (device.lan ? '局域网' : '远端')),
+          ],
+          onRename: isLocal ? null : () => _renameDevice(device),
+          onDelete: isLocal ? null : () => _confirmDeleteDevice(device),
         ),
       );
       return;
