@@ -201,6 +201,27 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('Mac window can resume and pause independent subsets of a mixed queue', (tester) async {
+    tester.view.physicalSize = const Size(960, 680);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final client = _FileClient()..tasks = [
+      for (final id in [1, 2, 3]) FarlinkFileTransferTask(
+        id: id, name: 'item-$id', size: 100, transferred: 20, rateBps: 0,
+        receiving: false, status: id == 3 ? 'completed' : 'sending', paused: id == 2),
+    ];
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true),
+    ));
+    await _open(tester, client);
+    await tester.tap(find.text('全部开始'));
+    await tester.pump();
+    await tester.tap(find.text('全部暂停'));
+    expect(client.pauses, [(2, false), (1, true)]);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Minimum native window switches panes without losing selection or active controls', (tester) async {
     final client = _FileClient()..tasks = [
       const FarlinkFileTransferTask(id: 75, name: 'a.bin', size: 100, transferred: 51,

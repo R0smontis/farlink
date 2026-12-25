@@ -1330,7 +1330,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         _buildToolbarStrip(tokens),
         const SizedBox(height: 8),
         _buildTopHeaderRow(tokens, localTitle),
-        SizedBox(height: _macWindow ? 14 : 10),
+        const SizedBox(height: 10),
         Expanded(
           flex: tallMac ? 9 : 3,
           child: LayoutBuilder(
@@ -1351,7 +1351,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               return Row(
                 children: [
                   Expanded(child: panes[0]),
-                  SizedBox(width: _macWindow ? 24 : 12),
+                  const SizedBox(width: 12),
                   Expanded(child: panes[1]),
                 ],
               );
@@ -1359,7 +1359,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
         ),
         if (feedback != null) feedback,
-        SizedBox(height: tallMac ? 24 : 10),
+        const SizedBox(height: 10),
         Expanded(flex: tallMac ? 11 : 2, child: queue),
       ],
     );
@@ -1374,9 +1374,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           final short = bounds.maxHeight < (narrow ? 784 : 462);
           if (!short) {
             return Padding(
-              padding: _macWindow
-                  ? EdgeInsets.fromLTRB(wideMac ? 24 : 16, 8, wideMac ? 24 : 16, tallMac ? 24 : 14)
-                  : const EdgeInsets.fromLTRB(16, 12, 16, 14),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
               child: workspace,
             );
           }
@@ -1924,7 +1922,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         return Row(
           children: [
             Expanded(child: leftBar),
-            SizedBox(width: _macWindow ? 24 : 12),
+            const SizedBox(width: 12),
             Expanded(child: rightBar),
           ],
         );
@@ -2622,6 +2620,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     List<FarlinkFileTransferTask> tasks,
     _TaskAction action, {
     String? batchLabel,
+    bool iconsOnly = false,
   }) {
     final dark = ShadTheme.of(context).brightness == Brightness.dark;
     final (icon, label, ink) = switch (action) {
@@ -2636,7 +2635,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final enabled = tasks.any((t) => _canManage(t, action));
     final single = batchLabel == null;
     // ShadButton dims disabled content by 50%. Keep its ink neutral on both themes.
-    final color = enabled ? ink : tokens.textSecondary;
+    final batchInk = _macWindow && !single && action != _TaskAction.cancel
+        ? tokens.textPrimary : ink;
+    final color = enabled ? batchInk : tokens.textSecondary;
     Color feedback(double amount) =>
         enabled ? Color.lerp(color, tokens.textPrimary, amount)! : color;
     const transparent = Color(0x00000000);
@@ -2656,8 +2657,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       hoverForegroundColor: feedback(.18),
       pressedForegroundColor: feedback(.36),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, size: single ? 16 : 14, semanticLabel: single ? label : null),
-        if (!single) ...[
+        Icon(icon, size: single ? 16 : 14, semanticLabel: single ? label : iconsOnly ? batchLabel : null),
+        if (!single && !iconsOnly) ...[
           const SizedBox(width: 4),
           Text(batchLabel, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
         ],
@@ -2692,7 +2693,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final hasSelection = _selectedTasks.isNotEmpty;
     final allSelected = hasSelection && _selectedTasks.length == tasks.length;
     final targets = hasSelection ? tasks.where((t) => _selectedTasks.contains(t.id)).toList() : tasks;
-    final resume = targets.any((t) => t.paused) && !targets.any((t) => t.canCancel && !t.paused);
+    final resume = !_macWindow && targets.any((t) => t.paused) && !targets.any((t) => t.canCancel && !t.paused);
     final pauseLabel = resume ? '继续' : '暂停';
     final headerColor = _macWindow ? tokens.textPrimary : tokens.textMuted;
 
@@ -2722,7 +2723,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         borderRadius: _macWindow ? farlinkFieldRadius : farlinkPanelRadius,
       ),
       child: LayoutBuilder(builder: (context, constraints) {
-        final compact = constraints.maxWidth < 670;
+        final compact = constraints.maxWidth < (_macWindow ? 740 : 670);
+        final macIconsOnly = _macWindow && (constraints.maxWidth < 420 ||
+            MediaQuery.textScalerOf(context).scale(12) > 15);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -2739,13 +2742,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     style: TextStyle(fontSize: 12, color: tokens.textMuted))),
                 _invertButton(tokens, 'tasks', tasks.isEmpty ? null : () => _selectTasks(tasks, _Selection.invert)),
                 const SizedBox(width: 6),
+                if (_macWindow) ...[
+                  _taskButton(tokens, targets, _TaskAction.resume, iconsOnly: macIconsOnly,
+                      batchLabel: compact ? '开始' : hasSelection ? '开始所选' : '全部开始'),
+                  const SizedBox(width: 6),
+                ],
                 _taskButton(tokens, targets, resume ? _TaskAction.resume : _TaskAction.pause,
-                    batchLabel: compact ? pauseLabel : hasSelection ? '$pauseLabel所选' : '全部$pauseLabel'),
+                    iconsOnly: macIconsOnly, batchLabel: compact ? pauseLabel : hasSelection ? '$pauseLabel所选' : '全部$pauseLabel'),
                 const SizedBox(width: 6),
-                _taskButton(tokens, targets, _TaskAction.cancel, batchLabel: compact ? '取消' : hasSelection ? '取消所选' : '全部取消'),
+                _taskButton(tokens, targets, _TaskAction.cancel, iconsOnly: macIconsOnly, batchLabel: compact ? '取消' : hasSelection ? '取消所选' : '全部取消'),
                 const SizedBox(width: 6),
                 _taskButton(tokens, targets, _TaskAction.delete,
-                    batchLabel: compact ? '删除' : hasSelection ? '删除所选' : '删除已结束'),
+                    iconsOnly: macIconsOnly, batchLabel: compact ? '删除' : hasSelection ? '删除所选' : '删除已结束'),
               ]),
             ),
             Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
