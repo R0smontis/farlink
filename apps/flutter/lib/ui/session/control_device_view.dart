@@ -4198,6 +4198,10 @@ class _SessionTopBar extends StatelessWidget {
   final bool showMenuButton;
   final VoidCallback onToggleFullscreen;
 
+  bool get _macWindowed =>
+      !kIsWeb && !mobile && !fullscreen &&
+      defaultTargetPlatform == TargetPlatform.macOS;
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(builder: _buildBar);
 
@@ -4210,7 +4214,9 @@ class _SessionTopBar extends StatelessWidget {
             FarlinkTokens.accentOf(context),
           )
         : FarlinkTokens.of(context);
-    final rightInset = windowsTitleBar ? 0.0 : 12.0;
+    final mac = _macWindowed;
+    final light = ShadTheme.of(context).brightness == Brightness.light;
+    final rightInset = windowsTitleBar ? 0.0 : mac ? 6.0 : 12.0;
     // An asynchronous window restore can briefly put the normal bar at 440 px.
     // Larger type also needs more height than the fixed title bar provides.
     final scaledText = MediaQuery.textScalerOf(context).scale(12);
@@ -4220,6 +4226,10 @@ class _SessionTopBar extends StatelessWidget {
         !mobile &&
         (constraints.maxWidth - leadingInset - rightInset < labelBudget ||
             scaledText > 15);
+    final showTitle = mobile || !compact || constraints.maxWidth >= 620;
+    final safetyByTitle = mac && showTitle;
+    final activeTabColor = mac && light ? const Color(0xFF666666) : tokens.textPrimary;
+    final connectedColor = mac && light ? const Color(0xFF00B982) : tokens.onlineGreen;
     final networkStatus = switch (status) {
       'connected' when traversal == 'lan' => '局域网',
       'connected' when traversal == 'direct' => '直连',
@@ -4239,6 +4249,8 @@ class _SessionTopBar extends StatelessWidget {
           height: mobile ? 48 : 24,
           padding: compact
               ? const EdgeInsets.symmetric(horizontal: 3)
+              : mac
+              ? const EdgeInsets.only(left: 10, right: 6)
               : const EdgeInsets.symmetric(horizontal: 6),
           onPressed: () => onOpenNetwork(btnCtx),
         child: compact
@@ -4247,7 +4259,7 @@ class _SessionTopBar extends StatelessWidget {
                 Icon(
                   LucideIcons.network,
                   size: 14,
-                  color: tokens.textPrimary,
+                  color: mac ? tokens.textSecondary : tokens.textPrimary,
                   semanticLabel: '网络状态：$networkStatus',
                 ),
               )
@@ -4262,14 +4274,14 @@ class _SessionTopBar extends StatelessWidget {
                         Container(
                           width: 2, height: h, margin: const EdgeInsets.only(right: 2),
                           decoration: BoxDecoration(
-                            color: status == 'connected' ? tokens.onlineGreen : tokens.warning,
+                            color: status == 'connected' ? connectedColor : tokens.warning,
                             borderRadius: BorderRadius.circular(1),
                           ),
                         ),
                     ],
                   ),
                   if (!mobile) ...[
-                    const SizedBox(width: 6),
+                    SizedBox(width: mac ? 10 : 6),
                     ValueListenableBuilder<Duration>(
                       valueListenable: duration,
                       builder: (_, value, _) {
@@ -4282,7 +4294,8 @@ class _SessionTopBar extends StatelessWidget {
                         return Text(
                           clock,
                           style: TextStyle(
-                            fontSize: 12,
+                            fontSize: mac ? 11.5 : 12,
+                            letterSpacing: mac ? 0.4 : null,
                             color: tokens.textSecondary,
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),
@@ -4301,8 +4314,8 @@ class _SessionTopBar extends StatelessWidget {
       decoration: BoxDecoration(
         color: macPureBlackBar
             ? const Color(0xFF000000)
-            : ShadTheme.of(context).brightness == Brightness.light
-            ? const Color(0xFFD9DEE2)
+            : light
+            ? (mac ? const Color(0xFFD7DBE0) : const Color(0xFFD9DEE2))
             : tokens.sidebarSelectedBg,
       ),
       child: Row(
@@ -4328,7 +4341,7 @@ class _SessionTopBar extends StatelessWidget {
                   ),
                 Row(
                   children: [
-                    if (mobile || !compact || constraints.maxWidth >= 620)
+                    if (showTitle)
                       Flexible(
                         child: windowsTitleBar
                             ? (popOutSessionWindow
@@ -4341,23 +4354,31 @@ class _SessionTopBar extends StatelessWidget {
                             ? _SessionWindowDragArea(child: _title(tokens))
                             : _title(tokens),
                       ),
+                    if (safetyByTitle) ...[
+                      _safetyButton(tokens),
+                      const SizedBox(width: 7),
+                    ],
                     if (!mobile) ...[
                       Flexible(
                         flex: 3,
                         child: LayoutBuilder(builder: (context, bounds) {
+                          final maxWidth = compact ? 60.0 : mac ? 232.0 : 240.0;
                           final width = (bounds.maxWidth / math.max(1, displaySources.length) - 2)
-                              .clamp(compact ? 42.0 : 88.0, compact ? 60.0 : 240.0);
+                              .clamp(compact ? 42.0 : 88.0, maxWidth);
                           return SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (displaySources.isEmpty)
-                                  _displayTab(tokens, null, true, compact, width)
+                                  _displayTab(tokens, null, true, compact, width, activeTabColor)
                                 else
                                   for (final source in displaySources)
-                                    _displayTab(tokens, source,
-                                        source.id == (activeDisplayId ?? displaySources.first.id), compact, width),
+                                    _displayTab(
+                                      tokens, source,
+                                      source.id == (activeDisplayId ?? displaySources.first.id),
+                                      compact, width, activeTabColor,
+                                    ),
                               ],
                             ),
                           );
@@ -4387,39 +4408,10 @@ class _SessionTopBar extends StatelessWidget {
                           ),
                         ),
                       networkButton,
-                      const SizedBox(width: 4),
-                      Builder(
-                        builder: (btnCtx) => Semantics(
-                          label: '安全状态',
-                          button: true,
-                          child: ShadButton.ghost(
-                            size: ShadButtonSize.sm,
-                            width: 24,
-                            height: 24,
-                            padding: EdgeInsets.zero,
-                            onPressed: () => onOpenSafety(btnCtx),
-                            child: Icon(
-                              switch (privacyBadge) {
-                                PrivacyStatusBadge.legacyReportedOn =>
-                                  LucideIcons.shieldCheck,
-                                PrivacyStatusBadge.recentReport =>
-                                  LucideIcons.shield,
-                                PrivacyStatusBadge.unconfirmed =>
-                                  LucideIcons.shieldAlert,
-                              },
-                              size: 14,
-                              color: switch (privacyBadge) {
-                                PrivacyStatusBadge.legacyReportedOn =>
-                                  tokens.onlineGreen,
-                                PrivacyStatusBadge.recentReport =>
-                                  tokens.textMuted,
-                                PrivacyStatusBadge.unconfirmed =>
-                                  tokens.warning,
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
+                      if (!safetyByTitle) ...[
+                        const SizedBox(width: 4),
+                        _safetyButton(tokens),
+                      ],
                       const SizedBox(width: 6),
                     ],
                     if (mobile) networkButton,
@@ -4450,23 +4442,25 @@ class _SessionTopBar extends StatelessWidget {
                 enabled: onToggleMicrophone != null,
                 child: ShadButton.ghost(
                   size: ShadButtonSize.sm,
-                  width: 26,
-                  height: 26,
+                  width: mac ? 28 : 26,
+                  height: mac ? 28 : 26,
                   padding: EdgeInsets.zero,
                   enabled: onToggleMicrophone != null,
                   onPressed: onToggleMicrophone,
                   child: Icon(
                     microphoneActive ? LucideIcons.mic : LucideIcons.micOff,
-                    size: 14,
+                    size: mac ? 16 : 14,
                     color: microphoneActive ? tokens.brandBlue : tokens.textSecondary,
                   ),
                 ),
               ),
             ),
+          if (showMenuButton && mac) SizedBox(width: compact ? 0 : 10),
           if (showMenuButton)
             _ControlCenterButton(
               mobile: mobile,
               compact: compact,
+              macWindowed: mac,
               onOpen: onOpenMenu,
             ),
           if (!mobile && fullscreen)
@@ -4488,19 +4482,54 @@ class _SessionTopBar extends StatelessWidget {
     );
   }
 
-  Widget _displayTab(FarlinkTokens tokens, SessionDisplaySource? source, bool active, bool compact, double width) {
+  Widget _safetyButton(FarlinkTokens tokens) => Builder(
+    builder: (btnCtx) => Semantics(
+      label: '安全状态',
+      button: true,
+      child: ShadButton.ghost(
+        size: ShadButtonSize.sm,
+        width: 24,
+        height: 24,
+        padding: EdgeInsets.zero,
+        onPressed: () => onOpenSafety(btnCtx),
+        child: Icon(
+          switch (privacyBadge) {
+            PrivacyStatusBadge.legacyReportedOn => LucideIcons.shieldCheck,
+            PrivacyStatusBadge.recentReport => LucideIcons.shield,
+            PrivacyStatusBadge.unconfirmed => LucideIcons.shieldAlert,
+          },
+          size: _macWindowed ? 16 : 14,
+          color: switch (privacyBadge) {
+            PrivacyStatusBadge.legacyReportedOn => tokens.onlineGreen,
+            PrivacyStatusBadge.recentReport => tokens.textMuted,
+            PrivacyStatusBadge.unconfirmed => tokens.warning,
+          },
+        ),
+      ),
+    ),
+  );
+
+  Widget _displayTab(
+    FarlinkTokens tokens,
+    SessionDisplaySource? source,
+    bool active,
+    bool compact,
+    double width,
+    Color activeColor,
+  ) {
     final label = source == null
         ? displayLabel
         : source.friendlyName.isEmpty ? source.label : '${source.label} (${source.friendlyName})';
     final selectable = !active && source?.key != null && onSelectDisplaySource != null;
-    final color = active ? tokens.textPrimary : tokens.textSecondary;
+    final mac = _macWindowed;
+    final color = active ? activeColor : tokens.textSecondary;
     final key = source?.key;
     final owned = key != null && ownedVirtualKeys.contains(key);
     final tabLabel = Row(
       children: [
         Icon(source?.isVirtual == true || owned ? LucideIcons.sparkles : LucideIcons.monitor,
-            size: 14, color: color),
-        SizedBox(width: compact ? 3 : 6),
+            size: mac && !compact ? 16 : 14, color: color),
+        SizedBox(width: compact ? 3 : mac ? 8 : 6),
         Flexible(child: Text(
           compact ? '${(source?.id ?? 0) + 1}' : label,
           maxLines: 1, overflow: TextOverflow.ellipsis,
@@ -4512,8 +4541,8 @@ class _SessionTopBar extends StatelessWidget {
     final tab = Container(
       height: height - 3,
       width: owned ? math.max(width, compact ? 68.0 : 104.0) : width,
-      padding: EdgeInsets.only(left: compact ? 7 : 15, right: compact ? 6 : 11),
-      color: active ? tokens.workspaceBg : null,
+      padding: EdgeInsets.only(left: compact ? 7 : mac ? 9 : 15, right: compact ? 6 : 11),
+      color: active && !mac ? tokens.workspaceBg : null,
       child: Row(
         children: [
           Expanded(
@@ -4547,6 +4576,26 @@ class _SessionTopBar extends StatelessWidget {
         ],
       ),
     );
+    if (mac && active) {
+      // Inset only the backdrop so the display and drag targets keep their height.
+      return Padding(
+        padding: const EdgeInsets.only(top: 3, right: 2),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              top: (height - 31).clamp(0.0, 3.0),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: tokens.workspaceBg,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(10)),
+                ),
+              ),
+            ),
+            tab,
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(top: 3, right: 2),
       child: active ? ClipPath(clipper: const _DisplayTabClipper(), child: tab) : tab,
@@ -4555,15 +4604,19 @@ class _SessionTopBar extends StatelessWidget {
 
   Widget _title(FarlinkTokens tokens) => Padding(
     key: const ValueKey('session-device-title'),
-    padding: mobile ? EdgeInsets.zero : const EdgeInsets.only(left: 4, right: 10),
+    padding: mobile
+        ? EdgeInsets.zero
+        : _macWindowed
+        ? const EdgeInsets.only(left: 11, right: 7)
+        : const EdgeInsets.only(left: 4, right: 10),
     child: Text(
       title,
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       style: TextStyle(
         fontSize: 12.5,
-        fontWeight: FontWeight.w600,
-        color: tokens.textPrimary,
+        fontWeight: _macWindowed ? FontWeight.w500 : FontWeight.w600,
+        color: _macWindowed ? tokens.textSecondary : tokens.textPrimary,
       ),
     ),
   );
@@ -4863,28 +4916,34 @@ class _ControlCenterButton extends StatelessWidget {
   const _ControlCenterButton({
     this.mobile = false,
     this.compact = false,
+    this.macWindowed = false,
     required this.onOpen,
   });
 
   final bool mobile;
   final bool compact;
+  final bool macWindowed;
   final void Function(BuildContext) onOpen;
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final mac = macWindowed && !compact;
+    final color = mac ? tokens.textSecondary : tokens.textPrimary;
     final glyph = CustomPaint(
       size: const Size.square(16),
-      painter: _ControlCenterGlyph(tokens.textPrimary),
+      painter: _ControlCenterGlyph(color),
     );
     return ShadButton.ghost(
       size: ShadButtonSize.sm,
       width: compact ? 28 : null,
-      height: mobile ? 48 : 26,
+      height: mobile ? 48 : (mac ? 28 : 26),
+      decoration: mac ? ShadDecoration(border: ShadBorder(radius: BorderRadius.circular(10))) : null,
+      hoverBackgroundColor: mac ? tokens.textPrimary.withValues(alpha: .2) : null,
       padding: compact
           ? EdgeInsets.zero
           : const EdgeInsets.symmetric(horizontal: 8),
-      foregroundColor: tokens.textPrimary,
+      foregroundColor: color,
       hoverForegroundColor: tokens.textPrimary,
       pressedForegroundColor: tokens.textPrimary,
       onPressed: () => onOpen(context),
