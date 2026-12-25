@@ -880,6 +880,47 @@ private final class RemoteTrackpad {
 
 // MARK: - FarlinkNativePlugin
 
+// The effect is a backdrop only. Flutter owns focus, semantics and hit testing.
+private final class FarlinkGlassBackdrop: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  init(radius: CGFloat, dark: Bool) {
+    super.init(frame: .zero)
+    appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    #if compiler(>=6.2)
+    if #available(macOS 26.0, *) {
+      let glass = NSGlassEffectView(frame: bounds)
+      glass.cornerRadius = radius
+      glass.style = .regular
+      glass.autoresizingMask = [.width, .height]
+      addSubview(glass)
+    }
+    #endif
+  }
+
+  required init?(coder: NSCoder) { nil }
+}
+
+private final class FarlinkGlassFactory: NSObject, FlutterPlatformViewFactory {
+  static var supported: Bool {
+    #if compiler(>=6.2)
+    if #available(macOS 26.0, *) { return true }
+    #endif
+    return false
+  }
+
+  func createArgsCodec() -> (FlutterMessageCodec & NSObjectProtocol)? {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withViewIdentifier id: Int64, arguments args: Any?) -> NSView {
+    let params = args as? [String: Any]
+    return FarlinkGlassBackdrop(
+      radius: CGFloat((params?["radius"] as? NSNumber)?.doubleValue ?? 12),
+      dark: params?["dark"] as? Bool ?? false)
+  }
+}
+
 final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, FlutterPlatformViewFactory {
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
@@ -1007,6 +1048,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     )
     registrar.addMethodCallDelegate(instance, channel: channel)
     registrar.register(instance, withId: "cn.farlink.app/hdr")
+    registrar.register(FarlinkGlassFactory(), withId: "cn.farlink.app/glass")
     return instance
   }
 
@@ -1044,6 +1086,19 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
+    case "macGlassSupported":
+      result(FarlinkGlassFactory.supported)
+    case "macInterfacePreference":
+      guard let key = args["key"] as? String,
+            ["onlineTools", "offlineTools", "menuOpacity"].contains(key) else {
+        result(FlutterError(code: "invalid_preference", message: nil, details: nil))
+        return
+      }
+      let name = "Farlink.interface." + key
+      if let value = args["value"] as? String {
+        UserDefaults.standard.set(value, forKey: name)
+      }
+      result(UserDefaults.standard.string(forKey: name))
     case "requestMicrophonePermission":
       switch AVCaptureDevice.authorizationStatus(for: .audio) {
       case .authorized:
