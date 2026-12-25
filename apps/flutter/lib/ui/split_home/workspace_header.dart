@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
@@ -14,6 +13,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/macos_surface.dart';
 import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
@@ -130,21 +130,18 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
             Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
             const SizedBox(width: 8),
           ] else if (isMac)
-            Container(
-              height: 38,
-              padding: const EdgeInsets.symmetric(horizontal: 1.5),
-              decoration: BoxDecoration(
-                color: isDark ? tokens.softButtonBg : const Color(0xFFECECEC),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: isDark ? tokens.border : const Color(0xFFD1D1D1),
-                  width: 0.5,
+            MacGlassSurface(
+              radius: 19,
+              capsule: true,
+              color: isDark ? tokens.softButtonBg : tokens.workspaceBg,
+              child: Container(
+                height: 38,
+                padding: const EdgeInsets.symmetric(horizontal: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 8,
+                  children: actionButtons,
                 ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 8,
-                children: actionButtons,
               ),
             )
           else
@@ -618,13 +615,11 @@ class _DeviceMorePopover extends StatelessWidget {
     final panel = Container(
       width: isMac ? 144 : 164,
       padding: const EdgeInsets.symmetric(vertical: 5),
-      decoration: BoxDecoration(
-        color: isMac
-            ? tokens.pillBg.withValues(alpha: isDark ? .90 : .82)
-            : (isDark ? tokens.pillBg : const Color(0xFFFFFFFF)),
+      decoration: isMac ? null : BoxDecoration(
+        color: isDark ? tokens.pillBg : const Color(0xFFFFFFFF),
         borderRadius: radius,
-        border: Border.all(color: tokens.border, width: isMac ? 0.5 : 1),
-        boxShadow: isMac ? null : shadow,
+        border: Border.all(color: tokens.border),
+        boxShadow: shadow,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -666,16 +661,7 @@ class _DeviceMorePopover extends StatelessWidget {
       ),
     );
     if (!isMac) return panel;
-    return DecoratedBox(
-      decoration: BoxDecoration(borderRadius: radius, boxShadow: shadow),
-      child: ClipRRect(
-        borderRadius: radius,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
-          child: panel,
-        ),
-      ),
-    );
+    return MacGlassSurface(radius: 12, color: tokens.pillBg, child: panel);
   }
 }
 
