@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -11,6 +12,8 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
+
+bool get _macPreview => defaultTargetPlatform == TargetPlatform.macOS;
 
 /// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
@@ -68,8 +71,13 @@ class DeviceHomePage extends ConsumerWidget {
         ) ??
         const [];
 
+    final radius = _macPreview ? BorderRadius.circular(5) : farlinkPanelRadius;
+    final line = _macPreview && !isDark ? const Color(0xFFE4E4E4) : tokens.separator;
+    final inset = MediaQuery.sizeOf(context).width < 880 ? 20.0 : 40.0;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(38, 28, 38, 36),
+      padding: _macPreview
+          ? EdgeInsets.fromLTRB(inset, 30, inset, 34)
+          : const EdgeInsets.fromLTRB(38, 28, 38, 36),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 760),
@@ -79,10 +87,11 @@ class DeviceHomePage extends ConsumerWidget {
               if (connected) DeviceSessions(device: device, key: ValueKey(device.id)),
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
+                position: _macPreview ? DecorationPosition.foreground : DecorationPosition.background,
                 decoration: BoxDecoration(
-                  borderRadius: farlinkPanelRadius,
-                  border: Border.all(color: tokens.border),
-                  boxShadow: isDark
+                  borderRadius: radius,
+                  border: Border.all(color: _macPreview ? line : tokens.border),
+                  boxShadow: isDark || _macPreview
                       ? null
                       : const [
                           BoxShadow(
@@ -93,7 +102,7 @@ class DeviceHomePage extends ConsumerWidget {
                         ],
                 ),
                 child: ClipRRect(
-                  borderRadius: farlinkPanelRadius,
+                  borderRadius: radius,
                   child: Column(
                     children: [
                       // Dark desktop preview canvas
@@ -114,13 +123,13 @@ class DeviceHomePage extends ConsumerWidget {
                       ),
                       // Seamless integrated horizontal toolbar
                       Container(
-                        height: 48,
+                        height: _macPreview ? 52 : 48,
                         decoration: BoxDecoration(
                           color: isDark
                               ? tokens.cardBg
                               : const Color(0xFFFFFFFF),
                           border: Border(
-                            top: BorderSide(color: tokens.separator),
+                            top: BorderSide(color: line),
                           ),
                         ),
                         child: Row(
@@ -134,7 +143,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onShutdown,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.reboot,
@@ -143,7 +152,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onReboot,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.viewMode,
@@ -151,7 +160,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onWatchMode,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.fileTransfer,
@@ -159,7 +168,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onFileTransfer,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   SizedBox(
                                     width: 52,
                                     child: _ToolbarSegmentButton(
@@ -180,7 +189,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       ),
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.fileTransfer,
@@ -189,7 +198,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onFileTransfer,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.viewMode,
@@ -198,7 +207,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onWatchMode,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   Expanded(
                                     child: _ToolbarSegmentButton(
                                       icon: HomeGlyph.portMapping,
@@ -207,7 +216,7 @@ class DeviceHomePage extends ConsumerWidget {
                                       onTap: onPortForward,
                                     ),
                                   ),
-                                  _VerticalHairline(color: tokens.separator),
+                                  _VerticalHairline(color: line),
                                   SizedBox(
                                     width: 52,
                                     child: _ToolbarSegmentButton(
@@ -296,9 +305,18 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             ? widget.onEnterDesktop
             : (widget.onWake ?? widget.onEnterDesktop),
         child: Container(
-          height: 268,
+          height: _macPreview ? 240 : 268,
           width: double.infinity,
-          color: const Color(0xFF14161A),
+          decoration: BoxDecoration(
+            color: const Color(0xFF14161A),
+            gradient: _macPreview && !hasThumb
+                ? const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF6585AD), Color(0xFF233E62)],
+                  )
+                : null,
+          ),
           child: Stack(
             fit: StackFit.expand,
             children: [
@@ -310,7 +328,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   child: Opacity(
                     opacity: widget.isOnline
                         ? (_hovered ? 0.92 : 0.98)
-                        : 0.45,
+                        : (_macPreview ? 0.85 : 0.45),
                     child: Image.file(
                       thumbFile,
                       key: ValueKey(
@@ -385,7 +403,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 )
               else if (widget.isOnline)
                 Align(
-                  alignment: const Alignment(0, 0.68),
+                  alignment: Alignment(0, _macPreview ? 0.77 : 0.68),
                   child: AnimatedOpacity(
                     duration: farlinkButtonFeedback,
                     opacity: _hovered ? 1.0 : 0.94,
@@ -480,6 +498,16 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
+    final label = Text(
+      widget.label ?? '',
+      maxLines: _macPreview ? 1 : null,
+      overflow: _macPreview ? TextOverflow.ellipsis : null,
+      style: TextStyle(
+        fontSize: _macPreview ? 14 : 13.5,
+        fontWeight: FontWeight.w400,
+        color: fg,
+      ),
+    );
     final button = MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
@@ -506,15 +534,8 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
                 semanticLabel: widget.label == null ? '更多工具' : null,
               ),
               if (widget.label != null) ...[
-                const SizedBox(width: 7),
-                Text(
-                  widget.label!,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w400,
-                    color: fg,
-                  ),
-                ),
+                SizedBox(width: _macPreview ? 9 : 7),
+                if (_macPreview) Flexible(child: label) else label,
               ],
             ],
           ),
@@ -535,7 +556,7 @@ class _VerticalHairline extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(width: 1, height: 16, color: color);
+    return Container(width: 1, height: _macPreview ? 20 : 16, color: color);
   }
 }
 
