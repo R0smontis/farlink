@@ -186,7 +186,10 @@ void main() {
         final lightFill = mac
             ? const Color(0xFFE7EAF0)
             : const Color(0xFFF5F6F8);
-        expect(_fill(tester, '文件传输'), dark ? tokens.cardBg : lightFill);
+        expect(
+          _fill(tester, '文件传输'),
+          dark ? (mac ? tokens.softButtonHoverBg : tokens.cardBg) : lightFill,
+        );
         for (final label in ['文件传输', '观看模式', '端口映射', '远程开机']) {
           await tester.tap(find.text(label));
         }
@@ -230,7 +233,10 @@ void main() {
         );
         final input = find.byType(ShadInput);
         final connect = find.text('连接');
-        if (!mobile) expect(tester.getSize(input).width, mac ? 180 : 260);
+        if (!mobile) {
+          expect(tester.getSize(input).width, 260);
+          expect(find.text('IP 直连'), mac ? findsNothing : findsOneWidget);
+        }
         if (mac) {
           final id = find.text('本设备 ID');
           final password = find.text('访问密码');

@@ -84,6 +84,56 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
 
+  testWidgets(
+    'Assist routes default ports, full-width punctuation and device IDs through authentication',
+    (tester) async {
+      await _open(tester);
+      await _tap(tester, _inside(SplitHomeSidebar, find.text('开始协助')));
+      expect(find.text('IP 直连'), findsNothing);
+      for (final (input, endpoint) in [
+        ('192.0.2.8', '192.0.2.8:52888'),
+        ('192.0.2.8：50000', '192.0.2.8:50000'),
+        ('[2001:db8::1]:99', '[2001:db8::1]:99'),
+        ('123 456 789', '123456789'),
+      ]) {
+        await tester.enterText(find.byType(EditableText), input);
+        await tester.pump();
+        if (input.contains('：')) {
+          await tester.testTextInput.receiveAction(TextInputAction.done);
+          await tester.pumpAndSettle();
+        } else {
+          await _tap(tester, find.text('连接'));
+        }
+        expect(find.text('连接到 $endpoint'), findsOneWidget);
+        expect(find.text('仅观看模式'), findsOneWidget);
+        await _tap(tester, find.text('取消'));
+      }
+    },
+    variant: mac,
+  );
+
+  testWidgets('Tool order is staged until done, and updates the Mac toolbar', (
+    tester,
+  ) async {
+    await _open(tester);
+    final tools = find.byWidgetPredicate(
+      (w) => w is HomeIcon && w.glyph == HomeGlyph.tools,
+    );
+    await _tap(tester, tools.first);
+    await _tap(tester, find.text('调整顺序'));
+    await _tap(tester, find.bySemanticsLabel('上移端口映射'));
+    await _tap(tester, find.text('取消'));
+    await _tap(tester, find.text('关闭'));
+    expect(_inside(DeviceHomePage, find.text('文件传输')), findsOneWidget);
+    await _tap(tester, tools.first);
+    await _tap(tester, find.text('调整顺序'));
+    await _tap(tester, find.bySemanticsLabel('上移端口映射'));
+    await _tap(tester, find.text('完成'));
+    await _tap(tester, find.text('关闭'));
+    expect(_inside(DeviceHomePage, find.text('文件传输')), findsNothing);
+    expect(_inside(DeviceHomePage, find.text('端口映射')), findsOneWidget);
+  }, variant: mac);
+
   for (final mode in [FarlinkThemeMode.light, FarlinkThemeMode.dark]) {
     testWidgets('sidebar and workspace titles in ${mode.name} mode', (
       tester,
@@ -138,7 +188,7 @@ void main() {
   ) async {
     await _open(tester);
     final icon = find.descendant(of: _app(0), matching: find.byType(HomeIcon));
-    expect(tester.getSize(icon), const Size.square(48));
+    expect(tester.getSize(icon), const Size.square(64));
     // At 2x, an odd physical width also exercises fractional logical pixels.
     for (final width in [1840.0, 1874.0, 1827.0]) {
       tester.view.physicalSize = Size(width, 1360);
@@ -214,7 +264,7 @@ void main() {
       );
       await tester.enterText(find.byType(EditableText), '新名称');
       await tester.pump();
-      expect(find.text('3 个字符'), findsOneWidget);
+      expect(find.textContaining('个字符'), findsNothing);
       await _tap(tester, find.text('取消'));
       expect(_inside(AllDevicesPage, find.text('Workstation')), findsOneWidget);
       await _tap(tester, details.last);
