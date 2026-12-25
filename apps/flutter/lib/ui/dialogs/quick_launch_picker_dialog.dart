@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -37,6 +38,8 @@ class QuickLaunchPickerDialog extends StatefulWidget {
 }
 
 class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
+  static const _title = '选择要添加的快速启动应用';
+
   final _searchCtrl = TextEditingController();
   final _manualTitleCtrl = TextEditingController();
   final _manualCmdCtrl = TextEditingController();
@@ -148,25 +151,181 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
     Navigator.of(context).pop(chosen);
   }
 
+  Widget _macHeader(FarlinkTokens tokens) {
+    const searchStyle = TextStyle(fontSize: 13, height: 1.3);
+    const hitPadding = EdgeInsets.symmetric(vertical: 7);
+    // Leave room for HomeDialogClose and the search focus ring.
+    return Container(
+      constraints: const BoxConstraints(minHeight: 62),
+      padding: const EdgeInsets.fromLTRB(18, 12, 40, 12),
+      child: LayoutBuilder(
+        builder: (context, bounds) => Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          runAlignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          runSpacing: 4,
+          children: [
+            Text(
+              _title,
+              style: TextStyle(
+                fontSize: 16,
+                letterSpacing: .7,
+                fontWeight: FontWeight.w600,
+                color: tokens.textPrimary,
+              ),
+            ),
+            if (!_manualMode)
+              SizedBox(
+                width: (bounds.maxWidth - 216).clamp(112.0, 172.0).toDouble(),
+                child: ShadInput(
+                  controller: _searchCtrl,
+                  autofocus: true,
+                  placeholder: const Text('搜索'),
+                  style: searchStyle.copyWith(color: tokens.textPrimary),
+                  placeholderStyle: searchStyle.copyWith(
+                    color: tokens.textMuted,
+                  ),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 2,
+                  ),
+                  gap: 6,
+                  leading: HomeIcon(
+                    HomeGlyph.search,
+                    size: 14,
+                    color: tokens.textMuted,
+                  ),
+                  decoration: ShadDecoration(
+                    color: tokens.cardBg,
+                    border: ShadBorder.all(
+                      color: tokens.border,
+                      width: 1,
+                      radius: BorderRadius.circular(7),
+                    ),
+                    secondaryBorder: const ShadBorder(padding: hitPadding),
+                    secondaryFocusedBorder: ShadBorder.all(
+                      padding: hitPadding,
+                      color: tokens.brandBlue.withValues(alpha: .5),
+                      width: 3,
+                      radius: BorderRadius.circular(9),
+                      offset: 2,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _macFooter(
+    FarlinkTokens tokens,
+    bool isDark,
+    String addLabel,
+    bool canSubmit,
+  ) {
+    Widget button(String label, VoidCallback? onPressed, {bool primary = false}) {
+      final enabled = onPressed != null;
+      final filled = primary && enabled;
+      final neutral = isDark
+          ? tokens.softButtonHoverBg
+          : const Color(0xFFECECEC);
+      final labelColor = enabled || isDark
+          ? tokens.textPrimary
+          : tokens.textSecondary;
+      return ShadButton.ghost(
+        enabled: enabled,
+        onPressed: onPressed,
+        // The 24 pt face sits inside the original 36 pt hit target.
+        height: 0,
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        hoverBackgroundColor: tokens.textPrimary.withValues(alpha: .05),
+        pressedBackgroundColor: tokens.textPrimary.withValues(alpha: .10),
+        child: Container(
+          constraints: const BoxConstraints(minWidth: 72, minHeight: 24),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: filled ? tokens.brandBlue : neutral,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.3,
+                fontWeight: FontWeight.w500,
+                color: filled ? tokens.onBrand : labelColor,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11.5),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: tokens.separator)),
+      ),
+      child: Wrap(
+        alignment: WrapAlignment.end,
+        spacing: 8,
+        children: [
+          button('取消', () => Navigator.of(context).pop()),
+          button(addLabel, canSubmit ? _submit : null, primary: true),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final mac =
+        !widget.embedded && defaultTargetPlatform == TargetPlatform.macOS;
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final filtered = _filteredIndices;
     final canSubmit = _manualMode
         ? _manualTitleCtrl.text.trim().isNotEmpty
         : _selectedIndices.isNotEmpty;
+    final addLabel = !_manualMode && _selectedIndices.isNotEmpty
+        ? '添加 (${_selectedIndices.length})'
+        : '添加';
+
+    Widget contentPanel(Widget child) {
+      if (!mac) return child;
+      // The app list already scrolls lazily. Only wrap the other states.
+      if (_manualMode || _loading || filtered.isEmpty) {
+        child = SingleChildScrollView(
+          primary: false,
+          padding: _manualMode ? const EdgeInsets.fromLTRB(4, 0, 4, 6) : null,
+          child: child,
+        );
+        if (!_manualMode) child = Center(child: child);
+      }
+      return Padding(
+        padding: EdgeInsets.symmetric(horizontal: _manualMode ? 14 : 18),
+        child: child,
+      );
+    }
 
     final body = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Header row: Title + Search box (matching UU Remote reference)
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (mac)
+            _macHeader(tokens)
+          else ...[
             Row(
               children: [
                 if (!widget.embedded)
                   Expanded(
                     child: Text(
-                      '选择要添加的快速启动应用',
+                      _title,
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w600,
@@ -208,10 +367,12 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
               ],
             ),
             const SizedBox(height: 12),
+          ],
 
             // Subheader row: App count + Manual toggle + Refresh
             Row(
               children: [
+                if (mac) const SizedBox(width: 18),
                 Expanded(
                   child: Text(
                     _manualMode
@@ -219,8 +380,10 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                         : _loading
                         ? '正在获取被控端已安装应用…'
                         : '共有 ${filtered.length} 个应用可添加',
+                    maxLines: mac ? 2 : null,
+                    overflow: mac ? TextOverflow.ellipsis : null,
                     style: TextStyle(
-                      fontSize: 13.5,
+                      fontSize: mac ? 14 : 13.5,
                       fontWeight: FontWeight.w600,
                       color: tokens.textPrimary,
                     ),
@@ -248,13 +411,22 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                   onPressed: () => setState(() => _manualMode = !_manualMode),
                   child: Text(_manualMode ? '返回应用列表' : '手动添加'),
                 ),
+                if (mac) const SizedBox(width: 6),
               ],
             ),
-            const SizedBox(height: 10),
+            if (mac)
+              Container(
+                height: 1,
+                margin: const EdgeInsets.only(top: 6),
+                color: tokens.separator,
+              )
+            else
+              const SizedBox(height: 10),
 
             // Main body
             Expanded(
-              child: _manualMode
+              child: contentPanel(
+                _manualMode
                   ? Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
@@ -270,7 +442,11 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                         const SizedBox(height: 6),
                         ShadInput(
                           controller: _manualTitleCtrl,
-                          placeholder: const Text('例如：原神、Steam、Visual Studio Code'),
+                          placeholder: Text(
+                            '例如：原神、Steam、Visual Studio Code',
+                            maxLines: mac ? 1 : null,
+                            overflow: mac ? TextOverflow.ellipsis : null,
+                          ),
                           autofocus: true,
                           onChanged: (_) => setState(() {}),
                         ),
@@ -286,8 +462,10 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                         const SizedBox(height: 6),
                         ShadInput(
                           controller: _manualCmdCtrl,
-                          placeholder: const Text(
+                          placeholder: Text(
                             '例如：C:\\Program Files\\App\\app.exe 或 /Applications/App.app',
+                            maxLines: mac ? 1 : null,
+                            overflow: mac ? TextOverflow.ellipsis : null,
                           ),
                           onSubmitted: (_) => _submit(),
                         ),
@@ -346,7 +524,9 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                     )
                   : ListView.separated(
                       itemCount: filtered.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
+                      separatorBuilder: (_, _) => mac
+                          ? Container(height: 1, color: tokens.separator)
+                          : const SizedBox(height: 8),
                       itemBuilder: (ctx, pos) {
                         final idx = filtered[pos];
                         final app = _apps[idx];
@@ -360,7 +540,10 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                           HomeGlyph.defaultApp,
                           size: 36,
                         );
-                        return GestureDetector(
+                        final checkColor = alreadyAdded
+                            ? (mac ? tokens.softButtonHoverBg : tokens.textMuted)
+                            : tokens.brandBlue;
+                        final row = GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: alreadyAdded
                               ? null
@@ -372,22 +555,28 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   });
                                 },
                           child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
+                            padding: EdgeInsets.symmetric(
+                              horizontal: mac ? 8 : 14,
+                              vertical: mac ? 11 : 10,
                             ),
                             decoration: BoxDecoration(
                               color: selected && !alreadyAdded
-                                  ? tokens.brandBlue.withValues(alpha: 0.06)
+                                  ? tokens.brandBlue.withValues(
+                                      alpha: mac ? (isDark ? .20 : .09) : .06,
+                                    )
                                   : (isDark
                                         ? tokens.cardBg
                                         : const Color(0xFFFFFFFF)),
-                              borderRadius: farlinkButtonRadius,
-                              border: Border.all(
-                                color: selected && !alreadyAdded
-                                    ? tokens.brandBlue.withValues(alpha: 0.45)
-                                    : tokens.border,
-                              ),
+                              borderRadius: mac
+                                  ? BorderRadius.circular(7)
+                                  : farlinkButtonRadius,
+                              border: mac
+                                  ? null
+                                  : Border.all(
+                                      color: selected && !alreadyAdded
+                                          ? tokens.brandBlue.withValues(alpha: 0.45)
+                                          : tokens.border,
+                                    ),
                             ),
                             child: Row(
                               children: [
@@ -396,25 +585,25 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                   height: 17,
                                   decoration: BoxDecoration(
                                     color: selected
-                                        ? (alreadyAdded
-                                              ? tokens.textMuted
-                                              : tokens.brandBlue)
+                                        ? checkColor
                                         : const Color(0x00000000),
                                     borderRadius: BorderRadius.circular(4),
                                     border: Border.all(
                                       color: selected
-                                          ? (alreadyAdded
-                                                ? tokens.textMuted
-                                                : tokens.brandBlue)
-                                          : tokens.border,
+                                          ? checkColor
+                                          : (mac ? tokens.textMuted : tokens.border),
                                       width: 1.4,
                                     ),
                                   ),
                                   child: selected
-                                      ? const HomeIcon(
+                                      ? HomeIcon(
                                           HomeGlyph.check,
                                           size: 12,
-                                          color: Color(0xFFFFFFFF),
+                                          color: mac
+                                              ? (alreadyAdded
+                                                    ? tokens.textSecondary
+                                                    : tokens.onBrand)
+                                              : const Color(0xFFFFFFFF),
                                         )
                                       : null,
                                 ),
@@ -459,12 +648,16 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             fontSize: 11,
-                                            color: tokens.textMuted,
+                                            color: mac && !alreadyAdded
+                                                ? tokens.textSecondary
+                                                : tokens.textMuted,
                                           ),
                                         ),
                                     ],
                                   ),
                                 ),
+                                if (mac && alreadyAdded)
+                                  const SizedBox(width: 8),
                                 if (alreadyAdded)
                                   Text(
                                     '已添加',
@@ -477,10 +670,25 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                             ),
                           ),
                         );
+                        if (!mac) return row;
+                        return Semantics(
+                          checked: selected,
+                          enabled: !alreadyAdded,
+                          child: MouseRegion(
+                            cursor: alreadyAdded
+                                ? SystemMouseCursors.basic
+                                : SystemMouseCursors.click,
+                            child: row,
+                          ),
+                        );
                       },
                     ),
+              ),
             ),
 
+          if (mac)
+            _macFooter(tokens, isDark, addLabel, canSubmit)
+          else ...[
             const SizedBox(height: 14),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -494,17 +702,41 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                 ShadButton(
                   size: ShadButtonSize.sm,
                   onPressed: canSubmit ? _submit : null,
-                  child: Text(
-                    !_manualMode && _selectedIndices.isNotEmpty
-                        ? '添加 (${_selectedIndices.length})'
-                        : '添加',
-                  ),
+                  child: Text(addLabel),
                 ),
               ],
             ),
           ],
-        );
+        ],
+      );
     if (widget.embedded) return body;
+    if (mac) {
+      return Padding(
+        padding: const EdgeInsets.all(12),
+        child: ShadDialog(
+          closeIcon: const HomeDialogClose(),
+          closeIconPosition: const ShadPosition(top: 21, right: 10),
+          padding: EdgeInsets.zero,
+          radius: BorderRadius.circular(16),
+          removeBorderRadiusWhenTiny: false,
+          backgroundColor: isDark ? tokens.cardBg : tokens.workspaceBg,
+          border: Border.all(color: tokens.border, width: .5),
+          constraints: const BoxConstraints(maxWidth: 496, maxHeight: 600),
+          scrollable: false,
+          child: LayoutBuilder(
+            builder: (context, bounds) {
+              // Allow the entire panel to scroll in very short windows.
+              final minHeight = 120 + 10 * MediaQuery.textScalerOf(context).scale(14);
+              if (bounds.maxHeight >= minHeight) return body;
+              return SingleChildScrollView(
+                primary: false,
+                child: SizedBox(height: minHeight, child: body),
+              );
+            },
+          ),
+        ),
+      );
+    }
     return ShadDialog(
       closeIcon: const HomeDialogClose(),
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
