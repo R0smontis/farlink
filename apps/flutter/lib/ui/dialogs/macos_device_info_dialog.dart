@@ -81,7 +81,7 @@ class MacDeviceInfoDialog extends StatelessWidget {
           if (action != null) ...[
             Container(height: .5, color: line),
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
+              padding: const EdgeInsets.symmetric(vertical: 1),
               child: Align(alignment: Alignment.centerRight, child: action),
             ),
           ],
