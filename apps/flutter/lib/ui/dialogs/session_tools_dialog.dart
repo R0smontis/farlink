@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
-import '../../core/farlink_ffi.dart';
 
 import '../../core/session_displays.dart';
 
@@ -223,7 +222,7 @@ class _SessionToolsDialogState extends ConsumerState<_SessionToolsDialog> {
       }
       return response;
     }
-    return FarlinkCoreFfi.activeInstance?.sessionTool(widget.remoteId, request);
+    return ref.read(sessionDisplayToolProvider)(widget.remoteId, request);
   }
 
   void _readback() {

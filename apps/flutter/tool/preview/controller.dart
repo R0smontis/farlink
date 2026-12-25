@@ -1,0 +1,643 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:farlink_app/core/farlink_controller.dart';
+import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/native_bridge.dart';
+import 'package:farlink_app/core/session_media.dart';
+import 'package:farlink_app/core/session_displays.dart';
+import 'package:flutter/widgets.dart';
+
+import 'displays.dart';
+import 'files.dart';
+
+const _media = String.fromEnvironment('PREVIEW_MEDIA');
+String _asset(String name) {
+  if (_media.isEmpty) return '';
+  final file = File('$_media/$name.png');
+  return file.existsSync() ? file.path : '';
+}
+
+List<QuickLaunchItem> _apps() => [
+  for (final (key, label) in const [
+    ('Calculator', '计算器'),
+    ('Notes', '备忘录'),
+    ('Preview', '预览'),
+    ('Maps', '地图'),
+    ('Tools', '远程工具箱'),
+    ('Explorer', '文件资源管理器'),
+    ('Taskmgr', '任务管理器'),
+    ('System', '系统信息'),
+    ('Terminal', '终端'),
+    ('Browser', '浏览器'),
+  ])
+    QuickLaunchItem(
+      id: key,
+      title: label,
+      command: 'demo://$key',
+      iconBase64: _asset(key).isEmpty
+          ? ''
+          : base64Encode(File(_asset(key)).readAsBytesSync()),
+    ),
+];
+
+class PreviewController extends FarlinkController {
+  PreviewController()
+    : super(autoStartCore: false, persistLocalUiPrefs: false) {
+    attachSessionWindowHandlers();
+    state = FarlinkAppState(
+      selectedDeviceId: '120010001',
+      quickLaunchByDevice: {
+        '120010001': apps.take(5).toList(),
+        '120010002': apps.take(4).toList(),
+      },
+      snapshot: _snapshot(),
+    );
+  }
+
+  final apps = _apps();
+  final app = ValueNotifier('');
+  final _files = <String, PreviewFiles>{};
+  final _displays = <String, PreviewDisplays>{};
+  final _devices = <String, Map<String, dynamic>>{
+    '120010001': {
+      'display_name': '983',
+      'platform': 'windows',
+      'online': true,
+      'thumbnail_path': _asset('Windows'),
+      'device_info_json': jsonEncode({
+        'device_model': 'ROG STRIX B850-G GAMING WIFI S',
+        'os_version': 'Windows 11 64-bit',
+        'cpu': 'AMD Ryzen 7 9800X3D 8-Core Processor',
+        'gpu': 'NVIDIA GeForce RTX 5080',
+        'memory_gb': 48,
+        'app_version': '1.8.1',
+      }),
+    },
+    '120010002': {
+      'display_name': 'Mac mini',
+      'platform': 'macos',
+      'online': true,
+      'thumbnail_path': _asset('Mac'),
+      'device_info_json':
+          '{"os_version":"macOS 27.3","cpu":"Apple M4","memory_gb":24}',
+    },
+    '120010003': {
+      'display_name': 'DESKTOP-10',
+      'platform': 'windows',
+      'device_info_json': '{"os_version":"Windows 10 Pro"}',
+    },
+    '120010004': {'display_name': 'Ubuntu', 'platform': 'linux'},
+    '120010006': {'display_name': 'DESKTOP-02', 'platform': 'windows'},
+    '120010005': {
+      'display_name': 'Android 手机',
+      'platform': 'android',
+      'online': true,
+      'device_info_json':
+          '{"os_version":"Android","device_model":"Xiaomi 15S Pro"}',
+    },
+  };
+
+  RemoteSessionState? _desktop;
+  Timer? _connecting;
+  int _attempt = 0;
+
+  bool _allowAssist = true;
+  String _accessCode = 'DEMO42';
+  String _lanCode = 'DEMO88';
+  int _codeSequence = 100;
+
+  @override
+  int sendRemoteAssistRequest(bool enabled) {
+    _allowAssist = enabled;
+    _publish();
+    return 0;
+  }
+
+  // Keep the real form's validation and error handling. Only its in-memory
+  // backend changes. Never use a saved account or a system credential.
+  @override
+  Map<String, dynamic>? sendHostPasswordCommand(Map<String, dynamic> request) {
+    switch (request['op']) {
+      case 'refresh_host_password':
+        _accessCode = 'DEMO${++_codeSequence}';
+      case 'refresh_lan_password':
+        _lanCode = 'DEMO${++_codeSequence}';
+      case 'set_host_password':
+        _accessCode = request['password'] as String;
+      case 'set_lan_password':
+        _lanCode = request['password'] as String;
+      default:
+        return null;
+    }
+    _publish();
+    return {'ok': true};
+  }
+
+  CoreSnapshot _snapshot() => CoreSnapshot(
+    coreLoaded: true,
+    local: LocalDeviceState(
+      deviceId: '100200300',
+      hostName: 'MacBook Pro',
+      password: _accessCode,
+      platform: 'macos',
+      version: '1.8.1',
+      signalConnected: true,
+      signalStatus: 'connected',
+      lanAvailable: true,
+      lanListening: true,
+      lanAddress: '192.0.2.7',
+      lanPassword: _lanCode,
+      fileTransferSavePath: '',
+      allowSameAccountControl: true,
+      allowRemoteAssist: _allowAssist,
+      hostFileTransferAllowed: true,
+    ),
+    permissions: const PermissionState(
+      platform: 'macos',
+      screenRecording: true,
+      accessibility: true,
+    ),
+    devices: [
+      for (final item in _devices.entries)
+        DeviceEntry.fromJson({
+          ...item.value,
+          'id': item.key,
+          'presence_known': true,
+          'auto_paired': true,
+          if (item.value['online'] != true)
+            'wake_mac': '02:00:00:00:00:${item.key.substring(7)}',
+        }),
+    ],
+    sessions: [
+      if (_desktop case final s?) s,
+      if (state.fileTransferRemoteId case final id?)
+        if (id != _desktop?.remoteId)
+          RemoteSessionState(
+            remoteId: id,
+            displayName: _name(id),
+            status: 'connected',
+          ),
+    ],
+  );
+
+  String _name(String id) => _devices[id]?['display_name'] as String? ?? id;
+  String _platform(String id) =>
+      _devices[id]?['platform'] as String? ?? 'windows';
+  void _publish() => state = state.copyWith(snapshot: _snapshot());
+  void _update(RemoteSessionState Function(RemoteSessionState) edit) {
+    if (_desktop case final s?) {
+      _desktop = edit(s);
+      _publish();
+    }
+  }
+
+  @override
+  Future<void> connectLan({
+    required String address,
+    required int port,
+    required String password,
+    bool rememberPassword = false,
+    String savedDeviceId = '',
+    bool viewOnly = false,
+  }) => connectById(
+    remoteId: savedDeviceId.isEmpty ? '$address:$port' : savedDeviceId,
+    password: '',
+    viewOnly: viewOnly,
+  );
+
+  @override
+  Future<void> connectById({
+    required String remoteId,
+    required String password,
+    bool rememberPassword = false,
+    bool viewOnly = false,
+  }) async {
+    final request = ++_attempt;
+    _connecting?.cancel();
+    final name = _name(remoteId);
+    final id = await FarlinkNativeBridge.openSessionWindow(
+      title: name,
+      width: 1120,
+      height: 663,
+    );
+    if (!mounted || _attempt != request) return;
+    if (id == null) {
+      emitToast('未能打开远控预览窗口', isError: true);
+      return;
+    }
+    app.value = '';
+    final displays = _displays.putIfAbsent(remoteId, PreviewDisplays.new);
+    _desktop = RemoteSessionState(
+      remoteId: remoteId,
+      displayName: name,
+      platform: _platform(remoteId),
+      connectionPhase: 'connecting',
+      connectionDetail: '正在连接模拟桌面…',
+      watchOnly: viewOnly,
+    );
+    state = state.copyWith(
+      activeSessionId: remoteId,
+      sessionViewId: id,
+      snapshot: _snapshot(),
+      sessionOverrides: {},
+      clearTextureId: true,
+    );
+    _connecting = Timer(const Duration(milliseconds: 650), () {
+      if (!mounted || _attempt != request) return;
+      final prefs = _devices[remoteId];
+      final fps = prefs?['preferred_fps'] as int? ?? 120;
+      final mode = prefs?['preferred_connection_mode'] as String? ?? 'auto';
+      _desktop = displays.apply(
+        RemoteSessionState(
+          remoteId: remoteId,
+          displayName: _name(remoteId),
+          platform: _platform(remoteId),
+          status: 'connected',
+          connectionMode: mode,
+          traversal: _route(mode),
+          qualityPreset: prefs?['preferred_quality_preset'] as int? ?? 0,
+          watchOnly: viewOnly,
+          elapsedSeconds: 0,
+          targetFps: fps,
+          fps: fps,
+          supportsHighFps: true,
+          maxFps: 240,
+          supportsPowerActions: true,
+          hostMuteSupported: true,
+          privacyAvailable: true,
+          trueColor: true,
+          bitrateCapBps: 60000000,
+          ctrlCommandSwap: false,
+          superScreen: const SessionSuperScreenState(supported: true),
+          media: const SessionMediaState(
+            binding: 1,
+            chroma: '444',
+            decodedBits: 8,
+            texture: 'bgra8',
+            audioDataEncrypted: true,
+            trueColorRequested: true,
+          ),
+          network: SessionNetworkStats(
+            rttMs: 1,
+            frameLatencyMs: 6.5,
+            receiveFps: fps,
+            rasterFps: fps,
+            playoutWaitMs: 0.2,
+            videoBitrateBps: 29600000,
+            videoLoss: 0,
+            encrypted: true,
+            codecName: 'H.265',
+            hardwareEncoder: true,
+            hardwareDecoder: true,
+            captureMethod: _platform(remoteId) == 'macos'
+                ? 'ScreenCaptureKit'
+                : 'DXGI',
+            clientIp: '192.0.2.10',
+            remoteIp: '192.0.2.12',
+            remoteVersion: '1.8.1',
+          ),
+        ),
+      );
+      _publish();
+    });
+  }
+
+  @override
+  Future<void> disconnectActiveSession({
+    bool keepVirtualDisplay = false,
+  }) async {
+    final request = ++_attempt;
+    _connecting?.cancel();
+    final id = state.activeSessionId;
+    await super.disconnectActiveSession(keepVirtualDisplay: keepVirtualDisplay);
+    if (!mounted || request != _attempt) return;
+    if (!keepVirtualDisplay) _displays.remove(id);
+    _desktop = null;
+    app.value = '';
+    _publish();
+  }
+
+  @override
+  bool get standaloneFileTransferSupported => true;
+
+  @override
+  PreviewFiles fileTransferClient(String remoteId) => _files.putIfAbsent(
+    remoteId,
+    () => PreviewFiles(
+      windows: _platform(remoteId) == 'windows',
+      thumbnail: apps[2].iconBase64,
+    ),
+  );
+
+  @override
+  Future<void> openFileTransferForDevice({
+    required DeviceEntry device,
+    String password = '',
+    bool rememberPassword = false,
+  }) async {
+    await openStandaloneFileTransferWindow(
+      remoteId: device.id,
+      displayName: device.displayName,
+    );
+  }
+
+  @override
+  Future<bool> openStandaloneFileTransferWindow({
+    required String remoteId,
+    required String displayName,
+  }) async {
+    if (_desktop?.remoteId == remoteId && _desktop?.watchOnly == true) {
+      emitToast('仅观看模式不能传输文件', isError: true);
+      return false;
+    }
+    final opened = await super.openStandaloneFileTransferWindow(
+      remoteId: remoteId,
+      displayName: displayName,
+    );
+    if (mounted) {
+      _publish();
+      if (!opened) emitToast('未能打开文件传输预览窗口', isError: true);
+    }
+    return opened;
+  }
+
+  @override
+  Future<void> closeFileTransferWindow() async {
+    await super.closeFileTransferWindow();
+    if (mounted) _publish();
+  }
+
+  @override
+  Stream<List<RemoteInstalledApp>> remoteInstalledApps(
+    DeviceEntry device, {
+    String password = '',
+    bool rememberPassword = false,
+  }) async* {
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    yield [
+      for (final item in apps)
+        RemoteInstalledApp(
+          name: item.title,
+          path: item.command,
+          iconBase64: item.iconBase64,
+        ),
+    ];
+  }
+
+  @override
+  bool launchRemoteApp(String remoteId, String application, {String? title}) {
+    if (remoteId != _desktop?.remoteId) return false;
+    app.value = title ?? application;
+    return true;
+  }
+
+  @override
+  Future<void> launchRemoteAppWhenReady(
+    String remoteId,
+    String application, {
+    String? title,
+  }) async {
+    launchRemoteApp(remoteId, application, title: title);
+  }
+
+  @override
+  void renameDevice(String remoteId, String alias) {
+    final row = _devices[remoteId];
+    if (row == null) return;
+    row['host_name'] ??= row['display_name'];
+    row['display_name'] = alias.trim().isEmpty
+        ? row['host_name']
+        : alias.trim();
+    _publish();
+  }
+
+  @override
+  void deleteDevice(String remoteId) {
+    _devices.remove(remoteId);
+    _publish();
+  }
+
+  @override
+  bool updateDevicePreferences({
+    required DeviceEntry device,
+    required String connectionMode,
+    String lanAddress = '',
+    int lanPort = 52888,
+    int? qualityPreset,
+    int? targetFps,
+  }) {
+    _devices[device.id]?.addAll({
+      'preferred_connection_mode': connectionMode,
+      'preferred_lan_address': lanAddress,
+      'preferred_lan_port': lanPort,
+      'preferred_quality_preset': ?qualityPreset,
+      'preferred_fps': ?targetFps,
+    });
+    _publish();
+    return true;
+  }
+
+  @override
+  Future<bool> sendDevicePowerAction(
+    DeviceEntry device, {
+    required bool reboot,
+    String password = '',
+    bool rememberPassword = false,
+  }) async {
+    _devices[device.id]?['online'] = false;
+    _publish();
+    if (_desktop?.remoteId == device.id) await disconnectActiveSession();
+    if (!mounted) return false;
+    emitToast(reboot ? '模拟设备重启中' : '模拟设备已关机');
+    if (reboot) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (mounted) wakeDevice(device.wakeMac, deviceId: device.id);
+    }
+    return true;
+  }
+
+  @override
+  Future<bool> sendPowerAction({
+    required String remoteId,
+    required String op,
+    int? displayBinding,
+  }) async {
+    if (op == 'lock_windows_bound') {
+      app.value = '已锁定';
+      return true;
+    }
+    final device = state.snapshot.devices
+        .where((d) => d.id == remoteId)
+        .firstOrNull;
+    return device != null &&
+        await sendDevicePowerAction(
+          device,
+          reboot: op == 'reboot_remote_bound',
+        );
+  }
+
+  @override
+  void wakeDevice(String wakeMac, {String deviceId = ''}) {
+    final target = state.snapshot.devices
+        .where(
+          (d) => deviceId.isNotEmpty
+              ? d.id == deviceId
+              : wakeMac.isNotEmpty && d.wakeMac == wakeMac,
+        )
+        .firstOrNull;
+    if (target == null) return;
+    _devices[target.id]?['online'] = true;
+    _publish();
+    emitToast('模拟设备已开机');
+  }
+
+  Map<String, dynamic>? tool(String id, Map<String, dynamic> request) {
+    if (id != _desktop?.remoteId) return null;
+    final displays = _displays[id]!;
+    return displays.handle(request, () => _update(displays.apply));
+  }
+
+  @override
+  void setWatchOnly(bool watchOnly) {
+    _update((s) => s.copyWith(watchOnly: watchOnly));
+    emitToast(watchOnly ? '已切换至观看模式' : '已返回操作模式');
+  }
+
+  @override
+  void setAudioMuted(bool muted) =>
+      _update((s) => s.copyWith(audioMuted: muted));
+  @override
+  void setHostMute(bool muted) => _update((s) => s.copyWith(hostMute: muted));
+  @override
+  void setVolumePercent(int percent) =>
+      _update((s) => s.copyWith(volumePercent: percent));
+  @override
+  void setPrivacyScreen(bool enabled) =>
+      _update((s) => s.copyWith(privacyActive: enabled));
+  @override
+  void setCtrlCommandSwap(String remoteId, bool enabled) =>
+      _update((s) => s.copyWith(ctrlCommandSwap: enabled));
+  @override
+  Future<void> toggleSessionMicrophone(String remoteId, int? binding) async {
+    _update(
+      (s) => s.copyWith(
+        media: _mediaState(s, microphone: !s.media.microphoneActive),
+      ),
+    );
+  }
+
+  @override
+  void suspendSessionMicrophone() {
+    if (_desktop?.media.microphoneActive == true) {
+      _update((s) => s.copyWith(media: _mediaState(s, microphone: false)));
+    }
+  }
+
+  SessionMediaState _mediaState(
+    RemoteSessionState s, {
+    bool? hdr,
+    bool? color,
+    bool? microphone,
+  }) {
+    final h = hdr ?? s.media.hdrActive;
+    final c = color ?? s.trueColor;
+    return SessionMediaState(
+      binding: 1,
+      trueColorRequested: c,
+      chroma: c ? '444' : '420',
+      decodedBits: h ? 10 : 8,
+      texture: h ? 'hdr10' : 'bgra8',
+      hdrActive: h,
+      hdrRequested: h,
+      hdrInput: h,
+      audioDataEncrypted: true,
+      microphoneActive: microphone ?? s.media.microphoneActive,
+    );
+  }
+
+  @override
+  void setSessionTrueColor(RemoteSessionState expected, bool enabled) =>
+      _update(
+        (s) => s.copyWith(
+          trueColor: enabled,
+          media: _mediaState(s, color: enabled),
+        ),
+      );
+  @override
+  void setSessionHdr(RemoteSessionState expected, bool enabled) =>
+      _update((s) => s.copyWith(media: _mediaState(s, hdr: enabled)));
+
+  @override
+  void setSessionQuality({
+    int? qualityPreset,
+    int? targetFps,
+    int? bitrateCapBps,
+    bool? customBitrate,
+  }) => _update(
+    (s) => s.copyWith(
+      qualityPreset: qualityPreset,
+      targetFps: targetFps,
+      fps: targetFps,
+      network: s.network.mergeFromJson({
+        if (targetFps != null) 'receive_fps': targetFps,
+        if (targetFps != null) 'raster_fps': targetFps,
+        if (bitrateCapBps != null)
+          'video_bitrate_bps': bitrateCapBps == 0
+              ? 29600000
+              : (bitrateCapBps * .85).round(),
+      }),
+      customBitrateEnabled: customBitrate,
+      bitrateCapBps: bitrateCapBps,
+      customBitrateMbps: bitrateCapBps == null
+          ? null
+          : bitrateCapBps ~/ 1000000,
+    ),
+  );
+
+  String _route(String mode) => switch (mode) {
+    'p2p' => 'direct',
+    'relay' => 'relay',
+    _ => 'lan',
+  };
+
+  @override
+  Future<String?> switchSessionConnectionMode(
+    String remoteId,
+    String mode, {
+    String? lanAddress,
+    int? lanPort,
+    bool persist = false,
+  }) async {
+    if (remoteId != _desktop?.remoteId) return '会话已关闭';
+    if (persist) _devices[remoteId]?['preferred_connection_mode'] = mode;
+    _update((s) => s.copyWith(connectionMode: mode, traversal: _route(mode)));
+    return null;
+  }
+
+  @override
+  void setSuperScreen({
+    required bool enabled,
+    int width = 0,
+    int height = 0,
+    int fps = 0,
+  }) => _update(
+    (s) => s.copyWith(
+      superScreen: s.superScreen.copyWith(
+        enabled: enabled,
+        width: width,
+        height: height,
+        fps: fps,
+      ),
+    ),
+  );
+
+  @override
+  void dispose() {
+    _connecting?.cancel();
+    FarlinkNativeBridge.setFileTransferWindowCloseHandler(null);
+    app.dispose();
+    super.dispose();
+  }
+}

@@ -31,6 +31,10 @@ import 'view_mode_toolbar.dart';
 import 'view_annotations.dart';
 import 'windows_hdr_panels.dart';
 
+/// An offline desktop can provide a frame without allocating a video texture.
+/// The production viewport, overlays, display tabs and zoom stay in place.
+final desktopFrameProvider = Provider<Widget?>((_) => null);
+
 /// ② 会话窗口 (`ControlDeviceWindowController` + `RemoteFrameViewController`
 /// + `HotZoneOverlay` + SmallWindow top bar/error view in 05-界面结构.md).
 class ControlDeviceView extends ConsumerStatefulWidget {
@@ -43,6 +47,7 @@ class ControlDeviceView extends ConsumerStatefulWidget {
 class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     with WidgetsBindingObserver, WindowListener {
   final _transformCtrl = TransformationController();
+  late final bool _externalFrame;
   final _focusNode = FocusNode();
   double _zoomScale = 1.0;
   final _zoomPercent = ValueNotifier(100);
@@ -228,7 +233,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   void _syncPointerLockAndCursor() {
-    if (!mounted || !context.mounted) return;
+    if (!mounted || !context.mounted || _externalFrame) return;
     final appState = ref.read(farlinkControllerProvider);
     if (appState.mobileViewer) return;
     final session = appState.activeSession;
@@ -416,7 +421,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       }
       return KeyEventResult.ignored;
     }
-    if (!node.hasPrimaryFocus || !_canFocusViewport) {
+    if (_externalFrame || !node.hasPrimaryFocus || !_canFocusViewport) {
       return KeyEventResult.ignored;
     }
     if ((_pointerLocked || _pointerLockRequested || _altPointer || _autoLockEscaped) &&
@@ -636,7 +641,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _controller.setSessionViewportFocused(previous, false);
     }
     if (next != null) _controller.setSessionViewportFocused(next, true);
-    final wantSystemCapture = next != null;
+    final wantSystemCapture = next != null && !_externalFrame;
     if (wantSystemCapture != _systemKeyCaptureActive) {
       _systemKeyCaptureActive = wantSystemCapture;
       unawaited(FarlinkNativeBridge.setSystemKeyCapture(wantSystemCapture));
@@ -920,6 +925,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void initState() {
     super.initState();
     _controller = ref.read(farlinkControllerProvider.notifier);
+    _externalFrame = ref.read(desktopFrameProvider) != null;
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
@@ -1779,6 +1785,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final mac = defaultTargetPlatform == TargetPlatform.macOS;
     final hdrBinding = session.hdrBinding;
     final texture = state.activeTextureId;
+    final frame = ref.watch(desktopFrameProvider);
     final panels = defaultTargetPlatform == TargetPlatform.windows &&
             hdrBinding != null && !state.mobileViewer && texture != null
         ? _hdrPanels : null;
@@ -1811,7 +1818,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               child: _VideoViewport(
                 textureId: state.activeTextureId,
                 mobileHdr: session.mobileHdr,
-                macHdr: mac && session.hdrInput ? desktopHdr : null,
+                desktopFrame: frame ?? (mac && session.hdrInput ? desktopHdr : null),
                 status: session.status,
                 connectionPhase: session.connectionPhase,
                 connectionDetail: session.connectionDetail,
@@ -2463,7 +2470,7 @@ class _VideoViewport extends StatelessWidget {
   const _VideoViewport({
     required this.textureId,
     required this.mobileHdr,
-    required this.macHdr,
+    required this.desktopFrame,
     required this.status,
     this.connectionPhase = '',
     this.connectionDetail = '',
@@ -2509,7 +2516,7 @@ class _VideoViewport extends StatelessWidget {
 
   final int? textureId;
   final bool mobileHdr;
-  final Widget? macHdr;
+  final Widget? desktopFrame;
   final String status;
   final String connectionPhase;
   final String connectionDetail;
@@ -2620,7 +2627,8 @@ class _VideoViewport extends StatelessWidget {
       );
     }
 
-    if (textureId == null ||
+    final hasPreview = mobileInsets == null && desktopFrame != null;
+    if ((textureId == null && !hasPreview) ||
         status != 'connected' ||
         sourceWidth <= 0 ||
         sourceHeight <= 0) {
@@ -2672,7 +2680,7 @@ class _VideoViewport extends StatelessWidget {
         }
         final video = mobileHdr
             ? _AndroidHdrSurface(textureId!)
-            : macHdr ?? Texture(textureId: textureId!, filterQuality: FilterQuality.medium);
+            : desktopFrame ?? Texture(textureId: textureId!, filterQuality: FilterQuality.medium);
         final picture = Center(
           child: SizedBox.fromSize(
             size: fitted,

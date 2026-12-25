@@ -45,13 +45,13 @@ Future<void> showFileTransferDialog(
     await showAndroidFileTransfer(context, controller, session: session);
     return;
   }
-  final client = FarlinkCoreFfi.activeInstance?.fileTransfers(session.remoteId);
+  final client = controller.fileTransferClient(session.remoteId);
   final String? unavailable;
   if (!session.isConnected) {
     unavailable = '请先连接设备，再打开文件传输。';
   } else if (session.watchOnly || session.viewOnlyLocked) {
     unavailable = '仅观看连接不能传输文件。请使用已授权的控制连接。';
-  } else if (!controller.hasLiveCore || client == null) {
+  } else if (client == null) {
     unavailable = '此窗口需要带文件传输接口的 Flutter 桌面核心。当前核心或移动端未提供该接口。';
   } else {
     unavailable = null;
@@ -176,7 +176,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
         : (session?.displayName.isNotEmpty == true
               ? session!.displayName
               : remoteId);
-    final client = FarlinkCoreFfi.activeInstance?.fileTransfers(remoteId);
+    final client = ctrl.fileTransferClient(remoteId);
     if (client == null || session == null || !session.isConnected) {
       final failed = session?.isFailed == true;
       return ColoredBox(
@@ -999,6 +999,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               _error = _transferError(
                 FarlinkFileTransferException(event.result['error'] as String),
               );
+            } else if (event.result['message'] == 'directory_changed') {
+              // Only refresh a directory that is still visible. A late event
+              // must never navigate to a path supplied by the peer.
+              final pane = event.result['local'] == true ? _local : _remote;
+              if (pane.path == event.result['path'] && !pane.loading &&
+                  pane.selected.isEmpty && !pane.pathFocusNode.hasFocus &&
+                  _validDestination(pane)) {
+                _load(pane, local: pane.isLocal, path: pane.path, recordHistory: false);
+              }
             } else if (event.result['message'] == 'queued') {
               _operationPending = false;
               _notice = '文件已加入传输队列。';

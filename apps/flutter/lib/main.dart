@@ -41,7 +41,7 @@ Future<void> main() async {
     });
   }
   if (Platform.isMacOS || Platform.isWindows) {
-    runWidget(const ProviderScope(child: _FarlinkMultiViewRoot()));
+    runWidget(const ProviderScope(child: FarlinkMultiViewRoot()));
   } else {
     runApp(const ProviderScope(child: FarlinkApp()));
   }
@@ -222,15 +222,16 @@ int? resolveMainViewId({
   return null;
 }
 
-class _FarlinkMultiViewRoot extends ConsumerStatefulWidget {
-  const _FarlinkMultiViewRoot();
+/// Shared by the desktop runner and the offline UI preview.
+class FarlinkMultiViewRoot extends ConsumerStatefulWidget {
+  const FarlinkMultiViewRoot({super.key});
 
   @override
-  ConsumerState<_FarlinkMultiViewRoot> createState() =>
+  ConsumerState<FarlinkMultiViewRoot> createState() =>
       _FarlinkMultiViewRootState();
 }
 
-class _FarlinkMultiViewRootState extends ConsumerState<_FarlinkMultiViewRoot>
+class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     with WidgetsBindingObserver {
   int? _mainViewId;
 

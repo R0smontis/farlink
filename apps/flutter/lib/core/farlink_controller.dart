@@ -569,12 +569,14 @@ class FarlinkAppState {
 class FarlinkController extends StateNotifier<FarlinkAppState> {
   FarlinkController({
     bool autoStartCore = true,
+    bool persistLocalUiPrefs = true,
     @visibleForTesting String? mobilePlatformForTesting,
   }) : assert(
          mobilePlatformForTesting == null ||
              mobilePlatformForTesting == 'android' ||
              mobilePlatformForTesting == 'ios',
        ),
+       _persistLocalUiPrefs = persistLocalUiPrefs,
        _mobilePlatform =
            mobilePlatformForTesting ??
            (FarlinkNativeBridge.isMobile
@@ -591,26 +593,33 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           unawaited(FarlinkNativeBridge.setCloseToTray(state.closeToTray));
         }
         if (Platform.isMacOS || Platform.isWindows) {
-          _sessionHandlersRegistered = true;
-          FarlinkNativeBridge.setSessionWindowHandlers(
-            onCloseRequested: () {
-              final handler = _sessionClosePromptHandler;
-              if (handler != null) {
-                handler();
-              } else {
-                unawaited(disconnectActiveSession());
-              }
-            },
-            onFullscreenChanged: (full) {
-              if (mounted && state.fullscreen != full) {
-                state = state.copyWith(fullscreen: full);
-              }
-            },
-          );
+          attachSessionWindowHandlers();
         }
         _initCore();
       }
     }
+  }
+
+  final bool _persistLocalUiPrefs;
+
+  @protected
+  void attachSessionWindowHandlers() {
+    _sessionHandlersRegistered = true;
+    FarlinkNativeBridge.setSessionWindowHandlers(
+      onCloseRequested: () {
+        final handler = _sessionClosePromptHandler;
+        if (handler != null) {
+          handler();
+        } else {
+          unawaited(disconnectActiveSession());
+        }
+      },
+      onFullscreenChanged: (full) {
+        if (mounted && state.fullscreen != full) {
+          state = state.copyWith(fullscreen: full);
+        }
+      },
+    );
   }
 
   final Map<String, ({double x, double y, double width, double height})>
@@ -666,6 +675,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   File? _localUiPrefsFile() {
+    if (!_persistLocalUiPrefs) return null;
     try {
       if (_mobilePlatform == 'android') return _androidPreferences;
       final home = Platform.environment['HOME'] ??
@@ -2991,12 +3001,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       hasLiveCore &&
       (Platform.isMacOS || Platform.isWindows);
 
+  FarlinkFileTransferClient? fileTransferClient(String remoteId) =>
+      _ffi?.fileTransfers(remoteId);
+
   bool canOpenStandaloneFileTransfer(RemoteSessionState session) =>
       standaloneFileTransferSupported &&
       session.isConnected &&
       !session.watchOnly &&
       !session.viewOnlyLocked &&
-      _ffi?.fileTransfers(session.remoteId) != null;
+      fileTransferClient(session.remoteId) != null;
 
   Future<bool> openStandaloneFileTransferWindow({
     required String remoteId,

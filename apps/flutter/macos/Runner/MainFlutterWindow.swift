@@ -1,5 +1,8 @@
 import Cocoa
 import FlutterMacOS
+#if FARLINK_PREVIEW
+import Carbon.HIToolbox
+#endif
 
 /// Flutter 3.50's back-buffer cache can hand a frame a surface of another
 /// size while a window's size flips back and forth, as it does when the title
@@ -27,6 +30,31 @@ enum SurfaceCacheGuard {
 
 class MainFlutterWindow: NSWindow {
   var closeToTrayEnabled = true
+
+  #if FARLINK_PREVIEW
+  // The multi-view debug engine can redispatch a Command-grave keyDown
+  // through another FlutterViewWrapper after the original window resigns.
+  // Cycle only this preview's regular windows, before Flutter sees the chord.
+  private var previewCycleMonitor: Any?
+  private func installPreviewWindowSwitching() {
+    previewCycleMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+      guard event.keyCode == kVK_ANSI_Grave,
+            flags == .command || flags == [.command, .shift],
+            NSApp.modalWindow == nil, let current = event.window ?? NSApp.keyWindow,
+            current.attachedSheet == nil else { return event }
+      let windows = NSApp.orderedWindows.filter {
+        $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain && !($0 is NSPanel)
+      }.sorted { $0.windowNumber < $1.windowNumber }
+      guard let index = windows.firstIndex(of: current) else { return event }
+      if windows.count > 1 && !event.isARepeat {
+        let step = flags.contains(.shift) ? windows.count - 1 : 1
+        windows[(index + step) % windows.count].makeKeyAndOrderFront(nil)
+      }
+      return nil
+    }
+  }
+  #endif
 
   // Flutter recognizes the pan asynchronously. NSApp.currentEvent can then
   // refer to a different event or window, so retain the initiating press.
@@ -114,6 +142,9 @@ class MainFlutterWindow: NSWindow {
       _ = self.setFrameAutosaveName("FarlinkMainWindow")
     }
     plugin.attachMainViewController(flutterViewController)
+    #if FARLINK_PREVIEW
+    installPreviewWindowSwitching()
+    #endif
 
     super.awakeFromNib()
     self.makeKeyAndOrderFront(nil)
