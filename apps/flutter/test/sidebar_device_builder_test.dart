@@ -12,6 +12,7 @@ import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
 import 'package:farlink_app/ui/split_home/workspace_header.dart';
 import 'package:farlink_app/ui/widgets/device_platform_icon.dart';
 import 'package:farlink_app/ui/widgets/home_icon.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -365,7 +366,9 @@ void main() {
         find.descendant(of: _sidebar, matching: find.byType(ListView)),
       );
       expect(list.childrenDelegate, isA<SliverChildBuilderDelegate>());
-      expect(list.childrenDelegate.estimatedChildCount, 1008);
+      // macOS folds the three spacer rows into the navigation rows.
+      final mac = defaultTargetPlatform == TargetPlatform.macOS;
+      expect(list.childrenDelegate.estimatedChildCount, mac ? 1005 : 1008);
       expect(_deviceRows.evaluate().length, lessThan(36));
       expect(label('Saved peer 999'), findsNothing);
 
@@ -405,5 +408,8 @@ void main() {
       expect(_scroll(tester).pixels, bottom);
       expect(_deviceRows.evaluate().length, lessThan(36));
     },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.linux, TargetPlatform.macOS, TargetPlatform.windows,
+    }),
   );
 }
