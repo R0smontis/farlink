@@ -3,8 +3,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
 
-/// The visible face and its feedback share the same 24 pt rounded rectangle.
-/// Keep the extra hit area transparent, including when the pointer is down.
+/// Mac dialog buttons stay unchanged on hover. Only the 24 pt face darkens
+/// or lightens on press, leaving the extra hit area transparent.
 class MacDialogButton extends StatefulWidget {
   const MacDialogButton(
     this.label,
@@ -44,6 +44,10 @@ class _MacDialogButtonState extends State<MacDialogButton> {
         ? Color(dark ? 0xFF0A84FF : 0xFF007AFF)
         : tokens.brandBlue;
     final base = filled ? accent : neutral;
+    final pressedFace = Color.alphaBlend(
+      Color(dark && !filled ? 0x24FFFFFF : 0x24000000),
+      base,
+    );
     final text = filled
         ? tokens.onBrand
         : dark
@@ -53,9 +57,6 @@ class _MacDialogButtonState extends State<MacDialogButton> {
       enabled: enabled,
       onPressed: widget.onPressed,
       statesController: _states,
-      // Mouse enter/exit owns hover. The touch defaults clear it on tap-up
-      // while a stationary desktop pointer is still over the button.
-      hoverStrategies: const ShadHoverStrategies(),
       height: 0,
       padding: const EdgeInsets.symmetric(vertical: 6),
       backgroundColor: _clear,
@@ -65,15 +66,6 @@ class _MacDialogButtonState extends State<MacDialogButton> {
         valueListenable: _states,
         builder: (context, states, child) {
           final pressed = enabled && states.contains(ShadState.pressed);
-          final hovered = enabled && states.contains(ShadState.hovered);
-          final overlay = dark && !filled
-              ? const Color(0xFFFFFFFF)
-              : const Color(0xFF000000);
-          final amount = pressed
-              ? .14
-              : hovered
-              ? (filled ? .08 : .04)
-              : 0.0;
           return Container(
             constraints: BoxConstraints(
               minWidth: widget.minWidth,
@@ -81,7 +73,7 @@ class _MacDialogButtonState extends State<MacDialogButton> {
             ),
             padding: const EdgeInsets.symmetric(horizontal: 9),
             decoration: BoxDecoration(
-              color: Color.alphaBlend(overlay.withValues(alpha: amount), base),
+              color: pressed ? pressedFace : base,
               borderRadius: BorderRadius.circular(6),
             ),
             child: child,

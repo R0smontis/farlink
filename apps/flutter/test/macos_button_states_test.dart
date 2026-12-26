@@ -9,7 +9,7 @@ void main() {
   for (final dark in [false, true]) {
     for (final primary in [false, true]) {
       testWidgets(
-        'Mac button paints only the face, dark=$dark primary=$primary',
+        'Mac dialog button only changes on press, dark=$dark primary=$primary',
         (tester) async {
           var calls = 0;
           await tester.pumpWidget(
@@ -47,18 +47,23 @@ void main() {
           await mouse.addPointer(location: Offset.zero);
           final center = rect.center;
           await mouse.moveTo(center);
+          await tester.pump();
+          expect(color(), normal);
+          await tester.pump(const Duration(milliseconds: 60));
+          expect(color(), normal);
           await tester.pumpAndSettle();
-          final hover = color();
-          expect(hover, isNot(normal));
+          expect(color(), normal);
+          expect(tester.getRect(face), rect);
           await mouse.down(center);
           await tester.pump(const Duration(milliseconds: 120));
-          expect(color(), isNot(hover));
           expect(color(), isNot(normal));
           expect(tester.getRect(face), rect);
           expect(calls, 0);
           await mouse.up();
+          await tester.pump();
+          expect(color(), normal);
           await tester.pumpAndSettle();
-          expect(color(), hover);
+          expect(color(), normal);
           expect(calls, 1);
           await mouse.down(center);
           await tester.pump(const Duration(milliseconds: 120));
