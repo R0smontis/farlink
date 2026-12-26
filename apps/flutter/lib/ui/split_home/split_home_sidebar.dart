@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
@@ -19,16 +18,22 @@ import '../widgets/device_platform_icon.dart';
 import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'incoming_sessions_button.dart';
+import 'windows_home_layout.dart';
 
+bool get _windows => WindowsHome.enabled;
 bool get _isMacOS => defaultTargetPlatform == TargetPlatform.macOS;
 
 // Keep the full 36 pt hit target around the 34 pt macOS highlight.
-EdgeInsets? get _rowMargin =>
-    _isMacOS ? const EdgeInsets.symmetric(vertical: 1) : null;
+EdgeInsets? get _rowMargin => _windows
+    ? const EdgeInsets.symmetric(vertical: 2)
+    : _isMacOS
+    ? const EdgeInsets.symmetric(vertical: 1)
+    : null;
 
 EdgeInsets _rowPadding({bool settings = false}) {
   if (_isMacOS) return EdgeInsets.only(left: settings ? 8 : 18, right: 10);
-  return EdgeInsets.only(left: Platform.isWindows ? 4 : 10, right: 10);
+  if (_windows) return const EdgeInsets.only(right: 12);
+  return const EdgeInsets.symmetric(horizontal: 10);
 }
 
 extension _SidebarStyle on FarlinkTokens {
@@ -39,8 +44,10 @@ extension _SidebarStyle on FarlinkTokens {
     bool selected = false,
     bool online = true,
   }) {
-    final color = online || selected ? textPrimary : textSecondary;
-    if (_isMacOS) {
+    final color = online || (selected && !_windows)
+        ? textPrimary
+        : textSecondary;
+    if (_isMacOS || _windows) {
       return TextStyle(
         fontSize: 14,
         height: 20 / 14,
@@ -117,7 +124,8 @@ class SplitHomeSidebar extends ConsumerWidget {
         expanded: state.myDevicesExpanded,
         onTap: ctrl.toggleMyDevicesExpanded,
       ),
-      if (!_isMacOS && state.myDevicesExpanded) const SizedBox(height: 2),
+      if (!_isMacOS && !_windows && state.myDevicesExpanded)
+        const SizedBox(height: 2),
     ];
     final trailing = <Widget>[
       if (state.myDevicesExpanded)
@@ -128,7 +136,7 @@ class SplitHomeSidebar extends ConsumerWidget {
           selected: state.section == HomeSection.allDevices,
           onTap: () => ctrl.selectSection(HomeSection.allDevices),
         ),
-      if (!_isMacOS) const SizedBox(height: 14),
+      if (!_isMacOS && !_windows) const SizedBox(height: 14),
       _SectionTreeHeader(
         key: const ValueKey('remote-assist'),
         icon: HomeGlyph.assistance,
@@ -137,7 +145,7 @@ class SplitHomeSidebar extends ConsumerWidget {
         onTap: ctrl.toggleRemoteAssistExpanded,
       ),
       if (state.remoteAssistExpanded) ...[
-        if (!_isMacOS) const SizedBox(height: 2),
+        if (!_isMacOS && !_windows) const SizedBox(height: 2),
         _SidebarNavRow(
           key: const ValueKey('start-assist'),
           leading: const HomeIcon(HomeGlyph.startAssist, size: 20),
@@ -158,17 +166,25 @@ class SplitHomeSidebar extends ConsumerWidget {
     Map<String, int>? indices;
 
     return Container(
-      width: _isMacOS ? 240 : 224,
+      width: _windows
+          ? WindowsHome.sidebar
+          : _isMacOS
+          ? 240
+          : 224,
       decoration: BoxDecoration(
-        color: tokens._macLight ? const Color(0xFFF8F8F8) : tokens.sidebarBg,
-        border: _isMacOS
+        color: _windows
+            ? WindowsHome.chrome(tokens)
+            : tokens._macLight
+            ? const Color(0xFFF8F8F8)
+            : tokens.sidebarBg,
+        border: _isMacOS || _windows
             ? null
             : Border(right: BorderSide(color: tokens.separator)),
       ),
       child: Column(
         children: [
           // Top drag region + room for macOS traffic lights or Windows/Linux brand
-          Platform.isMacOS
+          _isMacOS
               ? GestureDetector(
                   behavior: HitTestBehavior.translucent,
                   onPanStart: (_) =>
@@ -179,19 +195,24 @@ class SplitHomeSidebar extends ConsumerWidget {
                 )
               : DragToMoveArea(
                   child: Container(
-                    height: 54,
+                    height: _windows ? WindowsHome.caption : 54,
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     alignment: Alignment.centerLeft,
                     child: Row(
                       children: [
-                        const FarlinkAppIconBadge(size: 26, borderRadius: 7),
+                        FarlinkAppIconBadge(
+                          size: _windows ? 22 : 26,
+                          borderRadius: _windows ? 6 : 7,
+                        ),
                         const SizedBox(width: 9),
                         Text(
                           'Farlink',
                           style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
+                            fontSize: _windows ? 12 : 15,
+                            fontWeight: _windows
+                                ? FontWeight.w500
+                                : FontWeight.w700,
                             letterSpacing: 0.2,
                             color: tokens.textPrimary,
                           ),
@@ -203,7 +224,9 @@ class SplitHomeSidebar extends ConsumerWidget {
           if (!state.mobileViewer) const IncomingSessionsButton(),
           Expanded(
             child: ListView.builder(
-              padding: EdgeInsets.symmetric(horizontal: _isMacOS ? 8 : 10),
+              padding: _windows
+                  ? const EdgeInsets.fromLTRB(4, 6, 4, 6)
+                  : EdgeInsets.symmetric(horizontal: _isMacOS ? 8 : 10),
               itemCount: trailingStart + trailing.length,
               findChildIndexCallback: (key) {
                 if (key is _SidebarDeviceKey) {
@@ -256,8 +279,19 @@ class SplitHomeSidebar extends ConsumerWidget {
           ),
           // Keep settings pinned below the scrollable tree.
           if (!state.mobileViewer)
-            Padding(
-              padding: _isMacOS
+            Container(
+              decoration: _windows
+                  ? BoxDecoration(
+                      border: Border(
+                        top: BorderSide(
+                          color: tokens.textMuted.withValues(alpha: .14),
+                        ),
+                      ),
+                    )
+                  : null,
+              padding: _windows
+                  ? const EdgeInsets.fromLTRB(4, 7, 4, 8)
+                  : _isMacOS
                   ? const EdgeInsets.fromLTRB(8, 4, 8, 12)
                   : const EdgeInsets.fromLTRB(10, 4, 10, 12),
               child: _SidebarSettingsRow(
@@ -310,9 +344,9 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
         behavior: _isMacOS ? HitTestBehavior.opaque : null,
         onTap: widget.onTap,
         child: Container(
-          height: 34,
+          height: _windows ? 36 : 34,
           margin: _rowMargin,
-          padding: const EdgeInsets.symmetric(horizontal: 8),
+          padding: EdgeInsets.symmetric(horizontal: _windows ? 13 : 8),
           decoration: tokens._rowDecoration(hovered: _hovered),
           child: Row(
             children: [
@@ -321,7 +355,7 @@ class _SectionTreeHeaderState extends State<_SectionTreeHeader> {
               Expanded(
                 child: Text(
                   widget.label,
-                  maxLines: _isMacOS ? 1 : null,
+                  maxLines: _isMacOS || _windows ? 1 : null,
                   overflow: _isMacOS ? TextOverflow.ellipsis : null,
                   style: tokens._labelStyle(header: true),
                 ),
@@ -409,7 +443,9 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
     final activeOnline = d.online || d.connected || (d.lan && !d.presenceKnown);
 
     return Padding(
-      padding: _isMacOS ? EdgeInsets.zero : const EdgeInsets.only(bottom: 2),
+      padding: _isMacOS || _windows
+          ? EdgeInsets.zero
+          : const EdgeInsets.only(bottom: 2),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
@@ -426,9 +462,9 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
             ),
             child: Row(
               children: [
-                if (Platform.isWindows) ...[
+                if (_windows) ...[
                   Container(
-                    width: 3,
+                    width: 4,
                     height: widget.selected ? 16 : 0,
                     decoration: BoxDecoration(
                       color: widget.selected
@@ -437,7 +473,7 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
-                  const SizedBox(width: 7),
+                  const SizedBox(width: 16),
                 ],
                 SizedBox(
                   width: 12,
@@ -456,13 +492,25 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
                         )
                       : null,
                 ),
-                SizedBox(width: _isMacOS ? 5 : 4),
+                SizedBox(
+                  width: _windows
+                      ? 6
+                      : _isMacOS
+                      ? 5
+                      : 4,
+                ),
                 PlatformRoundedTile(device: d, size: 20, active: activeOnline),
-                SizedBox(width: _isMacOS ? 8 : 9),
+                SizedBox(
+                  width: _windows
+                      ? 12
+                      : _isMacOS
+                      ? 8
+                      : 9,
+                ),
                 Expanded(
                   child: Text(
                     d.displayName.isNotEmpty ? d.displayName : d.id,
-                    maxLines: _isMacOS ? 1 : null,
+                    maxLines: _isMacOS || _windows ? 1 : null,
                     overflow: TextOverflow.ellipsis,
                     style: tokens._labelStyle(
                       selected: widget.selected,
@@ -505,7 +553,9 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     return Padding(
-      padding: _isMacOS ? EdgeInsets.zero : const EdgeInsets.only(bottom: 2),
+      padding: _isMacOS || _windows
+          ? EdgeInsets.zero
+          : const EdgeInsets.only(bottom: 2),
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
@@ -524,9 +574,9 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
             ),
             child: Row(
               children: [
-                if (Platform.isWindows) ...[
+                if (_windows) ...[
                   Container(
-                    width: 3,
+                    width: 4,
                     height: widget.selected ? 16 : 0,
                     decoration: BoxDecoration(
                       color: widget.selected
@@ -535,18 +585,24 @@ class _SidebarNavRowState extends State<_SidebarNavRow> {
                       borderRadius: BorderRadius.circular(2),
                     ),
                   ),
-                  const SizedBox(width: 23),
+                  const SizedBox(width: 34),
                 ] else
                   SizedBox(width: _isMacOS ? 17 : 16),
                 SizedBox.square(
                   dimension: 20,
                   child: Center(child: widget.leading),
                 ),
-                SizedBox(width: _isMacOS ? 8 : 9),
+                SizedBox(
+                  width: _windows
+                      ? 12
+                      : _isMacOS
+                      ? 8
+                      : 9,
+                ),
                 Expanded(
                   child: Text(
                     widget.label,
-                    maxLines: _isMacOS ? 1 : null,
+                    maxLines: _isMacOS || _windows ? 1 : null,
                     overflow: TextOverflow.ellipsis,
                     style: tokens._labelStyle(selected: widget.selected),
                   ),
@@ -594,9 +650,9 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
           ),
           child: Row(
             children: [
-              if (Platform.isWindows) ...[
+              if (_windows) ...[
                 Container(
-                  width: 3,
+                  width: 4,
                   height: 16,
                   decoration: BoxDecoration(
                     color: widget.selected
@@ -611,14 +667,14 @@ class _SidebarSettingsRowState extends State<_SidebarSettingsRow> {
                 widget.selected
                     ? HomeGlyph.settingsSelected
                     : HomeGlyph.settings,
-                size: _isMacOS ? 18 : 17,
+                size: _isMacOS || _windows ? 18 : 17,
                 color: widget.selected ? tokens.brandBlue : tokens.textPrimary,
               ),
               SizedBox(width: _isMacOS ? 7 : 9),
               Expanded(
                 child: Text(
                   '设置',
-                  maxLines: _isMacOS ? 1 : null,
+                  maxLines: _isMacOS || _windows ? 1 : null,
                   overflow: TextOverflow.ellipsis,
                   style: tokens._labelStyle(selected: widget.selected),
                 ),

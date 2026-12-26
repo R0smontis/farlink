@@ -18,6 +18,7 @@ import '../widgets/macos_surface.dart';
 import '../widgets/home_icon.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
+import 'windows_home_layout.dart';
 
 bool get _useMacHeader => defaultTargetPlatform == TargetPlatform.macOS;
 
@@ -25,6 +26,7 @@ bool get _useMacHeader => defaultTargetPlatform == TargetPlatform.macOS;
 class WorkspaceHeader extends ConsumerStatefulWidget {
   const WorkspaceHeader({
     super.key,
+    this.onAddFavorite,
     required this.onOpenAccount,
     required this.onRenameDevice,
     required this.onDeleteDevice,
@@ -32,6 +34,7 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   });
 
   final VoidCallback onOpenAccount;
+  final VoidCallback? onAddFavorite;
   final void Function(DeviceEntry device) onRenameDevice;
   final void Function(DeviceEntry device) onDeleteDevice;
   final void Function(DeviceEntry device)? onEditPreferences;
@@ -111,7 +114,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
-    final isWindowsDesktop = Platform.isWindows;
+    final isWindowsDesktop = WindowsHome.enabled;
     final isMac = _useMacHeader;
     final brightness = ShadTheme.of(context).brightness;
     final device = state.section == HomeSection.deviceDetail
@@ -156,25 +159,81 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         ),
     ];
 
+    final pageTitle = _buildLeftContext(
+      state.section,
+      device,
+      isFavorite,
+      tokens,
+      ctrl,
+    );
+    if (isWindowsDesktop) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ColoredBox(
+            color: WindowsHome.chrome(tokens),
+            child: SizedBox(
+              key: const ValueKey('windows-caption'),
+              height: WindowsHome.caption,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onPanStart: (_) =>
+                          unawaited(windowManager.startDragging()),
+                      onDoubleTap: _toggleMaximized,
+                    ),
+                  ),
+                  ...actionButtons,
+                  Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 4),
+                    width: 1,
+                    height: 20,
+                    color: tokens.textMuted.withValues(alpha: .2),
+                  ),
+                  _HomeWindowsCaptionControls(brightness: brightness),
+                ],
+              ),
+            ),
+          ),
+          if (state.section != HomeSection.settings)
+            LayoutBuilder(
+              builder: (context, box) => Container(
+                key: const ValueKey('windows-page-heading'),
+                height: WindowsHome.heading,
+                padding: EdgeInsets.symmetric(
+                  horizontal: WindowsHome.gutter(box.maxWidth),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(child: pageTitle),
+                    if (state.section == HomeSection.favorites &&
+                        widget.onAddFavorite != null)
+                      ShadButton.outline(
+                        onPressed: widget.onAddFavorite,
+                        height: 32,
+                        foregroundColor: tokens.textPrimary,
+                        backgroundColor: WindowsHome.card(tokens),
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: const Text('添加收藏设备'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
     final headerForeground = Padding(
       padding: isMac
           ? const EdgeInsets.only(left: 36, right: 8)
-          : EdgeInsets.only(left: 28, right: isWindowsDesktop ? 0 : 24),
+          : const EdgeInsets.only(left: 28, right: 24),
       child: Row(
         children: [
-          Expanded(
-            child: _buildLeftContext(
-              state.section,
-              device,
-              isFavorite,
-              tokens,
-              ctrl,
-            ),
-          ),
-          if (isWindowsDesktop) ...[
-            Row(mainAxisSize: MainAxisSize.min, children: actionButtons),
-            const SizedBox(width: 8),
-          ] else if (isMac)
+          Expanded(child: pageTitle),
+          if (isMac)
             MacGlassSurface(
               radius: 19,
               capsule: true,
@@ -221,9 +280,6 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       height: isMac ? 52 : 54,
       decoration: BoxDecoration(
         color: isMac ? tokens.workspaceBg : tokens.sidebarBg,
-        border: isWindowsDesktop
-            ? Border(bottom: BorderSide(color: tokens.separator))
-            : null,
       ),
       foregroundDecoration: isMac
           ? BoxDecoration(
@@ -254,8 +310,6 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               ),
             ),
           ),
-          if (isWindowsDesktop)
-            _HomeWindowsCaptionControls(brightness: brightness),
         ],
       ),
     );
@@ -279,6 +333,16 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     FarlinkController ctrl,
   ) {
     final isMac = _useMacHeader;
+    final windows = WindowsHome.enabled;
+    final titleStyle = TextStyle(
+      fontSize: windows
+          ? 24
+          : isMac
+          ? 15
+          : 16,
+      fontWeight: windows ? FontWeight.w700 : FontWeight.w600,
+      color: tokens.textPrimary,
+    );
     if (section == HomeSection.deviceDetail && device != null) {
       final isOnline =
           device.online ||
@@ -327,19 +391,29 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         children: [
           IgnorePointer(
             child: Container(
-              height: isMac ? null : 22,
+              height: isMac
+                  ? null
+                  : windows
+                  ? 24
+                  : 22,
               constraints: isMac ? const BoxConstraints(minHeight: 20) : null,
               padding: isMac
                   ? const EdgeInsets.only(left: 6, right: 10)
                   : const EdgeInsets.symmetric(horizontal: 8),
               decoration: BoxDecoration(
                 color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
-                borderRadius: BorderRadius.circular(isMac ? 10 : 11),
+                borderRadius: BorderRadius.circular(
+                  windows
+                      ? 12
+                      : isMac
+                      ? 10
+                      : 11,
+                ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!isMac || isOnline)
+                  if ((!isMac && !windows) || isOnline)
                     Container(
                       width: isMac ? 8 : 6.5,
                       height: isMac ? 8 : 6.5,
@@ -348,11 +422,17 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
                         color: isOnline ? tokens.onlineGreen : tokens.tileGray,
                       ),
                     ),
-                  SizedBox(width: isMac ? (isOnline ? 3 : 4) : 5),
+                  SizedBox(
+                    width: windows
+                        ? (isOnline ? 4 : 0)
+                        : isMac
+                        ? (isOnline ? 3 : 4)
+                        : 5,
+                  ),
                   Text(
                     isOnline ? '在线' : '离线',
                     style: TextStyle(
-                      fontSize: 11.5,
+                      fontSize: windows ? 12 : 11.5,
                       fontWeight: isMac ? FontWeight.w600 : FontWeight.w500,
                       color: isOnline
                           ? const Color(0xFFFFFFFF)
@@ -363,20 +443,22 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
               ),
             ),
           ),
-          SizedBox(width: isMac ? 11 : 10),
+          SizedBox(
+            width: windows
+                ? 8
+                : isMac
+                ? 11
+                : 10,
+          ),
           Flexible(
             child: IgnorePointer(
               child: Text(
                 device.displayName.isNotEmpty ? device.displayName : device.id,
-                maxLines: isMac ? 1 : null,
+                maxLines: isMac || windows ? 1 : null,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: isMac ? 15 : 16,
-                  fontWeight: FontWeight.w600,
-                  color: isMac && !isOnline
-                      ? tokens.textSecondary
-                      : tokens.textPrimary,
-                ),
+                style: (windows || isMac) && !isOnline
+                    ? titleStyle.copyWith(color: tokens.textSecondary)
+                    : titleStyle,
               ),
             ),
           ),
@@ -419,13 +501,9 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     return IgnorePointer(
       child: Text(
         title,
-        maxLines: isMac ? 1 : null,
-        overflow: isMac ? TextOverflow.ellipsis : null,
-        style: TextStyle(
-          fontSize: isMac ? 15 : 16,
-          fontWeight: FontWeight.w600,
-          color: tokens.textPrimary,
-        ),
+        maxLines: isMac || windows ? 1 : null,
+        overflow: isMac || windows ? TextOverflow.ellipsis : null,
+        style: titleStyle,
       ),
     );
   }
@@ -467,8 +545,12 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
         onTapUp: isMac ? (_) => setState(() => _pressed = false) : null,
         onTapCancel: isMac ? () => setState(() => _pressed = false) : null,
         child: Container(
-          width: 36,
-          height: isMac ? 36 : 28,
+          width: WindowsHome.enabled ? 48 : 36,
+          height: WindowsHome.enabled
+              ? 44
+              : isMac
+              ? 36
+              : 28,
           decoration: BoxDecoration(
             color: _pressed
                 ? tokens.textPrimary.withValues(alpha: .15)

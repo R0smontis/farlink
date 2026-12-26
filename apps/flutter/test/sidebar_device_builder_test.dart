@@ -366,9 +366,14 @@ void main() {
         find.descendant(of: _sidebar, matching: find.byType(ListView)),
       );
       expect(list.childrenDelegate, isA<SliverChildBuilderDelegate>());
-      // macOS folds the three spacer rows into the navigation rows.
-      final mac = defaultTargetPlatform == TargetPlatform.macOS;
-      expect(list.childrenDelegate.estimatedChildCount, mac ? 1005 : 1008);
+      // Windows and macOS include spacing in the navigation rows.
+      final inlineSpacing =
+          defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows;
+      expect(
+        list.childrenDelegate.estimatedChildCount,
+        inlineSpacing ? 1005 : 1008,
+      );
       expect(_deviceRows.evaluate().length, lessThan(36));
       expect(label('Saved peer 999'), findsNothing);
 

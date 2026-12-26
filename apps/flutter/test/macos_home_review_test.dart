@@ -500,7 +500,7 @@ void main() {
     variant: mac,
   );
 
-  testWidgets('Windows retains its desktop layout', (tester) async {
+  testWidgets('Linux retains its desktop layout', (tester) async {
     await _open(tester);
     expect(tester.getSize(find.byType(SplitHomeSidebar)).width, 224);
     expect(tester.getSize(find.byType(WorkspaceHeader)).height, 54);
@@ -513,5 +513,52 @@ void main() {
       tester.getSize(find.widgetWithText(AllDevicesCardRow, '本机')),
       const Size(620, 62),
     );
+  }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+
+  testWidgets('Windows keeps the caption, page title and device grid aligned', (
+    tester,
+  ) async {
+    await _open(tester);
+    expect(tester.getSize(find.byType(SplitHomeSidebar)).width, 240);
+    expect(
+      tester.getSize(find.byKey(const ValueKey('windows-caption'))).height,
+      48,
+    );
+    expect(tester.getSize(find.byType(WorkspaceHeader)).height, 124);
+    expect(tester.widget<Text>(_title('Workstation')).style?.fontSize, 24);
+    expect(
+      tester.getRect(find.byKey(const ValueKey('windows-desktop-preview'))),
+      const Rect.fromLTWH(280, 124, 600, 240),
+    );
+    expect(tester.getSize(_app(0)).width, 88);
+    expect(tester.getCenter(_app(1)).dx - tester.getCenter(_app(0)).dx, 128);
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+    final local = find.widgetWithText(AllDevicesCardRow, '本机');
+    expect(tester.getSize(local), const Size(600, 56));
+    expect(tester.getTopLeft(local).dx, 280);
+    await _tap(tester, find.text('如何添加设备'));
+    expect(find.text('收起说明'), findsOneWidget);
+    await _tap(tester, find.bySemanticsLabel('关闭添加设备提示'));
+    expect(find.text('添加你的其他设备'), findsNothing);
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('收藏设备')));
+    expect(find.text('添加收藏设备'), findsOneWidget);
+    expect(_title('添加收藏设备'), findsOneWidget);
+    expect(find.text('暂无收藏'), findsOneWidget);
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
+
+  testWidgets('Windows minimum window keeps controls in view in dark mode', (
+    tester,
+  ) async {
+    await _open(tester, FarlinkThemeMode.dark);
+    tester.view.physicalSize = const Size(1560, 1120);
+    await tester.pumpAndSettle();
+    for (final text in ['进入桌面', '文件传输', '关机', '快速启动']) {
+      expect(find.text(text).hitTestable(), findsOneWidget);
+    }
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('收藏设备')));
+    expect(find.text('添加收藏设备').hitTestable(), findsOneWidget);
+    await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
+    expect(find.text('如何添加设备').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
 }

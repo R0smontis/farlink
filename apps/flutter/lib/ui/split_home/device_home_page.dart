@@ -16,8 +16,10 @@ import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
 import 'device_tools.dart';
 import 'macos_quick_launch.dart';
+import 'windows_home_layout.dart';
 
 bool get _macPreview => defaultTargetPlatform == TargetPlatform.macOS;
+bool get _compactPreview => _macPreview || WindowsHome.enabled;
 
 /// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
@@ -88,11 +90,24 @@ class DeviceHomePage extends ConsumerWidget {
         ) ??
         const [];
 
-    final radius = _macPreview ? BorderRadius.circular(5) : farlinkPanelRadius;
-    final line = _macPreview && !isDark ? const Color(0xFFE4E4E4) : tokens.separator;
-    final inset = MediaQuery.sizeOf(context).width < 880 ? 20.0 : 40.0;
+    final radius = WindowsHome.enabled
+        ? WindowsHome.cardRadius
+        : _macPreview
+        ? BorderRadius.circular(5)
+        : farlinkPanelRadius;
+    final line = _compactPreview && !isDark
+        ? const Color(0xFFE4E4E4)
+        : tokens.separator;
+    final width = MediaQuery.sizeOf(context).width;
+    final inset = WindowsHome.enabled
+        ? WindowsHome.gutter(width - WindowsHome.sidebar)
+        : width < 880
+        ? 20.0
+        : 40.0;
     return SingleChildScrollView(
-      padding: _macPreview
+      padding: WindowsHome.enabled
+          ? EdgeInsets.fromLTRB(inset, 0, inset, 32)
+          : _macPreview
           ? EdgeInsets.fromLTRB(inset, 30, inset, 34)
           : const EdgeInsets.fromLTRB(38, 28, 38, 36),
       child: Center(
@@ -104,11 +119,15 @@ class DeviceHomePage extends ConsumerWidget {
               if (connected) DeviceSessions(device: device, key: ValueKey(device.id)),
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
-                position: _macPreview ? DecorationPosition.foreground : DecorationPosition.background,
+                position: _compactPreview
+                    ? DecorationPosition.foreground
+                    : DecorationPosition.background,
                 decoration: BoxDecoration(
                   borderRadius: radius,
-                  border: Border.all(color: _macPreview ? line : tokens.border),
-                  boxShadow: isDark || _macPreview
+                  border: Border.all(
+                    color: _compactPreview ? line : tokens.border,
+                  ),
+                  boxShadow: isDark || _compactPreview
                       ? null
                       : const [
                           BoxShadow(
@@ -140,12 +159,12 @@ class DeviceHomePage extends ConsumerWidget {
                       ),
                       // Seamless integrated horizontal toolbar
                       Container(
-                        height: _macPreview ? 52 : 48,
+                        height: _compactPreview ? 52 : 48,
                         decoration: BoxDecoration(
                           color: isDark
                               ? tokens.cardBg
                               : const Color(0xFFFFFFFF),
-                          gradient: _macPreview && !isDark
+                          gradient: _compactPreview && !isDark
                               ? const LinearGradient(
                                   begin: Alignment.topCenter,
                                   end: Alignment.bottomCenter,
@@ -156,7 +175,7 @@ class DeviceHomePage extends ConsumerWidget {
                                   ],
                                 )
                               : null,
-                          border: _macPreview
+                          border: _compactPreview
                               ? null
                               : Border(top: BorderSide(color: line)),
                         ),
@@ -188,7 +207,7 @@ class DeviceHomePage extends ConsumerWidget {
                 ),
               ),
 
-              const SizedBox(height: 30),
+              SizedBox(height: WindowsHome.enabled ? 16 : 30),
 
               // 3. 快速启动 section
               _QuickLaunchSection(
@@ -249,7 +268,8 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
         : null;
     final hasThumb = thumbFile != null && thumbFile.existsSync();
     final feedback = _macPreview ? Duration.zero : farlinkButtonFeedback;
-    final launchPreview = _macPreview && widget.isOnline && !widget.connected;
+    final launchPreview =
+        _compactPreview && widget.isOnline && !widget.connected;
     final image = hasThumb
         ? Image.file(
             thumbFile,
@@ -292,7 +312,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               child: Opacity(
                 opacity: widget.isOnline
                     ? (_hovered ? 0.92 : 0.98)
-                    : (_macPreview ? 0.92 : 0.45),
+                    : (_compactPreview ? 0.92 : 0.45),
                 child: wallpaper,
               ),
             ),
@@ -312,12 +332,12 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     ],
                   )
                 : null,
-            color: widget.isOnline || (_macPreview && hasThumb)
+            color: widget.isOnline || (_compactPreview && hasThumb)
                 ? null
                 : const Color(0x44000000),
           ),
         ),
-        if (!_macPreview && endpointText.isNotEmpty)
+        if (!_compactPreview && endpointText.isNotEmpty)
           Positioned(
             left: 14,
             top: 12,
@@ -371,10 +391,17 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
           )
         else if (widget.isOnline)
           Align(
-            alignment: Alignment(0, _macPreview ? 0.77 : 0.68),
+            alignment: Alignment(
+              0,
+              WindowsHome.enabled
+                  ? 0.70
+                  : _macPreview
+                  ? 0.77
+                  : 0.68,
+            ),
             child: AnimatedOpacity(
               duration: feedback,
-              opacity: _macPreview || _hovered ? 1.0 : 0.94,
+              opacity: _compactPreview || _hovered ? 1.0 : 0.94,
               child: Transform.translate(
                 offset: Offset(0, -10 * progress),
                 child: Row(
@@ -398,11 +425,25 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     ),
                     // Keep the pair centered: 10 pt of extra space moves
                     // the label left and the arrow right by 5 pt each.
-                    SizedBox(width: _macPreview ? 12 + 10 * progress : 8),
+                    SizedBox(
+                      width: WindowsHome.enabled
+                          ? 12 + 4 * progress
+                          : _macPreview
+                          ? 12 + 10 * progress
+                          : 8,
+                    ),
                     HomeIcon(
                       HomeGlyph.enterDesktop,
-                      width: _macPreview ? 20 : 26,
-                      size: _macPreview ? 15 : 19.5,
+                      width: WindowsHome.enabled
+                          ? 24
+                          : _macPreview
+                          ? 20
+                          : 26,
+                      size: WindowsHome.enabled
+                          ? 18
+                          : _macPreview
+                          ? 15
+                          : 19.5,
                       color: const Color(0xFFFFFFFF),
                     ),
                   ],
@@ -410,7 +451,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               ),
             ),
           )
-        else if (!_macPreview || widget.onWake != null)
+        else if (!_compactPreview || widget.onWake != null)
           Center(
             child: AnimatedContainer(
               duration: feedback,
@@ -451,11 +492,14 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             ? widget.onEnterDesktop
             : (widget.onWake ?? widget.onEnterDesktop),
         child: Container(
-          height: _macPreview ? 240 : 268,
+          key: WindowsHome.enabled
+              ? const ValueKey('windows-desktop-preview')
+              : null,
+          height: _compactPreview ? 240 : 268,
           width: double.infinity,
           decoration: BoxDecoration(
             color: const Color(0xFF14161A),
-            gradient: _macPreview && !hasThumb
+            gradient: _compactPreview && !hasThumb
                 ? const LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
@@ -529,10 +573,14 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
         : tokens.textMuted;
     final label = Text(
       widget.label ?? '',
-      maxLines: mac ? 1 : null,
-      overflow: mac ? TextOverflow.ellipsis : null,
+      maxLines: _compactPreview ? 1 : null,
+      overflow: _compactPreview ? TextOverflow.ellipsis : null,
       style: TextStyle(
-        fontSize: mac ? 15 : 13.5,
+        fontSize: WindowsHome.enabled
+            ? 14
+            : mac
+            ? 15
+            : 13.5,
         height: mac ? 1.2 : null,
         fontWeight: FontWeight.w400,
         color: fg,
@@ -553,7 +601,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
         ),
         if (widget.label != null) ...[
           SizedBox(width: mac ? 8 : 7),
-          if (mac) Flexible(child: label) else label,
+          if (_compactPreview) Flexible(child: label) else label,
         ],
       ],
     );
@@ -627,14 +675,20 @@ class _VerticalHairline extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(width: 1, height: _macPreview ? 20 : 16, color: color);
+    return Container(width: 1, height: _compactPreview ? 20 : 16, color: color);
   }
 }
 
-double get _quickLaunchTileWidth =>
-    MacQuickLaunchGrid.enabled ? MacQuickLaunchGrid.tileWidth : 104;
-double get _quickLaunchIconSize =>
-    MacQuickLaunchGrid.enabled ? MacQuickLaunchGrid.iconSize : 64;
+double get _quickLaunchTileWidth => WindowsHome.enabled
+    ? WindowsQuickLaunchGrid.tileWidth
+    : MacQuickLaunchGrid.enabled
+    ? MacQuickLaunchGrid.tileWidth
+    : 104;
+double get _quickLaunchIconSize => WindowsHome.enabled
+    ? 48
+    : MacQuickLaunchGrid.enabled
+    ? MacQuickLaunchGrid.iconSize
+    : 64;
 
 /// The applications added for this device as a grid of icons. The last tile
 /// adds one, and 应用管理 turns each icon into a remove button.
@@ -682,8 +736,10 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
               child: Text(
                 '快速启动',
                 style: TextStyle(
-                  fontSize: mac ? 14 : 15,
-                  fontWeight: FontWeight.w600,
+                  fontSize: _compactPreview ? 14 : 15,
+                  fontWeight: WindowsHome.enabled
+                      ? FontWeight.w400
+                      : FontWeight.w600,
                   color: tokens.textPrimary,
                 ),
               ),
@@ -716,8 +772,16 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
               ),
           ],
         ),
-        SizedBox(height: mac && widget.items.isNotEmpty ? 22 : 20),
-        if (mac)
+        SizedBox(
+          height: WindowsHome.enabled
+              ? (widget.items.isEmpty ? 8 : 16)
+              : mac && widget.items.isNotEmpty
+              ? 22
+              : 20,
+        ),
+        if (WindowsHome.enabled)
+          WindowsQuickLaunchGrid(empty: widget.items.isEmpty, children: tiles)
+        else if (mac)
           MacQuickLaunchGrid(
             empty: widget.items.isEmpty,
             borderColor: tokens.border,
@@ -769,7 +833,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
               ),
             ),
           )
-        else if (mac)
+        else if (_compactPreview)
           _QuickLaunchIcon(iconBase64: item.iconBase64)
         else
           AnimatedScale(
@@ -804,7 +868,15 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
             alignment: Alignment.topCenter,
             clipBehavior: Clip.none,
             children: [
-              if (mac)
+              if (WindowsHome.enabled)
+                AnimatedScale(
+                  scale: hover && !MediaQuery.disableAnimationsOf(context)
+                      ? 1.06
+                      : 1,
+                  duration: farlinkButtonFeedback,
+                  child: face,
+                )
+              else if (mac)
                 MacQuickLaunchHover(hovered: hover, child: face)
               else
                 face,

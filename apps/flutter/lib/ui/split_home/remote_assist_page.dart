@@ -9,6 +9,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/form_dialog.dart';
 import '../widgets/home_icon.dart';
+import 'windows_home_layout.dart';
 
 /// 改版后的 Remote Assist page:
 /// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
@@ -976,6 +977,14 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
       ),
     );
 
+    if (WindowsHome.enabled && !state.mobileViewer) {
+      return LayoutBuilder(
+        builder: (context, box) {
+          final gap = WindowsHome.gutter(box.maxWidth);
+          return scrollView(EdgeInsets.fromLTRB(gap, 0, gap, 36));
+        },
+      );
+    }
     if (!mac) {
       return scrollView(
         state.mobileViewer

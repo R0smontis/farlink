@@ -38,6 +38,7 @@ import 'partner_target.dart';
 import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 import 'workspace_header.dart';
+import 'windows_home_layout.dart';
 
 /// ① 主窗口 (`SplitHomeWindowController` in 05-界面结构.md):
 /// Exact two-column structure matching `01-home.png`..`09-more-tools.png`:
@@ -1573,6 +1574,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         );
       case HomeSection.favorites:
         body = FavoritesPage(
+          addButtonInHeader: WindowsHome.enabled,
           onAddFavorite: _openAddFavoriteDialog,
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
           onEditPreferences: _openDevicePreferences,
@@ -1584,10 +1586,13 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
 
     final workspace = Expanded(
       child: ColoredBox(
-        color: tokens.workspaceBg,
+        color: WindowsHome.enabled
+            ? WindowsHome.workspace(tokens)
+            : tokens.workspaceBg,
         child: Column(
           children: [
             WorkspaceHeader(
+              onAddFavorite: _openAddFavoriteDialog,
               onOpenAccount: _openAccountDialog,
               onRenameDevice: _renameDevice,
               onEditPreferences: _openDevicePreferences,

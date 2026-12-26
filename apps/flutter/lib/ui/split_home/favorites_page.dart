@@ -12,6 +12,7 @@ import '../widgets/home_icon.dart';
 import '../widgets/macos_dialog_button.dart';
 import 'home_devices_provider.dart';
 import 'all_devices_page.dart';
+import 'windows_home_layout.dart';
 
 /// Favorites page faithfully matching `08-favorites-empty.png`:
 /// - Top-right soft-gray `添加收藏设备` button
@@ -19,12 +20,14 @@ import 'all_devices_page.dart';
 class FavoritesPage extends ConsumerWidget {
   const FavoritesPage({
     super.key,
+    this.addButtonInHeader = false,
     required this.onAddFavorite,
     required this.onOpenDevice,
     required this.onShowDeviceInfo,
     this.onEditPreferences,
   });
 
+  final bool addButtonInHeader;
   final VoidCallback onAddFavorite;
   final void Function(DeviceEntry device) onOpenDevice;
   final void Function(DeviceEntry device) onShowDeviceInfo;
@@ -39,7 +42,9 @@ class FavoritesPage extends ConsumerWidget {
     final macOS = defaultTargetPlatform == TargetPlatform.macOS;
     final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
     final emptyTitleColor = light ? const Color(0xFF1A1A1A) : tokens.textPrimary;
-    final cardSpacing = macOS
+    final cardSpacing = WindowsHome.enabled
+        ? const EdgeInsets.only(bottom: WindowsHome.rowGap)
+        : macOS
         ? const EdgeInsets.only(bottom: 8)
         : const EdgeInsets.only(bottom: 10);
     final favs = ref
@@ -85,7 +90,7 @@ class FavoritesPage extends ConsumerWidget {
         children: [
           if (macOS)
             Align(alignment: Alignment.centerRight, child: addButton)
-          else
+          else if (!addButtonInHeader)
             Row(children: [const Spacer(), addButton]),
           Expanded(
             child: favs.isEmpty
@@ -116,9 +121,15 @@ class FavoritesPage extends ConsumerWidget {
                           '暂无收藏',
                           textAlign: macOS ? TextAlign.center : null,
                           style: TextStyle(
-                            fontSize: macOS ? 13 : 14,
+                            fontSize: WindowsHome.enabled
+                                ? 16
+                                : macOS
+                                ? 13
+                                : 14,
                             height: macOS ? 20 / 13 : null,
-                            color: macOS ? emptyTitleColor : tokens.textSecondary,
+                            color: macOS || WindowsHome.enabled
+                                ? emptyTitleColor
+                                : tokens.textSecondary,
                           ),
                         ),
                       ],
@@ -155,6 +166,21 @@ class FavoritesPage extends ConsumerWidget {
     required bool empty,
     required Widget child,
   }) {
+    if (WindowsHome.enabled) {
+      return LayoutBuilder(
+        builder: (context, constraints) => Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: WindowsHome.gutter(constraints.maxWidth),
+          ),
+          child: Padding(
+            padding: EdgeInsets.only(
+              bottom: empty && addButtonInHeader ? 114 : 0,
+            ),
+            child: child,
+          ),
+        ),
+      );
+    }
     if (!macOS) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(38, 20, 38, 36),

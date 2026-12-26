@@ -13,9 +13,11 @@ import 'device_sessions.dart';
 import 'android_widgets.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
+import 'windows_home_layout.dart';
 
 bool get _isMacOS => defaultTargetPlatform == TargetPlatform.macOS;
-double _deviceCardHeight(bool macOS) => macOS ? 56.0 : 62.0;
+double _deviceCardHeight(bool macOS) =>
+    macOS || WindowsHome.enabled ? 56.0 : 62.0;
 
 /// Collapsible groups of computers and mobile devices, with the local row first.
 class AllDevicesPage extends ConsumerStatefulWidget {
@@ -37,6 +39,7 @@ class AllDevicesPage extends ConsumerStatefulWidget {
 class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
   bool _computersExpanded = true;
   bool _mobileExpanded = true;
+  bool _showGuide = true;
 
   @override
   Widget build(BuildContext context) {
@@ -143,12 +146,20 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       builder: (context, constraints) {
         final macOS = _isMacOS;
         // 40 pt on each side at the reference width, less in narrow windows.
-        final gutters = math.max(
-          macOS ? math.min(40.0, constraints.maxWidth / 12) : 38.0,
-          (constraints.maxWidth - 760) / 2,
-        );
+        final gutters = WindowsHome.enabled
+            ? WindowsHome.gutter(constraints.maxWidth)
+            : math.max(
+                macOS ? math.min(40.0, constraints.maxWidth / 12) : 38.0,
+                (constraints.maxWidth - 760) / 2,
+              );
         final headerGap = SliverToBoxAdapter(
-          child: SizedBox(height: macOS ? 8 : 10),
+          child: SizedBox(
+            height: WindowsHome.enabled
+                ? 4
+                : macOS
+                ? 8
+                : 10,
+          ),
         );
         return CustomScrollView(
           semanticChildCount:
@@ -158,13 +169,23 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
             SliverPadding(
               padding: EdgeInsets.fromLTRB(
                 gutters,
-                macOS ? 24 : 22,
+                WindowsHome.enabled
+                    ? 0
+                    : macOS
+                    ? 24
+                    : 22,
                 gutters,
                 36,
               ),
               sliver: SliverMainAxisGroup(
                 slivers: [
                   const SliverToBoxAdapter(child: DeviceSessions()),
+                  if (WindowsHome.enabled && _showGuide)
+                    SliverToBoxAdapter(
+                      child: WindowsDeviceGuide(
+                        onDismiss: () => setState(() => _showGuide = false),
+                      ),
+                    ),
                   SliverToBoxAdapter(
                     key: const ValueKey('computers-header'),
                     child: _CollapsibleGroupHeader(
@@ -221,7 +242,11 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
     // is distinct even when a recent record has the same device ID.
     Map<(bool, String), int>? indices;
     final macOS = _isMacOS;
-    final gap = macOS ? 8.0 : 10.0;
+    final gap = WindowsHome.enabled
+        ? WindowsHome.rowGap
+        : macOS
+        ? 8.0
+        : 10.0;
     final padding = EdgeInsets.only(bottom: gap);
     return SliverFixedExtentList.builder(
       key: key,
@@ -275,7 +300,8 @@ class _CollapsibleGroupHeader extends StatelessWidget {
     final macOS = _isMacOS;
     final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
     final foreground = light ? const Color(0xFF1A1A1A) : tokens.textPrimary;
-    final useUpArrow = macOS && !HomeIcon.isMobile(context);
+    final useUpArrow =
+        (macOS || WindowsHome.enabled) && !HomeIcon.isMobile(context);
     return GestureDetector(
       onTap: onTap,
       child: MouseRegion(
@@ -283,7 +309,8 @@ class _CollapsibleGroupHeader extends StatelessWidget {
         child: Row(
           children: [
             // Keep a minimum hit height while allowing larger text to grow.
-            if (macOS) const SizedBox(width: 4, height: 32),
+            if (macOS || WindowsHome.enabled)
+              const SizedBox(width: 4, height: 32),
             AnimatedRotation(
               turns: (useUpArrow ? 0.25 : 0.0) + (expanded ? 0.25 : 0.0),
               duration: farlinkButtonFeedback,
@@ -307,7 +334,11 @@ class _CollapsibleGroupHeader extends StatelessWidget {
               title,
               style: TextStyle(
                 fontSize: macOS ? 14 : 14.5,
-                fontWeight: macOS ? FontWeight.w500 : FontWeight.w600,
+                fontWeight: WindowsHome.enabled
+                    ? FontWeight.w400
+                    : macOS
+                    ? FontWeight.w500
+                    : FontWeight.w600,
                 color: foreground,
               ),
             ),
@@ -366,15 +397,23 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
     final d = widget.device;
     final macOS = widget._macOS;
     final mobile = HomeIcon.isMobile(context);
-    final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
-    final blueBadge = light &&
+    final light =
+        macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final blueBadge =
+        (light ||
+            (WindowsHome.enabled &&
+                tokens.workspaceBg == FarlinkTokens.light.workspaceBg)) &&
         widget.isLocal &&
         FarlinkTokens.accentOf(context) == FarlinkAccent.glacierBlue;
     // The desktop detail and arrow artwork already includes its gray opacity.
     final actionTint = light && !mobile
         ? const Color(0xFF000000)
         : tokens.textPrimary;
-    final background = light ? const Color(0xFFFAFAFA) : tokens.cardBg;
+    final background = WindowsHome.enabled
+        ? WindowsHome.card(tokens)
+        : light
+        ? const Color(0xFFFAFAFA)
+        : tokens.cardBg;
     final hover = light ? const Color(0xFFF2F2F2) : tokens.cardHoverBg;
     return MouseRegion(
       cursor: widget.onOpen != null ? SystemMouseCursors.click : MouseCursor.defer,
@@ -390,7 +429,11 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
               : const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
             color: _hovered && widget.onOpen != null ? hover : background,
-            borderRadius: macOS ? BorderRadius.circular(5) : farlinkPanelRadius,
+            borderRadius: WindowsHome.enabled
+                ? WindowsHome.cardRadius
+                : macOS
+                ? BorderRadius.circular(5)
+                : farlinkPanelRadius,
             border: Border.all(
               color: light ? const Color(0xFFEBEBEB) : tokens.border,
             ),
@@ -400,23 +443,33 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
               PlatformRoundedTile(
                 device: d,
                 size: mobile ? 36 : 32,
-                active: widget.isLocal ||
+                active:
+                    WindowsHome.enabled ||
+                    widget.isLocal ||
                     d.online ||
                     d.connected ||
                     (d.lan && !d.presenceKnown),
               ),
-              SizedBox(width: macOS ? 6 : 14),
+              SizedBox(
+                width: WindowsHome.enabled
+                    ? 12
+                    : macOS
+                    ? 6
+                    : 14,
+              ),
               Expanded(
                 child: Row(
                   children: [
                     Flexible(
                       child: Text(
                         d.displayName.isNotEmpty ? d.displayName : d.id,
-                        maxLines: macOS ? 1 : null,
+                        maxLines: macOS || WindowsHome.enabled ? 1 : null,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           fontSize: 14,
-                          fontWeight: macOS ? FontWeight.w400 : FontWeight.w500,
+                          fontWeight: macOS || WindowsHome.enabled
+                              ? FontWeight.w400
+                              : FontWeight.w500,
                           color: light
                               ? const Color(0xFF1A1A1A)
                               : tokens.textPrimary,
@@ -493,7 +546,7 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                   size: 20,
                   color: actionTint,
                 ),
-              ] else if (macOS)
+              ] else if (macOS || WindowsHome.enabled)
                 const SizedBox(width: 28),
             ],
           ),

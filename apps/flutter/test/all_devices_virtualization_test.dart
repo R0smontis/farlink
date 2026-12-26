@@ -142,8 +142,21 @@ void main() {
       await tester.pumpAndSettle();
       final list = _scroll(tester, _page);
       final extent = list.maxScrollExtent;
-      final mac = defaultTargetPlatform == TargetPlatform.macOS;
-      expect(extent, greaterThan(mac ? 63000 : 70000));
+      // Each platform has a distinct row pitch. Include the viewport and
+      // allow for the small, fixed number of group headings and local rows.
+      final pitch = switch (defaultTargetPlatform) {
+        TargetPlatform.windows => 60.0,
+        TargetPlatform.macOS => 64.0,
+        _ => 72.0,
+      };
+      expect(
+        extent + list.viewportDimension,
+        inInclusiveRange(1000 * pitch, 1000 * pitch + 600),
+      );
+      expect(
+        tester.getSize(first).height,
+        defaultTargetPlatform == TargetPlatform.linux ? 62 : 56,
+      );
       list.jumpTo(extent);
       await tester.pumpAndSettle();
       final atEnd = _cards().evaluate().length;
