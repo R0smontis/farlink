@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show FlutterView;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,6 +15,7 @@ import 'core/farlink_models.dart';
 import 'theme/farlink_theme.dart';
 import 'ui/app_lock_host.dart';
 import 'ui/widgets/farlink_toast.dart';
+import 'ui/widgets/macos_control_cursor.dart';
 import 'ui/dialogs/file_transfer_dialog.dart';
 import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
@@ -109,6 +112,7 @@ Widget _buildThemedShadApp(
                 sessionWindow: home is _FarlinkSessionHost,
                 child: navigator,
               );
+        final app = enableAppLock ? AppLockHost(child: content) : content;
         return FarlinkThemeScope(
           tokens: FarlinkTokens.forPalette(resolvedBrightness, accentColor),
           accent: accentColor,
@@ -117,7 +121,9 @@ Widget _buildThemedShadApp(
               fontFamily: farlinkDefaultFontFamily(),
               fontFamilyFallback: farlinkFontFamilyFallback(),
             ),
-            child: enableAppLock ? AppLockHost(child: content) : content,
+            child: defaultTargetPlatform == TargetPlatform.macOS
+                ? MacControlCursor(child: app)
+                : app,
           ),
         );
       },

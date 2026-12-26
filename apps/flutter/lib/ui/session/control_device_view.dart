@@ -20,6 +20,7 @@ import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../widgets/farlink_toast.dart';
+import '../widgets/macos_control_cursor.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'mobile_control_overlay.dart';
@@ -3874,7 +3875,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
     } else {
       _clearShell();
     }
-    return MouseRegion(
+    return RemoteDesktopMouseRegion(
       cursor: _resolveMouseCursor(),
       onEnter: (_) => widget.onHoverChanged?.call(true),
       onExit: (_) => widget.onHoverChanged?.call(false),

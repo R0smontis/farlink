@@ -299,6 +299,9 @@ void main() {
       view.ctrl.publish(const RemoteCursorState(shape: 'text'), savedMode: 1);
       await tester.pump();
       view.expectCursor(SystemMouseCursors.text, 'text');
+      view.ctrl.publish(const RemoteCursorState(shape: 'pointer'), savedMode: 1);
+      await tester.pump();
+      view.expectCursor(SystemMouseCursors.click, 'pointer');
     },
   );
 }
