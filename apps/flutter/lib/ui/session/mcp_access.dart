@@ -103,7 +103,10 @@ class McpAccessState extends State<McpAccess> {
           .where((r) => !_dismissed.containsKey(r.id))
           .toList();
       if (!mounted || agent.pending || agent.paired || _dialog) return;
-      if (next.isEmpty && _requests.isEmpty) return;
+      if (next.length == _requests.length &&
+          next.indexed.every((e) => e.$2.id == _requests[e.$1].id)) {
+        return;
+      }
       setState(() => _requests = next);
     } finally {
       _scanning = false;
@@ -323,6 +326,10 @@ class McpAccessState extends State<McpAccess> {
       return const SizedBox.shrink();
     }
     final t = FarlinkTokens.of(context);
+    final expiry = agent.deadline;
+    final until = expiry == null
+        ? ''
+        : '${expiry.hour.toString().padLeft(2, '0')}:${expiry.minute.toString().padLeft(2, '0')}';
     Widget action(String text, VoidCallback fn, {bool primary = false}) =>
         GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -364,9 +371,14 @@ class McpAccessState extends State<McpAccess> {
               child: Icon(LucideIcons.bot, size: 17, color: t.brandBlue),
             ),
             if (agent.paired) ...[
-              Text(
-                agent.paused ? 'MCP 已暂停' : 'MCP · ${agent.mode.label}',
-                style: TextStyle(color: t.textPrimary, fontSize: 13),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 280),
+                child: Text(
+                  '${agent.paused ? 'MCP 已暂停' : 'MCP · ${agent.mode.label}'} · $until 到期',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: t.textPrimary, fontSize: 13),
+                ),
               ),
               action(
                 agent.paused ? '继续' : '暂停',

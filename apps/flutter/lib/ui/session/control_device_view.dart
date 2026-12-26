@@ -233,6 +233,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _padDown = phase == 0;
         _desktopPointer.currentState?.setNativeContacts(_padDown);
       }
+      if (phase == 0) _agentAccess.currentState?.pause();
       _controller.sendTrackpadFrame(target.$1, target.$2, phase, points);
     }, contacts: target != null && target.$4 > 0);
   }
@@ -970,6 +971,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           if (_canFocusViewport && !_focusNode.hasPrimaryFocus) {
             _focusNode.requestFocus();
           }
+          _agentAccess.currentState?.pause();
           _controller.sendRelativeMouse(dx: dx, dy: _invertGameY ? -dy : dy);
         },
         onPointerLockChanged: (locked) {

@@ -248,7 +248,13 @@ class AgentSession extends ChangeNotifier {
         _interruption == interrupt;
     void reply(_Json payload) {
       if (generation != _generation || connection != _socket) return;
-      connection.add(utf8.encode('${jsonEncode({'id': id, ...payload})}\n'));
+      try {
+        connection.add(utf8.encode('${jsonEncode({'id': id, ...payload})}\n'));
+      } on StateError {
+        revoke();
+      } on SocketException {
+        revoke();
+      }
     }
 
     void error(String reason) => reply({'ok': false, 'error': reason});
@@ -375,7 +381,15 @@ class AgentSession extends ChangeNotifier {
             key(13, false);
           }
         } finally {
-          if (generation == _generation) _sending = false;
+          if (generation == _generation) {
+            _sending = false;
+            // A gesture can lose its target between a button down and up.
+            // Pause/revoke already releases any input it interrupted.
+            if (active() && !allowed()) {
+              releaseInput();
+              recheck();
+            }
+          }
         }
         submitted = true;
         delay = action.waitMs;
@@ -395,11 +409,16 @@ class AgentSession extends ChangeNotifier {
         revoke();
         return;
       }
-      final image = await capture(
-        before.binding,
-        _maxWidth,
-        _maxHeight,
-      ).timeout(const Duration(seconds: 5), onTimeout: () => null);
+      AgentFrame? image;
+      try {
+        image = await capture(
+          before.binding,
+          _maxWidth,
+          _maxHeight,
+        ).timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        image = null;
+      }
       if (!active()) {
         error('paused');
         return;
