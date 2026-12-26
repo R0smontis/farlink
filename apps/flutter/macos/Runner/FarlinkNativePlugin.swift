@@ -968,6 +968,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
+  private var controlMenus: SessionControlMenus?
   private var resizeStart: NSSize?
   private var resizeFromHeight: Bool?
   private var resizeAspect: CGFloat = 0
@@ -1083,6 +1084,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       engine: engine ?? (registrar.viewController as? FlutterViewController)?.engine,
       registry: registrar.textures
     )
+    instance.controlMenus = SessionControlMenus(messenger: registrar.messenger) { [weak instance] id in
+      guard let instance else { return nil }
+      let controller = instance.sessionViewController ?? instance.mainViewController
+      guard let controller, controller.attached(), controller.viewIdentifier == id else { return nil }
+      return controller.view
+    }
     registrar.addMethodCallDelegate(instance, channel: channel)
     registrar.register(instance, withId: "cn.farlink.app/hdr")
     registrar.register(FarlinkGlassFactory(), withId: "cn.farlink.app/glass")
@@ -2192,6 +2199,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   private func closeSessionWindow() {
+    controlMenus?.cancel()
     hideNotchBar()
     lastNotchBarArgs = nil
     if notchFullscreenActive {

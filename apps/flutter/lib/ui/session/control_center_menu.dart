@@ -24,6 +24,8 @@ import '../dialogs/session_tools_dialog.dart';
 import 'keyboard_shortcut_settings.dart';
 import 'windows_hdr_panels.dart';
 
+part 'macos_control_menu.dart';
+
 enum _Group {
   display,
   quality,
@@ -334,14 +336,24 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   Timer? _inlineDisplayPollTimer;
   // ShadSlider reads initialValue only when mounted. Replace it on reset.
   int _highlightReset = 0;
-  int _menuOpacity = 70;
+  int? _preferredMenuOpacity;
+  int get _menuOpacity => _preferredMenuOpacity ??
+      (!_nativeUnavailable && ref.read(macControlMenuAvailable).asData?.value == true ? 100 : 70);
+  bool _nativeUnavailable = false;
+  bool _closing = false;
   int _opacityReset = 0;
   bool _opacityEdited = false;
   Timer? _opacityWrite;
 
+  void _closeOnce() {
+    if (!mounted || _closing) return;
+    _closing = true;
+    widget.onClose();
+  }
+
   void _setMenuOpacity(int value, {bool preset = false}) {
     setState(() {
-      _menuOpacity = value;
+      _preferredMenuOpacity = value;
       _opacityEdited = true;
       if (preset) _opacityReset++;
     });
@@ -452,10 +464,12 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   void initState() {
     super.initState();
     if (defaultTargetPlatform == TargetPlatform.macOS) {
+      // Let AppKit supply its material at full strength by default. Explicit
+      // saved values still apply to the entire native popup hierarchy.
       unawaited(macInterfacePreference('menuOpacity').then((value) {
         final saved = int.tryParse(value ?? '');
         if (mounted && !_opacityEdited && saved != null) {
-          setState(() => _menuOpacity = saved.clamp(35, 100));
+          setState(() => _preferredMenuOpacity = saved.clamp(35, 100));
         }
       }));
     }
@@ -551,6 +565,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final mobile = state.mobileViewer;
     final macMenu = _useMacMenuStyle(mobile);
+    final support = macMenu && !_nativeUnavailable ? ref.watch(macControlMenuAvailable) : null;
+    final native = support?.asData?.value == true;
     final platform = defaultTargetPlatform;
     final savedShortcuts = state.snapshot.local.foregroundShortcuts;
     final shortcuts = savedShortcuts ?? ForegroundShortcuts.defaults;
@@ -598,7 +614,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     }
 
     void openSessionTool(bool displayModes, {bool scale = false}) {
-      widget.onClose();
+      _closeOnce();
       showSessionToolsDialog(
         navigatorContext,
         remoteId: session.remoteId,
@@ -615,7 +631,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       required String confirmLabel,
       bool destructive = false,
     }) async {
-      widget.onClose();
+      _closeOnce();
       final confirmed = await showShadDialog<bool>(
         context: navigatorContext,
         builder: (dialog) => ShadDialog.alert(
@@ -676,7 +692,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     );
 
     void fullscreen() {
-      widget.onClose();
+      _closeOnce();
       ctrl.setFullscreen(!state.fullscreen);
     }
 
@@ -685,13 +701,13 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     }
 
     void selectMobileDisplay(int index) {
-      widget.onClose();
+      _closeOnce();
       ctrl.selectMobileSessionDisplay(index);
     }
 
     void copyStats() {
       Clipboard.setData(ClipboardData(text: ctrl.sessionNetworkSummary()));
-      widget.onClose();
+      _closeOnce();
       ctrl.emitToast('已复制网络信息');
     }
 
@@ -711,169 +727,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       _Group.more: ('更多', LucideIcons.layoutGrid),
     };
 
-    Widget divider() => Container(
-      height: 1,
-      // Align the macOS divider with the label after the icon and gap.
-      margin: macMenu
-          ? const EdgeInsets.fromLTRB(28, 5, 10, 5)
-          : const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
-      color: isDark ? const Color(0x22FFFFFF) : const Color(0x1C000000),
-    );
+    // One set of capabilities and callbacks drives both renderers.
+    const divider = _Separator.new;
+    const section = _Heading.new;
+    const row = _Command.new;
+    const choices = _Choices.new;
+    const slider = _Range.new;
 
-    Widget section(String label) => Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 11.5,
-          fontWeight: FontWeight.w600,
-          color: tokens.textSecondary,
-        ),
-      ),
-    );
-
-    Widget row(
-      String label,
-      VoidCallback? action, {
-      IconData? icon,
-      bool? checked,
-      String? inlineTag,
-      String? shortcut,
-      String? subtitle,
-      bool danger = false,
-      bool submenu = false,
-      bool selected = false,
-      VoidCallback? onHover,
-      VoidCallback? onKeyboardActivate,
-    }) {
-      return _MenuActionRow(
-        label: label,
-        action: action,
-        icon: icon,
-        checked: checked,
-        inlineTag: inlineTag,
-        shortcut: shortcut,
-        subtitle: subtitle,
-        danger: danger,
-        submenu: submenu,
-        selected: selected,
-        mobile: mobile,
-        onHover: onHover,
-        onKeyboardActivate: onKeyboardActivate,
-      );
-    }
-
-    Widget choices(
-      List<(String, bool, VoidCallback)> options,
-      double minWidth,
-    ) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            const gap = 4.0;
-            final columns = ((constraints.maxWidth + gap) / (minWidth + gap))
-                .floor()
-                .clamp(1, options.length);
-            final width =
-                (constraints.maxWidth - (columns - 1) * gap) / columns;
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                for (final (label, selected, action) in options)
-                  Semantics(
-                    selected: selected,
-                    child: ShadButton.ghost(
-                      width: width,
-                      height: mobile ? 44 : 26,
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      backgroundColor: selected
-                          ? tokens.brandBlue
-                          : (isDark
-                                ? const Color(0x18FFFFFF)
-                                : const Color(0x12000000)),
-                      hoverBackgroundColor: selected
-                          ? tokens.brandBlue
-                          : (isDark
-                                ? const Color(0x28FFFFFF)
-                                : const Color(0x1E000000)),
-                      pressedBackgroundColor: tokens.brandBlue,
-                      foregroundColor: selected
-                          ? tokens.onBrand
-                          : tokens.textPrimary,
-                      onPressed: action,
-                      child: Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight:
-                                selected ? FontWeight.w500 : FontWeight.w400,
-                            color: selected
-                                ? tokens.onBrand
-                                : tokens.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            );
-          },
-        ),
-      );
-    }
-
-    Widget slider(
-      String label,
-      double value,
-      double min,
-      double max,
-      ValueChanged<double> change,
-      String unit, {
-      Key? key,
-    }) => Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                  color: tokens.textPrimary,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '${value.round()}$unit',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: tokens.textSecondary,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          ShadSlider(
-            key: key,
-            initialValue: value.clamp(min, max),
-            min: min,
-            max: max,
-            onChanged: change,
-          ),
-        ],
-      ),
-    );
-
-    List<Widget> subItems(_SubGroup subGroup, bool sideBySide) =>
+    List<_MenuItem> subItems(_SubGroup subGroup, bool sideBySide) =>
         switch (subGroup) {
           _SubGroup.virtualDisplay => [
             section('选择分辨率和刷新率'),
@@ -895,7 +756,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             final target = activeDisplay;
             final data = _ensureInlineDisplayModes(session, target);
             if (target == null || data == null || data['ok'] != true) {
-              return <Widget>[
+              return <_MenuItem>[
                 section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
               ];
             }
@@ -911,7 +772,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             final canFollow = data['can_follow'] == true;
             final followingHost = data['following_host'] == true;
             final canRestore = data['can_restore'] == true;
-            final list = <Widget>[
+            final list = <_MenuItem>[
               section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
               if (canFollow || following)
                 row(
@@ -963,7 +824,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             final target = activeDisplay;
             final data = _ensureInlineDisplayModes(session, target);
             if (target == null || data == null || data['ok'] != true) {
-              return <Widget>[
+              return <_MenuItem>[
                 section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
               ];
             }
@@ -978,11 +839,11 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ];
             final pending = data['pending'] == true;
             if (rates.isEmpty) {
-              return <Widget>[
+              return <_MenuItem>[
                 section('当前显示屏未报告可选刷新率'),
               ];
             }
-            return <Widget>[
+            return <_MenuItem>[
               section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
               for (final hz in rates)
                 row(
@@ -1001,7 +862,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             final target = activeDisplay;
             final data = _ensureInlineDisplayModes(session, target);
             if (target == null || data == null || data['ok'] != true) {
-              return <Widget>[
+              return <_MenuItem>[
                 section(sessionDisplayActionError(data?['error'] ?? 'display_unavailable')),
               ];
             }
@@ -1015,11 +876,11 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ];
             final pending = data['pending'] == true;
             if (scales.isEmpty) {
-              return <Widget>[
+              return <_MenuItem>[
                 section('当前显示屏未报告可选缩放比例'),
               ];
             }
-            return <Widget>[
+            return <_MenuItem>[
               section('${target.displayTitle}${pending ? ' · 应用中…' : ''}'),
               for (final pct in scales)
                 row(
@@ -1037,7 +898,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           }(),
           _SubGroup.hdrLevels => [
             if (widget.hdrPanels != null && state.activeTextureId != null && media.hdrInput) ...[
-              WindowsHdrMeter(key: ValueKey(state.activeTextureId), texture: state.activeTextureId!),
+              _FlutterOnly(WindowsHdrMeter(key: ValueKey(state.activeTextureId), texture: state.activeTextureId!)),
               divider(),
               slider('高光补偿', widget.hdrHighlights.toDouble(), 100, 150,
                 (v) => widget.onHdrHighlights?.call(v.round()), '%', key: ValueKey(_highlightReset)),
@@ -1169,26 +1030,23 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         };
 
-    List<Widget> items(_Group group, bool sideBySide) {
-      Widget subGroupRow(
+    List<_MenuItem> items(_Group group, bool sideBySide) {
+      _MenuItem subGroupRow(
         String label,
         _SubGroup target, {
         IconData? icon,
+        String? macSymbol,
         bool? checked,
         String? inlineTag,
         String? subtitle,
-      }) => Builder(
-        builder: (rowCtx) => row(
-          label,
-          () => _openSubGroup(target, rowCtx),
-          icon: icon,
-          checked: checked,
-          inlineTag: inlineTag,
-          subtitle: subtitle,
-          submenu: true,
-          selected: _subGroup == target,
-          onHover: sideBySide ? () => _openSubGroup(target, rowCtx) : null,
-        ),
+      }) => row(
+        label, null,
+        icon: icon,
+        macSymbol: macSymbol,
+        checked: checked,
+        inlineTag: inlineTag,
+        subtitle: subtitle,
+        detail: target,
       );
 
       return switch (group) {
@@ -1246,6 +1104,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             subGroupRow(
               '显示器刷新率',
               _SubGroup.displayRefreshRate,
+              macSymbol: 'arrow.clockwise',
               inlineTag: switch (activeDisplay?.refreshHz) {
                 final int hz when hz > 0 => '${hz}Hz',
                 _ => null,
@@ -1255,6 +1114,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               '显示器刷新率',
               null,
+              macSymbol: 'arrow.clockwise',
               inlineTag: switch (activeDisplay?.refreshHz) {
                 final int hz when hz > 0 => '${hz}Hz',
                 _ => '不可用',
@@ -1265,6 +1125,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             subGroupRow(
               '主机显示缩放',
               _SubGroup.displayScale,
+              macSymbol: 'arrow.up.left.and.arrow.down.right',
               inlineTag: switch (activeDisplay?.scalePercent) {
                 final int percent => '$percent%',
                 null => null,
@@ -1274,6 +1135,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               '主机显示缩放',
               null,
+              macSymbol: 'arrow.up.left.and.arrow.down.right',
               inlineTag: switch (activeDisplay?.scalePercent) {
                 final int percent => '$percent%',
                 null => '不可用',
@@ -1282,60 +1144,58 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ),
           if (!mobile) ...[
             divider(),
-            Builder(
-              builder: (itemCtx) {
-                final ss = session.superScreen;
-                final canToggleSuperScreen =
-                    interactive &&
-                    coreLoaded &&
-                    !ss.pending &&
-                    (ss.supported || ss.enabled);
-                final view = View.of(itemCtx);
-                final displaySize = view.display.size;
-                final fallbackW = displaySize.width > 0
-                    ? displaySize.width.round()
-                    : view.physicalSize.width.round();
-                final fallbackH = displaySize.height > 0
-                    ? displaySize.height.round()
-                    : view.physicalSize.height.round();
-                final physW = _localDisplayMetrics?.width ?? fallbackW;
-                final physH = _localDisplayMetrics?.height ?? fallbackH;
-                final targetFps = session.targetFps > 0
-                    ? session.targetFps
-                    : (_localDisplayMetrics?.refreshHz ?? 60);
-                final superSubtitle = ss.error.isNotEmpty
-                    ? sessionSuperScreenError(ss.error)
-                    : ss.pending
-                    ? '正在切换虚拟显示器并调整显示拓扑…'
-                    : ss.enabled
-                    ? '已禁用物理屏，当前虚拟屏 ${ss.width > 0 ? ss.width : physW}×${ss.height > 0 ? ss.height : physH} @ ${ss.fps > 0 ? ss.fps : targetFps}Hz${ss.driver.isNotEmpty ? '（${ss.driver}）' : ''}，断开时可选择恢复物理屏或保持虚拟屏'
+            () {
+              final ss = session.superScreen;
+              final canToggleSuperScreen =
+                  interactive &&
+                  coreLoaded &&
+                  !ss.pending &&
+                  (ss.supported || ss.enabled);
+              final view = View.of(context);
+              final displaySize = view.display.size;
+              final fallbackW = displaySize.width > 0
+                  ? displaySize.width.round()
+                  : view.physicalSize.width.round();
+              final fallbackH = displaySize.height > 0
+                  ? displaySize.height.round()
+                  : view.physicalSize.height.round();
+              final physW = _localDisplayMetrics?.width ?? fallbackW;
+              final physH = _localDisplayMetrics?.height ?? fallbackH;
+              final targetFps = session.targetFps > 0
+                  ? session.targetFps
+                  : (_localDisplayMetrics?.refreshHz ?? 60);
+              final superSubtitle = ss.error.isNotEmpty
+                  ? sessionSuperScreenError(ss.error)
+                  : ss.pending
+                  ? '正在切换虚拟显示器并调整显示拓扑…'
+                  : ss.enabled
+                  ? '已禁用物理屏，当前虚拟屏 ${ss.width > 0 ? ss.width : physW}×${ss.height > 0 ? ss.height : physH} @ ${ss.fps > 0 ? ss.fps : targetFps}Hz${ss.driver.isNotEmpty ? '（${ss.driver}）' : ''}，断开时可选择恢复物理屏或保持虚拟屏'
+                  : ss.supported
+                  ? '禁用物理显示器并启用虚拟屏，默认匹配本机去刘海物理分辨率（$physW×$physH @ ${targetFps}Hz）'
+                  : '当前被控端暂不支持超级屏';
+              return row(
+                ss.enabled ? '关闭超级屏' : '超级屏',
+                canToggleSuperScreen
+                    ? () => ctrl.setSuperScreen(
+                        enabled: !ss.enabled,
+                        width: physW,
+                        height: physH,
+                        fps: targetFps,
+                      )
+                    : null,
+                icon: LucideIcons.sparkles,
+                checked: ss.enabled,
+                inlineTag: ss.pending
+                    ? '切换中'
+                    : ss.enabled && ss.width > 0 && ss.height > 0
+                    ? '${ss.width}×${ss.height}@${ss.fps > 0 ? ss.fps : targetFps}'
                     : ss.supported
-                    ? '禁用物理显示器并启用虚拟屏，默认匹配本机去刘海物理分辨率（$physW×$physH @ ${targetFps}Hz）'
-                    : '当前被控端暂不支持超级屏';
-                return row(
-                  ss.enabled ? '关闭超级屏' : '超级屏',
-                  canToggleSuperScreen
-                      ? () => ctrl.setSuperScreen(
-                          enabled: !ss.enabled,
-                          width: physW,
-                          height: physH,
-                          fps: targetFps,
-                        )
-                      : null,
-                  icon: LucideIcons.sparkles,
-                  checked: ss.enabled,
-                  inlineTag: ss.pending
-                      ? '切换中'
-                      : ss.enabled && ss.width > 0 && ss.height > 0
-                      ? '${ss.width}×${ss.height}@${ss.fps > 0 ? ss.fps : targetFps}'
-                      : ss.supported
-                      ? '虚拟屏'
-                      : '暂不支持',
-                  subtitle: superSubtitle,
-                  onHover: sideBySide ? _dismissSubGroup : null,
-                );
-              },
-            ),
+                    ? '虚拟屏'
+                    : '暂不支持',
+                subtitle: superSubtitle,
+                onHover: sideBySide ? _dismissSubGroup : null,
+              );
+            }(),
             if (canChangeDisplay && displays.canCreateMoreVirtual && displays.virtualModes.isNotEmpty)
               subGroupRow(
                 displays.createVirtualLabel,
@@ -1388,7 +1248,8 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         ],
         _Group.quality => [
           if (!mobile && (platform == TargetPlatform.macOS || platform == TargetPlatform.windows)) ...[
-            row('锁定窗口比例', widget.onToggleAspect, checked: ctrl.lockWindowAspect),
+            row('锁定窗口比例', widget.onToggleAspect, checked: ctrl.lockWindowAspect,
+                macSymbol: 'aspectratio'),
             row('恢复原生大小', widget.onNativeSize, icon: LucideIcons.scan),
             divider(),
           ],
@@ -1492,7 +1353,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               label,
               () {
-                widget.onClose();
+                _closeOnce();
                 ctrl.switchSessionConnectionMode(session.remoteId, mode);
               },
               checked: session.connectionMode == mode,
@@ -1530,7 +1391,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               state.smallWindowMode ? '恢复常规窗口' : '小窗模式',
               () {
-                widget.onClose();
+                _closeOnce();
                 ctrl.setSmallWindowMode(!state.smallWindowMode);
               },
               icon: LucideIcons.pictureInPicture2,
@@ -1645,6 +1506,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           row(
             '系统快捷键',
             null,
+            macSymbol: 'command',
             subtitle: switch ((
               FarlinkNativeBridge.lastSystemKeyCaptureGranted,
               platform == TargetPlatform.macOS,
@@ -1666,6 +1528,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               '反转游戏视角 Y 轴',
               watch ? null : widget.onToggleGameY,
+              macSymbol: 'arrow.up.arrow.down',
               checked: widget.invertGameY,
               subtitle: '仅在本次连接的鼠标吸附期间生效。',
               onHover: sideBySide ? _dismissSubGroup : null,
@@ -1678,6 +1541,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                 _ => '触控板 · 兼容模式',
               },
               null,
+              macSymbol: 'rectangle.and.hand.point.up.left',
               subtitle: session.trackpadBackend == 0
                   ? '当前使用滚轮和缩放模拟。请确认被控端版本和触控板驱动。'
                   : '单指单击为左键，双指单击为右键。多指手势使用被控端设置。',
@@ -1701,7 +1565,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             row(
               '文件传输',
               () {
-                widget.onClose();
+                _closeOnce();
                 // Unavailable states (no core, watch-only, Linux) keep the
                 // in-session dialog, which explains why transfer is blocked.
                 if (!ctrl.canOpenStandaloneFileTransfer(session)) {
@@ -1746,6 +1610,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           row(
             '显示工具栏',
             state.fullscreen ? widget.onTogglePinnedToolbar : null,
+            macSymbol: 'menubar.rectangle',
             checked: widget.pinnedToolbar,
             shortcut: state.fullscreen ? hint(SessionShortcut.toolbar) : null,
           ),
@@ -1781,7 +1646,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               checked: widget.fullscreenBallHidden,
             ),
           divider(),
-          row('复制全部网络信息', copyStats, icon: LucideIcons.copy),
+          row('复制全部网络信息', copyStats, icon: LucideIcons.copy, macSymbol: 'doc.on.doc'),
           row(
             '复制会话诊断信息',
             () {
@@ -1790,14 +1655,229 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   text: '${session.displayName}\n${ctrl.sessionNetworkSummary()}',
                 ),
               );
-              widget.onClose();
+              _closeOnce();
               ctrl.emitToast('已复制会话诊断信息');
             },
             icon: LucideIcons.clipboardList,
+            macSymbol: 'doc.on.clipboard',
           ),
         ],
       };
     }
+
+    List<_MenuItem> mainEntries(bool sideBySide) {
+      _Command groupRow(_Group group) {
+        final (label, icon) = groups[group]!;
+        return row(label, null, group: group, icon: icon);
+      }
+
+      return [
+        groupRow(_Group.display),
+        row(
+          '切换下一个屏幕',
+          nextDisplay != null ? () => selectDisplay(nextDisplay) :
+          mobileSwitch ? () => selectMobileDisplay(
+              (session.selectedDisplay + 1) % session.displayCount) : null,
+          icon: LucideIcons.repeat,
+          shortcut: nextDisplay != null || mobileSwitch
+              ? hint(SessionShortcut.nextDisplay) : null,
+          onHover: sideBySide ? _dismissGroup : null,
+        ),
+        divider(),
+        row(
+          '观看模式',
+          session.isConnected && !session.viewOnlyLocked
+              ? () {
+                  _closeOnce();
+                  ctrl.setWatchOnly(!watch);
+                }
+              : null,
+          icon: LucideIcons.eye,
+          checked: watch,
+          onHover: sideBySide ? _dismissGroup : null,
+        ),
+        divider(),
+        for (final group in groups.keys.skip(1))
+          groupRow(group),
+        if (!mobile) ...[
+          divider(),
+          row(
+            fullscreenLabel,
+            fullscreen,
+            icon: state.fullscreen
+                ? LucideIcons.minimize2
+                : LucideIcons.maximize2,
+            shortcut: hint(SessionShortcut.fullscreen),
+            onHover: sideBySide ? _dismissGroup : null,
+          ),
+        ],
+        divider(),
+        row(
+          '退出远控',
+          () {
+            _closeOnce();
+            final onDisconnect = widget.onRequestDisconnect;
+            if (onDisconnect != null) {
+              onDisconnect();
+            } else {
+              ctrl.disconnectActiveSession();
+            }
+          },
+          icon: LucideIcons.logOut,
+          danger: true,
+          onHover: sideBySide ? _dismissGroup : null,
+        ),
+      ];
+    }
+
+    if (native) {
+      return _MacControlPopup(
+        anchor: widget.anchor,
+        fromBall: widget.fromBall,
+        dark: isDark,
+        opacity: _menuOpacity,
+        viewId: View.of(context).viewId,
+        session: session,
+        tree: _MacControlTree(
+          mainEntries(false),
+          (group) => items(group, false),
+          (detail) => subItems(detail, false),
+        ),
+        onDismiss: _closeOnce,
+        onUnavailable: () => setState(() => _nativeUnavailable = true),
+      );
+    }
+
+    Widget renderDivider() => Container(
+      height: 1,
+      // Align the macOS divider with the label after the icon and gap.
+      margin: macMenu
+          ? const EdgeInsets.fromLTRB(28, 5, 10, 5)
+          : const EdgeInsets.symmetric(vertical: 4, horizontal: 10),
+      color: isDark ? const Color(0x22FFFFFF) : const Color(0x1C000000),
+    );
+
+    Widget renderSection(String label) => Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w600,
+          color: tokens.textSecondary,
+        ),
+      ),
+    );
+
+    Widget renderChoices(
+      List<(String, bool, VoidCallback)> options,
+      double minWidth,
+    ) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            const gap = 4.0;
+            final columns = ((constraints.maxWidth + gap) / (minWidth + gap))
+                .floor()
+                .clamp(1, options.length);
+            final width =
+                (constraints.maxWidth - (columns - 1) * gap) / columns;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final (label, selected, action) in options)
+                  Semantics(
+                    selected: selected,
+                    child: ShadButton.ghost(
+                      width: width,
+                      height: mobile ? 44 : 26,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      backgroundColor: selected
+                          ? tokens.brandBlue
+                          : (isDark
+                                ? const Color(0x18FFFFFF)
+                                : const Color(0x12000000)),
+                      hoverBackgroundColor: selected
+                          ? tokens.brandBlue
+                          : (isDark
+                                ? const Color(0x28FFFFFF)
+                                : const Color(0x1E000000)),
+                      pressedBackgroundColor: tokens.brandBlue,
+                      foregroundColor: selected
+                          ? tokens.onBrand
+                          : tokens.textPrimary,
+                      onPressed: action,
+                      child: Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight:
+                                selected ? FontWeight.w500 : FontWeight.w400,
+                            color: selected
+                                ? tokens.onBrand
+                                : tokens.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      );
+    }
+
+    Widget renderSlider(
+      String label,
+      double value,
+      double min,
+      double max,
+      ValueChanged<double> change,
+      String unit, {
+      Key? key,
+    }) => Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: tokens.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${value.round()}$unit',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: tokens.textSecondary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ShadSlider(
+            key: key,
+            initialValue: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: change,
+          ),
+        ],
+      ),
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1874,23 +1954,51 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           );
         }
 
-        Widget groupRow(_Group group) {
-          final (label, icon) = groups[group]!;
-          return Builder(
-            builder: (rowCtx) => row(
-              label,
-              () => _openGroup(group, rowCtx),
-              icon: icon,
-              submenu: true,
-              selected: _group == group,
-              onHover: sideBySide ? () => _openGroup(group, rowCtx) : null,
-            ),
-          );
+        Widget render(_MenuItem item) {
+          switch (item) {
+            case _Separator():
+              return renderDivider();
+            case _Heading():
+              return renderSection(item.label);
+            case _Choices():
+              return renderChoices(item.options, item.minWidth);
+            case _Range():
+              return renderSlider(item.label, item.value, item.min, item.max,
+                  item.change, item.unit, key: item.key);
+            case _FlutterOnly():
+              return item.child;
+            case _Command():
+              final group = item.group;
+              final detail = item.detail;
+              return Builder(builder: (rowContext) {
+                final open = group != null
+                    ? () => _openGroup(group, rowContext)
+                    : detail != null
+                    ? () => _openSubGroup(detail, rowContext)
+                    : null;
+                return _MenuActionRow(
+                  label: item.label,
+                  action: open ?? item.action,
+                  mobile: mobile,
+                  icon: item.icon,
+                  checked: item.checked,
+                  inlineTag: item.inlineTag,
+                  shortcut: item.shortcut,
+                  subtitle: item.subtitle,
+                  danger: item.danger,
+                  submenu: open != null,
+                  selected: (group != null && group == _group) ||
+                      (detail != null && detail == _subGroup),
+                  onHover: open != null && sideBySide ? open : item.onHover,
+                );
+              });
+          }
         }
 
-        Widget backRow(VoidCallback back) => row(
-          '返回',
-          back,
+        Widget backRow(VoidCallback back) => _MenuActionRow(
+          mobile: mobile,
+          label: '返回',
+          action: back,
           icon: LucideIcons.chevronLeft,
           onKeyboardActivate: mobile
               ? null
@@ -1953,68 +2061,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                             activeSub != null &&
                             !sideBySide) ...[
                           backRow(_dismissSubGroup),
-                          divider(),
-                          ...subItems(activeSub, false),
+                          renderDivider(),
+                          ...subItems(activeSub, false).map(render),
                         ] else if (active != null && !sideBySide) ...[
                           backRow(_dismissGroup),
-                          divider(),
-                          ...items(active, false),
+                          renderDivider(),
+                          ...items(active, false).map(render),
                         ] else ...[
-                          groupRow(_Group.display),
-                          row(
-                            '切换下一个屏幕',
-                            nextDisplay != null ? () => selectDisplay(nextDisplay) :
-                            mobileSwitch ? () => selectMobileDisplay(
-                                (session.selectedDisplay + 1) % session.displayCount) : null,
-                            icon: LucideIcons.repeat,
-                            shortcut: nextDisplay != null || mobileSwitch
-                                ? hint(SessionShortcut.nextDisplay) : null,
-                            onHover: sideBySide ? _dismissGroup : null,
-                          ),
-                          divider(),
-                          row(
-                            '观看模式',
-                            session.isConnected && !session.viewOnlyLocked
-                                ? () {
-                                    widget.onClose();
-                                    ctrl.setWatchOnly(!watch);
-                                  }
-                                : null,
-                            icon: LucideIcons.eye,
-                            checked: watch,
-                            onHover: sideBySide ? _dismissGroup : null,
-                          ),
-                          divider(),
-                          for (final group in groups.keys.skip(1))
-                            groupRow(group),
-                          if (!mobile) ...[
-                            divider(),
-                            row(
-                              fullscreenLabel,
-                              fullscreen,
-                              icon: state.fullscreen
-                                  ? LucideIcons.minimize2
-                                  : LucideIcons.maximize2,
-                              shortcut: hint(SessionShortcut.fullscreen),
-                              onHover: sideBySide ? _dismissGroup : null,
-                            ),
-                          ],
-                          divider(),
-                          row(
-                            '退出远控',
-                            () {
-                              widget.onClose();
-                              final onDisconnect = widget.onRequestDisconnect;
-                              if (onDisconnect != null) {
-                                onDisconnect();
-                              } else {
-                                ctrl.disconnectActiveSession();
-                              }
-                            },
-                            icon: LucideIcons.logOut,
-                            danger: true,
-                            onHover: sideBySide ? _dismissGroup : null,
-                          ),
+                          ...mainEntries(sideBySide).map(render),
                         ],
                       ],
                       panelKey: widget.hdrPanels?.main,
@@ -2028,7 +2082,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                       id: _MenuPanel.submenu,
                       child: KeyedSubtree(
                         key: ValueKey(active),
-                        child: surface(items(active, true), panelKey: widget.hdrPanels?.submenu),
+                        child: surface(items(active, true).map(render).toList(), panelKey: widget.hdrPanels?.submenu),
                       ),
                     ),
                   if (active != null && activeSub != null && sideBySide)
@@ -2036,7 +2090,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                       id: _MenuPanel.subSubmenu,
                       child: KeyedSubtree(
                         key: ValueKey(activeSub),
-                        child: surface(subItems(activeSub, true), panelKey: widget.hdrPanels?.detail),
+                        child: surface(subItems(activeSub, true).map(render).toList(), panelKey: widget.hdrPanels?.detail),
                       ),
                     ),
                 ],
@@ -2047,6 +2101,63 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       },
     );
   }
+}
+
+
+// The native presenter consumes these entries directly. Never infer a command
+// from its translated title, icon, or a descendant of the Flutter layout.
+sealed class _MenuItem {
+  const _MenuItem();
+}
+
+final class _Separator extends _MenuItem {
+  const _Separator();
+}
+
+final class _Heading extends _MenuItem {
+  const _Heading(this.label);
+  final String label;
+}
+
+final class _FlutterOnly extends _MenuItem {
+  const _FlutterOnly(this.child);
+  final Widget child;
+}
+
+final class _Command extends _MenuItem {
+  const _Command(this.label, this.action, {
+    this.group, this.detail, this.icon, this.macSymbol, this.checked, this.inlineTag,
+    this.shortcut, this.subtitle, this.danger = false, this.onHover,
+  });
+  final String label;
+  final VoidCallback? action;
+  final _Group? group;
+  final _SubGroup? detail;
+  final IconData? icon;
+  final String? macSymbol;
+  final bool? checked;
+  final String? inlineTag;
+  final String? shortcut;
+  final String? subtitle;
+  final bool danger;
+  final VoidCallback? onHover;
+}
+
+final class _Range extends _MenuItem {
+  const _Range(this.label, this.value, this.min, this.max, this.change, this.unit, {this.key});
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final ValueChanged<double> change;
+  final String unit;
+  final Key? key;
+}
+
+final class _Choices extends _MenuItem {
+  const _Choices(this.options, this.minWidth);
+  final List<(String, bool, VoidCallback)> options;
+  final double minWidth;
 }
 
 // Retain the platform-neutral IconData for other platforms and unmapped items.

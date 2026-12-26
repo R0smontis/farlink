@@ -926,6 +926,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     super.initState();
     _controller = ref.read(farlinkControllerProvider.notifier);
     _externalFrame = ref.read(desktopFrameProvider) != null;
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      // Discover runner support before the toolbar is used.
+      ref.read(macControlMenuAvailable);
+    }
     final lifecycle = WidgetsBinding.instance.lifecycleState;
     _appActive = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);

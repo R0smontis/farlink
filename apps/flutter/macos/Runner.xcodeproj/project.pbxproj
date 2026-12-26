@@ -29,6 +29,7 @@
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		F1A2B3C42044BFA00003C046 /* FarlinkNativePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */; };
 		F1A2B3C42044BFA00003C04A /* FarlinkTextureMailbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */; };
+		F1A2B3C42044BFA00003C052 /* SessionControlMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */; };
 		F1A2B3C42044BFA00003C048 /* libfarlink_core.dylib in Bundle Framework */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C047 /* libfarlink_core.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 /* End PBXBuildFile section */
@@ -77,6 +78,7 @@
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FarlinkNativePlugin.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FarlinkTextureMailbox.swift; sourceTree = "<group>"; };
+		F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionControlMenu.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C047 /* libfarlink_core.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libfarlink_core.dylib; path = ../../../build/macosx/arm64/release/libfarlink_core.dylib; sourceTree = SOURCE_ROOT; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
 		33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Release.xcconfig"; sourceTree = "<group>"; };
@@ -177,6 +179,7 @@
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */,
 				F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */,
+				F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
 				33CC11242044D66E0003C045 /* Resources */,
@@ -367,6 +370,7 @@
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
 				F1A2B3C42044BFA00003C046 /* FarlinkNativePlugin.swift in Sources */,
 				F1A2B3C42044BFA00003C04A /* FarlinkTextureMailbox.swift in Sources */,
+				F1A2B3C42044BFA00003C052 /* SessionControlMenu.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
