@@ -1496,6 +1496,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
 
     final sidebar = SplitHomeSidebar(
       onOpenSettings: () => _openSettingsDialog(),
+      onOpenDevice: (device) => unawaited(_connectDevice(device)),
     );
 
     final Widget body;

@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart'
+    show SerialTapGestureRecognizer, kPrimaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -76,9 +78,14 @@ extension _SidebarStyle on FarlinkTokens {
 ///   platform tiles + `全部设备`
 /// - Collapsible `远程协助` tree with `开始协助` + `收藏设备`
 class SplitHomeSidebar extends ConsumerWidget {
-  const SplitHomeSidebar({super.key, required this.onOpenSettings});
+  const SplitHomeSidebar({
+    super.key,
+    required this.onOpenSettings,
+    required this.onOpenDevice,
+  });
 
   final VoidCallback onOpenSettings;
+  final ValueChanged<DeviceEntry> onOpenDevice;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -232,6 +239,17 @@ class SplitHomeSidebar extends ConsumerWidget {
                   device: d,
                   selected: selectedDevId == d.id,
                   onTap: () => ctrl.selectDevice(d.id),
+                  onDoubleClick: () {
+                    final current = ref.read(farlinkControllerProvider);
+                    final selected = ref.read(homeSelectedDeviceProvider);
+                    if (current.section == HomeSection.deviceDetail &&
+                        current.selectedDeviceId == d.id &&
+                        selected != null && selected.id == d.id) {
+                      onOpenDevice(selected);
+                    } else {
+                      ctrl.selectDevice(d.id);
+                    }
+                  },
                 );
               },
             ),
@@ -338,11 +356,13 @@ class _SidebarDeviceRow extends StatefulWidget {
     required this.device,
     required this.selected,
     required this.onTap,
+    required this.onDoubleClick,
   });
 
   final DeviceEntry device;
   final bool selected;
   final VoidCallback onTap;
+  final VoidCallback onDoubleClick;
 
   @override
   State<_SidebarDeviceRow> createState() => _SidebarDeviceRowState();
@@ -350,6 +370,37 @@ class _SidebarDeviceRow extends StatefulWidget {
 
 class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
   bool _hovered = false;
+
+  Widget _deviceGesture(Widget child) {
+    if (!_isMacOS) return GestureDetector(onTap: widget.onTap, child: child);
+    // A competing double-tap recognizer would delay every single selection.
+    // Count completed primary clicks on this device's keyed row instead.
+    return Semantics(
+      onTap: widget.onTap,
+      child: RawGestureDetector(
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        gestures: {
+          SerialTapGestureRecognizer:
+              GestureRecognizerFactoryWithHandlers<SerialTapGestureRecognizer>(
+                () => SerialTapGestureRecognizer(
+                  allowedButtonsFilter: (buttons) => buttons == kPrimaryButton,
+                ),
+                (recognizer) {
+                  recognizer.onSerialTapUp = (tap) {
+                    if (tap.count == 2) {
+                      widget.onDoubleClick();
+                    } else {
+                      widget.onTap();
+                    }
+                  };
+                },
+              ),
+        },
+        child: child,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -363,10 +414,8 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
         cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: _isMacOS ? HitTestBehavior.opaque : null,
-          onTap: widget.onTap,
-          child: AnimatedContainer(
+        child: _deviceGesture(
+          AnimatedContainer(
             duration: farlinkButtonFeedback,
             height: _isMacOS ? 34 : 36,
             margin: _rowMargin,
