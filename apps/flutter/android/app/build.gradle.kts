@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -74,6 +76,16 @@ android {
         res.srcDir(viewerResources.get().asFile)
         assets.srcDir(legacyAndroid.resolve("app/build/generated/notices"))
         jniLibs.srcDir(legacyAndroid.resolve("app/build/native"))
+    }
+    // Some virtual GPUs advertise Vulkan but fail when importing a decoder's
+    // external buffers. Keep this local preview option out of normal builds.
+    // flutter build apk --release --dart-define=FARLINK_EMULATOR=true
+    val previewFlag = Base64.getEncoder().encodeToString("FARLINK_EMULATOR=true".toByteArray())
+    if (previewFlag in providers.gradleProperty("dart-defines").orNull.orEmpty().split(',')) {
+        sourceSets.getByName("release").apply {
+            manifest.srcFile("src/emulator/AndroidManifest.xml")
+            java.srcDir("src/emulator/java")
+        }
     }
     packaging.jniLibs.useLegacyPackaging = false
     // Flutter native assets are staged separately from Gradle's NDK ABI filter.

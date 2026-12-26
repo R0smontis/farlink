@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:name="cn.crossdesk.mobile.PreviewApplication"
+        tools:replace="android:name">
+        <activity android:name="cn.farlink.farlink_app.MainActivity" android:screenOrientation="portrait" />
+        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false" />
+    </application>
+</manifest>

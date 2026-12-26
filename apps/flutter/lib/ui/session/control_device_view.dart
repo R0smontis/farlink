@@ -1057,12 +1057,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _mobileImmersiveApplied = false;
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     unawaited(
-      SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.portraitUp,
-        DeviceOrientation.portraitDown,
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]),
+      SystemChrome.setPreferredOrientations(
+        const bool.fromEnvironment('FARLINK_EMULATOR')
+            ? const [DeviceOrientation.portraitUp]
+            : const [
+                DeviceOrientation.portraitUp,
+                DeviceOrientation.portraitDown,
+                DeviceOrientation.landscapeLeft,
+                DeviceOrientation.landscapeRight,
+              ],
+      ),
     );
   }
 
