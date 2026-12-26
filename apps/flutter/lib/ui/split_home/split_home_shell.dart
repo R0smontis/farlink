@@ -17,6 +17,7 @@ import 'host_file_drop_prompt.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
+import '../dialogs/device_confirmation.dart';
 import '../dialogs/device_preferences_dialog.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/more_tools_dialog.dart';
@@ -268,12 +269,13 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   Future<bool> _confirmDesktopPowerAction(
     DeviceEntry device, {
     required bool reboot,
-  }) async {
+  }) {
     final name = device.displayName.isNotEmpty ? device.displayName : device.id;
     final verb = reboot ? '重启' : '关闭';
-    final confirmed = await showShadDialog<bool>(
+    return confirmRemotePower(
       context: context,
-      builder: (ctx) => ShadDialog(
+      action: reboot ? '重启' : '关机',
+      fallback: (ctx) => ShadDialog(
         closeIcon: const HomeDialogClose(),
         title: Text('确认$verb设备？'),
         description: Text('将向「$name」发送远程$verb指令，未保存的工作可能会丢失。'),
@@ -291,7 +293,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         ],
       ),
     );
-    return confirmed == true;
   }
 
   // What a connection with no control window needs to sign in: nothing for a
@@ -346,10 +347,31 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
   }
 
+  // A native sheet blocks only its own window. Another window or an updated
+  // device list can invalidate the original target while the sheet is open.
+  bool _canStillPower(DeviceEntry device) {
+    if (defaultTargetPlatform != TargetPlatform.macOS) return true;
+    final state = ref.read(farlinkControllerProvider);
+    final current = ref.read(homeSelectedDeviceProvider);
+    if (state.section != HomeSection.deviceDetail ||
+        current == null ||
+        current.id != device.id ||
+        current.lan != device.lan ||
+        (device.lan && (current.endpoint != device.endpoint ||
+            current.lanDeviceId != device.lanDeviceId))) {
+      return false;
+    }
+    final session = state.windowForDevice(current);
+    final online = current.online || current.connected ||
+        (current.lan && !current.presenceKnown) || session?.isConnected == true;
+    return online && DeviceTool.canPower(session);
+  }
+
   // Shutting a device down needs no remote desktop on screen.
   Future<void> _powerAction(DeviceEntry device, {required bool reboot}) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
-    if (!await _confirmDesktopPowerAction(device, reboot: reboot) || !mounted) {
+    if (!await _confirmDesktopPowerAction(device, reboot: reboot) ||
+        !mounted || !_canStillPower(device)) {
       return;
     }
     if (ref.read(farlinkControllerProvider).mobileViewer) {
@@ -366,7 +388,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     final credentials = await _toolCredentials(device);
-    if (credentials == null || !mounted) return;
+    if (credentials == null || !mounted || !_canStillPower(device)) return;
     await ctrl.sendDevicePowerAction(
       device,
       reboot: reboot,
@@ -751,13 +773,14 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _confirmDeleteDevice(DeviceEntry device) async {
-    final confirmed = await showShadDialog<bool>(
+    final message = '确定移除「${device.displayName.isNotEmpty ? device.displayName : device.id}」？';
+    final confirmed = await showDeviceConfirmation(
       context: context,
-      builder: (ctx) => ShadDialog.alert(
+      title: '删除设备',
+      message: message,
+      fallback: (ctx) => ShadDialog.alert(
         title: const Text('删除设备'),
-        description: Text(
-          '确定移除「${device.displayName.isNotEmpty ? device.displayName : device.id}」？',
-        ),
+        description: Text(message),
         actions: [
           ShadButton.outline(
             size: ShadButtonSize.sm,
@@ -772,7 +795,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         ],
       ),
     );
-    if (confirmed == true && mounted) {
+    if (confirmed && mounted) {
       ref.read(farlinkControllerProvider.notifier).deleteDevice(device.id);
     }
   }

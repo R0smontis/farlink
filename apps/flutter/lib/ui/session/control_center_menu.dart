@@ -19,6 +19,7 @@ import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/macos_surface.dart';
+import '../dialogs/device_confirmation.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
 import 'keyboard_shortcut_settings.dart';
@@ -596,9 +597,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       bool destructive = false,
     }) async {
       _closeOnce();
-      final confirmed = await showShadDialog<bool>(
+      final confirmed = await confirmRemotePower(
         context: navigatorContext,
-        builder: (dialog) => ShadDialog.alert(
+        action: confirmLabel,
+        fallback: (dialog) => ShadDialog.alert(
           title: Text(title),
           description: Text(description),
           actions: [
@@ -619,7 +621,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
         ),
       );
-      if (confirmed != true || !navigatorContext.mounted) return;
+      if (!confirmed || !navigatorContext.mounted) return;
       final current = container.read(farlinkControllerProvider).activeSession;
       if (current == null || !current.isConnected || current.watchOnly || current.viewOnlyLocked ||
           current.remoteId != session.remoteId || current.displays.binding != session.displays.binding) {

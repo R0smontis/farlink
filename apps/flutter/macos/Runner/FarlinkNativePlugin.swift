@@ -968,6 +968,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
   private var sessionWindow: NSWindow?
+  private static let confirmationID = NSUserInterfaceItemIdentifier("Farlink.DeviceConfirmation")
   private var controlMenus: SessionControlMenus?
   private var resizeStart: NSSize?
   private var resizeFromHeight: Bool?
@@ -1127,9 +1128,52 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     notifyEngineWindowKey(viewIdentifier: controller.viewIdentifier, becameKey: true)
   }
 
+  private func showDeviceConfirmation(_ args: [String: Any], result: @escaping FlutterResult) {
+    // A separate control window can be key while a home action is pending.
+    // Attach only to the Flutter view that requested this sheet.
+    guard let id = (args["viewId"] as? NSNumber)?.int64Value,
+          let title = args["title"] as? String, !title.isEmpty,
+          let message = args["message"] as? String,
+          let controller = [mainViewController, sessionViewController].compactMap({ $0 })
+            .first(where: { $0.attached() && $0.viewIdentifier == id }),
+          let parent = controller.view.window, parent.isVisible, parent.attachedSheet == nil
+    else {
+      result(nil)
+      return
+    }
+
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = title
+    alert.informativeText = message
+    if let icon = NSImage(named: "DeviceWarning") {
+      alert.icon = icon
+    }
+    alert.addButton(withTitle: "确认").keyEquivalent = "\r"
+    alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+    if args["allowSuppression"] as? Bool == true {
+      alert.showsSuppressionButton = true
+      alert.suppressionButton?.title = "以后不再提示"
+    }
+    let dark = args["dark"] as? Bool == true
+    alert.window.identifier = Self.confirmationID
+    alert.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    alert.beginSheetModal(for: parent) { [weak controller, weak parent] response in
+      guard response == .alertFirstButtonReturn, let parent, parent.isVisible,
+            let controller, controller.attached(), controller.viewIdentifier == id,
+            controller.view.window === parent else {
+        result(nil)
+        return
+      }
+      result(["confirmed": true, "suppress": alert.suppressionButton?.state == .on])
+    }
+  }
+
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
+    case "showDeviceConfirmation":
+      showDeviceConfirmation(args, result: result)
     case "showDeviceActionMenu":
       guard let x = args["x"] as? NSNumber, let y = args["y"] as? NSNumber,
             let items = args["items"] as? [[String: String]], !items.isEmpty,
@@ -2214,6 +2258,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     trackpad.stop()
     guard let win = sessionWindow else { return }
     let vc = sessionViewController
+    if let sheet = win.attachedSheet, sheet.identifier == Self.confirmationID {
+      win.endSheet(sheet, returnCode: .cancel)
+    }
     if let drag = sessionDrag, let target = vc?.view {
       _ = drag.invoke(drag.core, Unmanaged.passUnretained(target).toOpaque(), nil)
     }

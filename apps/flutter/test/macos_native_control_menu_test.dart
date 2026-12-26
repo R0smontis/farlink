@@ -21,6 +21,17 @@ class _Controller extends FarlinkController {
   }
   final volumes = <int>[];
   final fps = <int>[];
+  final power = <(String, String, int?)>[];
+
+  @override
+  Future<bool> sendPowerAction({
+    required String remoteId,
+    required String op,
+    int? displayBinding,
+  }) async {
+    power.add((remoteId, op, displayBinding));
+    return true;
+  }
 
   void connect({int binding = 1, bool locked = false}) {
     state = FarlinkAppState(
@@ -283,6 +294,44 @@ void main() {
     },
     variant: mac,
   );
+
+  for (final changed in [false, true]) {
+    testWidgets(
+      'Control center confirms on the session view (binding changed: $changed)',
+      (tester) async {
+        final popup = _Popup();
+        const native = MethodChannel('cn.farlink.app/native');
+        final reply = Completer<Map>();
+        final requests = <Map>[];
+        popup.messenger.setMockMethodCallHandler(native, (call) async {
+          if (call.method != 'showDeviceConfirmation') return null;
+          requests.add(call.arguments as Map);
+          return reply.future;
+        });
+        addTearDown(
+          () => popup.messenger.setMockMethodCallHandler(native, null),
+        );
+        await popup.mount(tester);
+        final shutdown = popup.item('关闭被控端', popup.item('安全'));
+        popup.answer.complete({
+          'token': popup.args['token'],
+          'selected': shutdown['id'],
+        });
+        await tester.pump();
+        expect(requests.single['viewId'], popup.args['viewId']);
+        expect(requests.single['title'], '被控端关机');
+        expect(popup.controller.power, isEmpty);
+        if (changed) popup.controller.connect(binding: 2);
+        reply.complete({'confirmed': true});
+        await tester.pump();
+        expect(popup.controller.power, [
+          if (!changed) ('preview', 'shutdown_remote_bound', 1),
+        ]);
+        await tester.pumpWidget(const SizedBox());
+      },
+      variant: mac,
+    );
+  }
 
   testWidgets(
     'View-only sessions never offer display changes or remote power',

@@ -5,6 +5,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/incoming_session.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/device_confirmation.dart';
 import '../widgets/home_icon.dart';
 
 class IncomingSessionsButton extends ConsumerWidget {
@@ -121,14 +122,15 @@ Future<void> confirmIncomingDisconnect(
   WidgetRef ref,
   List<IncomingSession> targets,
 ) async {
-  final ok = await showShadDialog<bool>(
+  final message = targets.length == 1
+      ? '断开与 ${targets.single.displayName} 的连接？'
+      : '断开这 ${targets.length} 个连接？';
+  final ok = await showDeviceConfirmation(
     context: context,
-    builder: (dialog) => ShadDialog.alert(
-      title: Text(
-        targets.length == 1
-            ? '断开与 ${targets.single.displayName} 的连接？'
-            : '断开这 ${targets.length} 个连接？',
-      ),
+    title: '断开远控',
+    message: message,
+    fallback: (dialog) => ShadDialog.alert(
+      title: Text(message),
       actions: [
         ShadButton.outline(
           onPressed: () => Navigator.pop(dialog, false),
@@ -141,7 +143,7 @@ Future<void> confirmIncomingDisconnect(
       ],
     ),
   );
-  if (ok != true || !context.mounted) return;
+  if (!ok || !context.mounted) return;
   final ctrl = ref.read(farlinkControllerProvider.notifier);
   for (final row in targets) {
     ctrl.disconnectIncoming(row.remoteId, row.ticket);

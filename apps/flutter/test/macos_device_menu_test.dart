@@ -19,6 +19,10 @@ void main() {
       final selections = <Completer<String?>>[];
       final requests = <Map>[];
       messenger.setMockMethodCallHandler(native, (call) async {
+        // This test exercises an older runner with only the menu bridge.
+        if (call.method == 'showDeviceConfirmation') {
+          throw MissingPluginException();
+        }
         if (call.method != 'showDeviceActionMenu') return null;
         requests.add(call.arguments as Map);
         final selection = Completer<String?>();

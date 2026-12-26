@@ -19,6 +19,7 @@ import '../../core/foreground_shortcuts.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
+import '../dialogs/device_confirmation.dart';
 import '../widgets/farlink_toast.dart';
 import '../widgets/macos_control_cursor.dart';
 import 'control_center_menu.dart';
@@ -1234,9 +1235,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         }
         return;
       }
-      final confirmed = await showShadDialog<bool>(
+      final confirmed = await showDeviceConfirmation(
         context: context,
-        builder: (dialog) => StatefulBuilder(
+        title: '断开远程连接',
+        message: '确认退出当前远程控制会话并返回设备列表？',
+        onSuppress: (value) => dontAskAgain = value,
+        fallback: (dialog) => StatefulBuilder(
           builder: (dialogCtx, setDialogState) => ShadDialog.alert(
             title: const Text('断开远程连接？'),
             description: const Text('确认退出当前远程控制会话并返回设备列表？'),
@@ -1261,7 +1265,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           ),
         ),
       );
-      if (confirmed == true && mounted) {
+      if (confirmed && mounted) {
+        if (defaultTargetPlatform == TargetPlatform.macOS) {
+          final active = ref.read(farlinkControllerProvider).activeSession;
+          if (active == null ||
+              !active.isConnected ||
+              active.remoteId != current.remoteId ||
+              active.displays.binding != current.displays.binding) {
+            return;
+          }
+        }
         if (dontAskAgain) {
           ctrl.setSkipCloseSessionConfirm(true);
         }
