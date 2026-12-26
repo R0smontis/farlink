@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show PlatformDispatcher;
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 
 class FarlinkNativeBridge {
@@ -642,14 +643,22 @@ class FarlinkNativeBridge {
     }
   }
 
+  // The preview can supply a desktop platform and a mock window channel
+  // even when its widget tests run on a Linux CI host.
+  static bool get _supportsSecondaryViews =>
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.windows;
+
   static Future<int?> openFileTransferWindow({
     required String title,
     double width = 1040,
     double height = 680,
   }) async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    if (!_supportsSecondaryViews) return null;
     final engineId = PlatformDispatcher.instance.engineId;
-    if (Platform.isWindows && engineId == null) return null;
+    if (defaultTargetPlatform == TargetPlatform.windows && engineId == null) {
+      return null;
+    }
     try {
       return await _channel.invokeMethod<int>('openFileTransferWindow', {
         if (engineId != null) 'engineId': engineId,
@@ -824,9 +833,11 @@ class FarlinkNativeBridge {
     double? x,
     double? y,
   }) async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    if (!_supportsSecondaryViews) return null;
     final engineId = PlatformDispatcher.instance.engineId;
-    if (Platform.isWindows && engineId == null) return null;
+    if (defaultTargetPlatform == TargetPlatform.windows && engineId == null) {
+      return null;
+    }
     try {
       return await _channel.invokeMethod<int>('openSessionWindow', {
         if (engineId != null) 'engineId': engineId,
