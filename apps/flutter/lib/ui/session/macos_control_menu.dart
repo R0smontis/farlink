@@ -109,7 +109,6 @@ class _MacControlPopup extends StatefulWidget {
     required this.anchor,
     required this.fromBall,
     required this.dark,
-    required this.opacity,
     required this.viewId,
     required this.session,
     required this.tree,
@@ -120,7 +119,6 @@ class _MacControlPopup extends StatefulWidget {
   final Rect anchor;
   final bool fromBall;
   final bool dark;
-  final int opacity;
   final int viewId;
   final RemoteSessionState session;
   final _MacControlTree tree;
@@ -198,7 +196,6 @@ class _MacControlPopupState extends State<_MacControlPopup> {
             'token': _token,
             'viewId': widget.viewId,
             'dark': widget.dark,
-            'opacity': widget.opacity,
             'x': anchor.right,
             'top': anchor.top,
             'bottom': anchor.bottom,
@@ -250,13 +247,8 @@ class _MacControlPopupState extends State<_MacControlPopup> {
           updates[entry.key] = rows;
         }
       }
-      if (updates.isNotEmpty || oldWidget.opacity != widget.opacity) {
-        unawaited(
-          _notify('update', {
-            if (updates.isNotEmpty) 'modes': updates,
-            'opacity': widget.opacity,
-          }),
-        );
+      if (updates.isNotEmpty) {
+        unawaited(_notify('update', {'modes': updates}));
       }
     }
   }

@@ -1152,7 +1152,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       result(FarlinkGlassFactory.supported)
     case "macInterfacePreference":
       guard let key = args["key"] as? String,
-            ["onlineTools", "offlineTools", "menuOpacity"].contains(key) else {
+            ["onlineTools", "offlineTools"].contains(key) else {
         result(FlutterError(code: "invalid_preference", message: nil, details: nil))
         return
       }

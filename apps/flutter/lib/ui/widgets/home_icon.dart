@@ -87,7 +87,7 @@ enum HomeGlyph {
   menuVirtual('icon_control_menu_display_virtual', LucideIcons.squarePlus),
   menuSuper('icon_control_menu_display_super', LucideIcons.sparkles),
   menuRemove('icon_control_menu_remove_virtual_screen', LucideIcons.minus),
-  menuOpacity('icon_control_menu_opacity', LucideIcons.blend),
+  smallWindowOpacity('icon_control_menu_opacity', LucideIcons.blend),
   menuFiles('icon_control_menu_file_transfer', LucideIcons.folderSync),
   menuMouse('icon_control_menu_mouse', LucideIcons.mouse),
   display('icon_control_menu_display', LucideIcons.monitor),

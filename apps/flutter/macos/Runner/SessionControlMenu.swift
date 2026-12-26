@@ -67,15 +67,12 @@ private final class SessionControlMenu: NSObject {
   private var values: [String: Int] = [:]
   private var cancelled = false
   private var modeMenus: [String: NSMenu] = [:]
-  private var opacity: CGFloat
-  private var markers = NSHashTable<MenuOpacityMarker>.weakObjects()
   private static let icons = NSCache<NSString, NSImage>()
 
   init(token: Int, args: Row, channel: FlutterMethodChannel) {
     self.token = token
     self.channel = channel
     appearance = NSAppearance(named: args["dark"] as? Bool == true ? .darkAqua : .aqua)
-    opacity = CGFloat(max(35, min(100, args["opacity"] as? Int ?? 100))) / 100
   }
 
   func present(in view: NSView, rows: [Row], args: Row) -> Row {
@@ -92,7 +89,6 @@ private final class SessionControlMenu: NSObject {
       x: view.bounds.minX + max(4, min(x - size.width, view.bounds.width - size.width - 4)),
       y: view.isFlipped ? view.bounds.minY + y : view.bounds.maxY - y)
     menu.popUp(positioning: nil, at: origin, in: view)
-    markers.allObjects.forEach { $0.restore() }
     var answer: Row = ["token": token]
     if !cancelled {
       answer["values"] = values
@@ -107,7 +103,6 @@ private final class SessionControlMenu: NSObject {
   }
 
   func update(_ args: Row) {
-    if let percent = args["opacity"] as? Int { setOpacity(percent) }
     // The remote mode list can arrive after the popup is already tracking.
     // Replace only the corresponding leaves, keeping the menu path intact.
     if let modes = args["modes"] as? [String: [Row]] {
@@ -119,11 +114,6 @@ private final class SessionControlMenu: NSObject {
     }
   }
 
-  private func setOpacity(_ percent: Int) {
-    opacity = CGFloat(max(35, min(100, percent))) / 100
-    markers.allObjects.forEach { $0.opacity = opacity }
-  }
-
   @objc private func choose(_ sender: NSMenuItem) {
     guard sender.isEnabled else { return }
     selected = sender.representedObject as? String
@@ -132,6 +122,7 @@ private final class SessionControlMenu: NSObject {
   private func makeMenu(rows: [Row], title: String, isRoot: Bool = false) -> NSMenu {
     let menu = NSMenu(title: title)
     menu.autoenablesItems = false
+    menu.showsStateColumn = true
     menu.appearance = appearance
     menu.minimumWidth = isRoot ? 236 : 188
     populate(menu, rows)
@@ -159,7 +150,6 @@ private final class SessionControlMenu: NSObject {
         item.view = MenuSlider(row: row) { [weak self] value in
           guard let self, !self.cancelled, self.values[id] != value else { return }
           self.values[id] = value
-          if id == "menuOpacity" { self.setOpacity(value) }
           self.channel.invokeMethod("slider", arguments: ["token": self.token, "id": id, "value": value])
         }
         menu.addItem(item)
@@ -180,10 +170,9 @@ private final class SessionControlMenu: NSObject {
         item.toolTip = subtitle
         if #available(macOS 14.4, *), subtitle.count <= 30 { item.subtitle = subtitle }
       }
-      item.image = image(for: row)
-      #if compiler(>=6.4)
-      if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
-      #endif
+      // AppKit draws the checkmark for .on in this same slot. Setting
+      // item.image as well would shift the title into a second column.
+      item.offStateImage = image(for: row)
       if let shortcut = row["shortcut"] as? String { setShortcut(shortcut, on: item) }
       menu.addItem(item)
       if let children = row["children"] as? [Row] {
@@ -195,17 +184,6 @@ private final class SessionControlMenu: NSObject {
         }
       }
     }
-
-    // Use the hosting window of this menu only. Do not walk NSApp.windows or
-    // change the alpha of the session view or of another application's menu.
-    let marker = MenuOpacityMarker(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
-    marker.opacity = opacity
-    markers.add(marker)
-    let markerItem = NSMenuItem()
-    markerItem.view = marker
-    markerItem.isEnabled = false
-    markerItem.setAccessibilityElement(false)
-    menu.addItem(markerItem)
   }
 
   private func image(for row: Row) -> NSImage? {
@@ -234,7 +212,6 @@ private final class SessionControlMenu: NSObject {
     let key = FlutterDartProject.lookupKey(forAsset: path)
     let asset = Bundle.main.bundleURL.appendingPathComponent(key)
     guard let image = NSImage(contentsOf: asset) else { return nil }
-    // Use AppKit's image column and baseline, not a separate stack of icons.
     image.size = NSSize(width: 16, height: 16)
     image.isTemplate = true
     Self.icons.setObject(image, forKey: path as NSString)
@@ -262,27 +239,6 @@ private final class SessionControlMenu: NSObject {
       item.keyEquivalent = String(scalar)
     }
     item.keyEquivalentModifierMask = flags
-  }
-}
-
-private final class MenuOpacityMarker: NSView {
-  var opacity: CGFloat = 1 { didSet { apply() } }
-  private weak var popup: NSWindow?
-  private var original: CGFloat = 1
-
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    restore()
-    guard let window, !window.canBecomeMain, window.level.rawValue > NSWindow.Level.normal.rawValue else { return }
-    popup = window
-    original = window.alphaValue
-    apply()
-  }
-
-  private func apply() { popup?.alphaValue = opacity }
-  func restore() {
-    popup?.alphaValue = original
-    popup = nil
   }
 }
 

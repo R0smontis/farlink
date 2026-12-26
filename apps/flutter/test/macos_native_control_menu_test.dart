@@ -197,7 +197,14 @@ void main() {
       expect(popup.args['viewId'], tester.view.viewId);
       expect(popup.args['x'], 672);
       expect(popup.args['bottom'], 32);
-      expect(popup.args['opacity'], 100);
+      expect(popup.args.containsKey('opacity'), isFalse);
+      final window = popup.item('窗口');
+      final labels = (window['children'] as List).cast<_Row>().map(
+        (r) => r['label'],
+      );
+      expect(labels, isNot(contains('菜单不透明度')));
+      final smallWindow = popup.item('小窗不透明度', window);
+      expect(popup.item('小窗不透明度', smallWindow)['type'], 'slider');
       expect(popup.item('切换下一个屏幕')['enabled'], false);
       expect(popup.item('退出远控')['destructive'], true);
       final quality = popup.item('画质');
@@ -241,6 +248,7 @@ void main() {
       expect(popup.reads, 1);
       popup.pending = false;
       await tester.pump(const Duration(milliseconds: 240));
+      expect(popup.updates.last.containsKey('opacity'), isFalse);
       final modes = popup.updates.last['modes'] as _Row;
       final rows = (modes['displayRefreshRate'] as List).cast<_Row>();
       final hz = rows.singleWhere((row) => row['label'] == '120Hz');

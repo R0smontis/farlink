@@ -47,7 +47,6 @@ enum _SubGroup {
   customFps,
   hdrLevels,
   opacity,
-  menuOpacity,
   privacyMode,
   mouseMode,
 }
@@ -84,7 +83,6 @@ double _subSubmenuWidth(_SubGroup subGroup) => switch (subGroup) {
   _SubGroup.customFps => 244,
   _SubGroup.hdrLevels => 256,
   _SubGroup.opacity => 218,
-  _SubGroup.menuOpacity => 240,
   _SubGroup.privacyMode => 196,
   _SubGroup.mouseMode => 286,
 };
@@ -336,33 +334,13 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   Timer? _inlineDisplayPollTimer;
   // ShadSlider reads initialValue only when mounted. Replace it on reset.
   int _highlightReset = 0;
-  int? _preferredMenuOpacity;
-  int get _menuOpacity => _preferredMenuOpacity ??
-      (!_nativeUnavailable && ref.read(macControlMenuAvailable).asData?.value == true ? 100 : 70);
   bool _nativeUnavailable = false;
   bool _closing = false;
-  int _opacityReset = 0;
-  bool _opacityEdited = false;
-  Timer? _opacityWrite;
 
   void _closeOnce() {
     if (!mounted || _closing) return;
     _closing = true;
     widget.onClose();
-  }
-
-  void _setMenuOpacity(int value, {bool preset = false}) {
-    setState(() {
-      _preferredMenuOpacity = value;
-      _opacityEdited = true;
-      if (preset) _opacityReset++;
-    });
-    _opacityWrite?.cancel();
-    _opacityWrite = Timer(const Duration(milliseconds: 180), _saveOpacity);
-  }
-
-  void _saveOpacity() {
-    unawaited(macInterfacePreference('menuOpacity', _menuOpacity.toString()));
   }
 
   void _scheduleInlineDisplayPoll(
@@ -463,16 +441,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   @override
   void initState() {
     super.initState();
-    if (defaultTargetPlatform == TargetPlatform.macOS) {
-      // Let AppKit supply its material at full strength by default. Explicit
-      // saved values still apply to the entire native popup hierarchy.
-      unawaited(macInterfacePreference('menuOpacity').then((value) {
-        final saved = int.tryParse(value ?? '');
-        if (mounted && !_opacityEdited && saved != null) {
-          setState(() => _preferredMenuOpacity = saved.clamp(35, 100));
-        }
-      }));
-    }
     unawaited(
       FarlinkNativeBridge.windowDisplayMetrics().then((metrics) {
         if (mounted && metrics != null) {
@@ -488,10 +456,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
   @override
   void dispose() {
     _inlineDisplayPollTimer?.cancel();
-    if (_opacityWrite?.isActive == true) {
-      _opacityWrite!.cancel();
-      _saveOpacity();
-    }
     _menuFocus.dispose();
     super.dispose();
   }
@@ -958,25 +922,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               ' Mbps',
             ),
           ],
-          _SubGroup.menuOpacity => [
-            slider(
-              '菜单不透明度',
-              _menuOpacity.toDouble(),
-              35,
-              100,
-              (v) => _setMenuOpacity(v.round()),
-              '%',
-              key: ValueKey(('menuOpacity', _opacityReset)),
-            ),
-            choices([
-              for (final pct in const [100, 85, 70, 50])
-                (
-                  '$pct%',
-                  _menuOpacity == pct,
-                  () => _setMenuOpacity(pct, preset: true),
-                ),
-            ], 44),
-          ],
           _SubGroup.opacity => [
             slider(
               '小窗不透明度',
@@ -1404,13 +1349,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               icon: LucideIcons.blend,
               inlineTag: '${(state.smallWindowOpacity * 100).round()}%',
             ),
-            if (macMenu)
-              subGroupRow(
-                '菜单不透明度',
-                _SubGroup.menuOpacity,
-                icon: LucideIcons.blend,
-                inlineTag: '$_menuOpacity%',
-              ),
           ],
         ],
         _Group.audio => [
@@ -1735,7 +1673,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
         anchor: widget.anchor,
         fromBall: widget.fromBall,
         dark: isDark,
-        opacity: _menuOpacity,
         viewId: View.of(context).viewId,
         session: session,
         tree: _MacControlTree(
@@ -1922,7 +1859,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               key: panelKey,
               radius: 12,
               color: panelColor,
-              opacity: _menuOpacity / 100,
+              opacity: 1,
               child: ClipRRect(borderRadius: panelRadius, child: content),
             );
           }
@@ -2174,7 +2111,7 @@ final _macMenuIcons = <IconData, HomeGlyph>{
   LucideIcons.squarePlus: HomeGlyph.menuVirtual,
   LucideIcons.sparkles: HomeGlyph.menuSuper,
   LucideIcons.minus: HomeGlyph.menuRemove,
-  LucideIcons.blend: HomeGlyph.menuOpacity,
+  LucideIcons.blend: HomeGlyph.smallWindowOpacity,
   LucideIcons.folderSync: HomeGlyph.menuFiles,
   LucideIcons.monitor: HomeGlyph.display,
   LucideIcons.image: HomeGlyph.preview,

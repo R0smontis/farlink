@@ -28,6 +28,7 @@ class _LocalWindowController extends FarlinkController {
   }
 
   bool get small => state.smallWindowMode;
+  double get smallOpacity => state.smallWindowOpacity;
 
   @override
   Future<void> setSmallWindowMode(bool enabled) async {
@@ -65,7 +66,7 @@ bool _backHasPrimaryFocus(Finder back, Finder neighbor) {
 
 void main() {
   testWidgets(
-    'Mac menu opacity changes all panels independently of the small window',
+    'Mac fallback keeps all panels at full opacity when changing the small window',
     (tester) async {
       tester.view.physicalSize = const Size(1024, 680);
       tester.view.devicePixelRatio = 1;
@@ -92,13 +93,15 @@ void main() {
       );
       await tap('窗口');
       expect(find.text('小窗不透明度'), findsOneWidget);
-      await tap('菜单不透明度');
+      expect(find.text('菜单不透明度'), findsNothing);
+      await tap('小窗不透明度');
       await tap('50%');
       final panels = tester.widgetList<MacGlassSurface>(
         find.byType(MacGlassSurface),
       );
       expect(panels, hasLength(3));
-      expect(panels.map((p) => p.opacity), everyElement(.5));
+      expect(panels.map((p) => p.opacity), everyElement(1.0));
+      expect(ctrl.smallOpacity, .5);
       expect(ctrl.small, isFalse);
       await tester.pumpWidget(const SizedBox());
     },
