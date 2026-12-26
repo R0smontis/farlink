@@ -12,6 +12,7 @@ class MobileUuKeyboardPanel extends StatefulWidget {
   const MobileUuKeyboardPanel({
     super.key,
     required this.isMacHost,
+    this.android = false,
     required this.accent,
     required this.onSendKey,
     required this.onSendText,
@@ -19,6 +20,7 @@ class MobileUuKeyboardPanel extends StatefulWidget {
   });
 
   final bool isMacHost;
+  final bool android;
   final Color accent;
   final void Function(int vkCode, bool isDown) onSendKey;
   final void Function(String text) onSendText;
@@ -35,7 +37,10 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
   static const _keyText = Color(0xFFF3F4F6);
   static const _muted = Color(0xFF9CA3AF);
 
-  _KeyboardTab _tab = _KeyboardTab.fullKeyboard;
+  late _KeyboardTab _tab = widget.android
+      ? _KeyboardTab.ime
+      : _KeyboardTab.fullKeyboard;
+  late bool _tabsOnly = widget.android;
   bool _comboMode = false;
   int _pageIndex = 0;
   final Set<int> _activeModifiers = <int>{};
@@ -105,7 +110,9 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final bottomInset = mq.viewInsets.bottom;
-    final panelHeight = _tab == _KeyboardTab.ime
+    final panelHeight = _tabsOnly
+        ? 41.0 + mq.padding.bottom
+        : _tab == _KeyboardTab.ime
         ? 112.0
         : (mq.size.height * 0.54).clamp(212.0, 268.0);
 
@@ -115,7 +122,15 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
       bottom: bottomInset,
       child: Container(
         key: const ValueKey('mobile-uu-keyboard'),
-        height: panelHeight,
+        height: widget.android
+            ? panelHeight.clamp(
+                0.0,
+                (mq.size.height - bottomInset - mq.padding.top).clamp(
+                  40.0,
+                  double.infinity,
+                ),
+              )
+            : panelHeight,
         decoration: const BoxDecoration(
           color: _panelBg,
           border: Border(top: BorderSide(color: Color(0x33FFFFFF), width: 0.6)),
@@ -126,13 +141,14 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
           child: Column(
             children: [
               _buildTabBar(),
-              Expanded(
-                child: switch (_tab) {
-                  _KeyboardTab.ime => _buildImeBar(),
-                  _KeyboardTab.shortcuts => _buildShortcutsGrid(),
-                  _KeyboardTab.fullKeyboard => _buildComputerKeyboard(),
-                },
-              ),
+              if (!_tabsOnly)
+                Expanded(
+                  child: switch (_tab) {
+                    _KeyboardTab.ime => _buildImeBar(),
+                    _KeyboardTab.shortcuts => _buildShortcutsGrid(),
+                    _KeyboardTab.fullKeyboard => _buildComputerKeyboard(),
+                  },
+                ),
             ],
           ),
         ),
@@ -147,7 +163,10 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () {
-            setState(() => _tab = tab);
+            setState(() {
+              _tabsOnly = false;
+              _tab = tab;
+            });
             if (tab == _KeyboardTab.ime) {
               WidgetsBinding.instance.addPostFrameCallback((_) {
                 if (mounted) _imeFocus.requestFocus();
@@ -156,33 +175,67 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
               _imeFocus.unfocus();
             }
           },
-          child: Container(
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(
-                  color: selected ? widget.accent : const Color(0x00000000),
-                  width: 2.2,
+          child: widget.android
+              ? Center(
+                  child: Container(
+                    alignment: Alignment.center,
+                    constraints: const BoxConstraints(minWidth: 46),
+                    width: label.length * 16,
+                    decoration: BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(
+                          width: 2,
+                          color: selected
+                              ? widget.accent
+                              : const Color(0x00000000),
+                        ),
+                      ),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 16,
+                          color: selected ? widget.accent : _keyText,
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              : Container(
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: selected
+                            ? widget.accent
+                            : const Color(0x00000000),
+                        width: 2.2,
+                      ),
+                    ),
+                  ),
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? widget.accent : _keyText,
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                color: selected ? widget.accent : _keyText,
-              ),
-            ),
-          ),
         ),
       );
     }
 
     return Container(
       height: 40,
-      color: _tabBarBg,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      color: widget.android ? const Color(0xff26272e) : _tabBarBg,
+      padding: EdgeInsets.symmetric(
+        horizontal: widget.android && MediaQuery.sizeOf(context).width > 640
+            ? 54
+            : 12,
+      ),
       child: Row(
         children: [
           const SizedBox(width: 28),

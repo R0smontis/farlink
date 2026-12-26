@@ -1345,6 +1345,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         supportsHighFps: args['supportsHighFps'] as bool?,
         maxFps: (args['maxFps'] as num?)?.toInt(),
         supportsVideoSettings: args['supportsVideoSettings'] as bool?,
+        maxCustomBitrateMbps: (args['maxCustomBitrateMbps'] as num?)?.toInt().clamp(0, 500),
         network: hasNetworkUpdate ? s.network.mergeFromJson(args) : null,
         media: hasMediaUpdate
             ? s.media.copyWith(
@@ -4626,7 +4627,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _appliedRoute = binding;
     if (state.mobileViewer) {
       final currentBps = s.bitrateCapBps > 0 ? s.bitrateCapBps : presetBitrates[s.qualityPreset.clamp(0, 4)];
-      if (s.qualityPreset == target.preset && s.targetFps == target.fps && currentBps == target.bitrate) {
+      if (s.qualityPreset == target.preset && s.targetFps == target.fps &&
+          currentBps == target.bitrate && s.customBitrateEnabled == (target.customBps != null)) {
         _restoreRouteHdr(s, binding, key);
       } else {
         unawaited(_applyMobileQuality(s, target, remember: false).then((_) {
@@ -4695,8 +4697,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (attempt == null || !s.isConnected) return;
     final sequence = ++_qualitySequence;
     final binding = _appliedRoute;
+    final maxBps = s.maxCustomBitrateMbps * 1000000;
+    final cap = maxBps > 0 ? target.customBps?.clamp(1000000, maxBps) : null;
     final ok = await _runMobileCommand(attempt, 'quality', {
       'preset': target.preset, 'fps': target.fps,
+      if (maxBps > 0) 'bitrate': cap ?? 0,
     });
     if (!mounted || attempt != _mobileAttempt || sequence != _qualitySequence || binding != _appliedRoute) return;
     if (!ok) {
@@ -4705,7 +4710,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     if (remember) _rememberQuality(target);
     _updateSessionOverride(s.remoteId, (cur) => cur.copyWith(
-        qualityPreset: target.preset, targetFps: target.fps, bitrateCapBps: target.bitrate));
+        qualityPreset: target.preset, targetFps: target.fps,
+        bitrateCapBps: cap ?? presetBitrates[target.preset],
+        customBitrateEnabled: cap != null,
+        customBitrateMbps: cap == null ? null : cap ~/ 1000000));
   }
 
   bool updateDevicePreferences({

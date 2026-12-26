@@ -59,6 +59,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _mobileVirtualMouseVisible = false;
   Offset _mobileVirtualCursor = const Offset(0.5, 0.5);
   bool _mobileImmersiveApplied = false;
+  final _mobileControls = GlobalKey<MobileRemoteControlOverlayState>();
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
@@ -2000,6 +2001,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           // Mobile landscape immersive overlay (right-side toolbar + drawer + HUD)
           if (state.mobileViewer)
             MobileRemoteControlOverlay(
+              key: _mobileControls,
               duration: _elapsed,
               zoomScale: session.watchOnly ? _zoomScale : _mobileZoomScale,
               touchTrackpadMode: _mobileTrackpadMode,
@@ -2335,7 +2337,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
+        if (didPop ||
+            (_mobileControls.currentState?.dismissAndroidControl() ?? false)) {
+          return;
+        }
         unawaited(_handleMobileBack(ctrl));
       },
       child: focusRoot,

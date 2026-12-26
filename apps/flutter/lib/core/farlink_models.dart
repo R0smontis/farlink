@@ -709,6 +709,7 @@ class RemoteSessionState {
     this.supportsHighFps = false,
     this.maxFps = 60,
     this.supportsVideoSettings = true,
+    this.maxCustomBitrateMbps = 0,
     this.privacyActive = false,
     this.privacyAvailable = false,
     this.privacyReport,
@@ -771,6 +772,7 @@ class RemoteSessionState {
   final bool supportsHighFps;
   final int maxFps;
   final bool supportsVideoSettings;
+  final int maxCustomBitrateMbps;
   final bool privacyActive;
   final bool privacyAvailable;
   final SessionPrivacyReport? privacyReport;
@@ -843,6 +845,7 @@ class RemoteSessionState {
     bool? supportsHighFps,
     int? maxFps,
     bool? supportsVideoSettings,
+    int? maxCustomBitrateMbps,
     bool? privacyActive,
     bool retirePrivacyReport = false,
     bool retireDisplays = false,
@@ -909,6 +912,7 @@ class RemoteSessionState {
       supportsHighFps: supportsHighFps ?? this.supportsHighFps,
       maxFps: maxFps ?? this.maxFps,
       supportsVideoSettings: supportsVideoSettings ?? this.supportsVideoSettings,
+      maxCustomBitrateMbps: maxCustomBitrateMbps ?? this.maxCustomBitrateMbps,
       privacyActive: privacyActive ?? this.privacyActive,
       privacyAvailable: privacyAvailable ?? this.privacyAvailable,
       // Keep the typed marker, but never reuse its phase after a lifecycle

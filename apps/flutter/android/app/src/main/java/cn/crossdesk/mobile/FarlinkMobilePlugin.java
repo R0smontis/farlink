@@ -930,6 +930,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         final RemoteVideoSettings videoSettings = new RemoteVideoSettings(preferences);
         String connectionMode;
         boolean supportsSubscription;
+        int maxCustomBitrateMbps;
         NativeSession session;
         TextureRegistry.SurfaceProducer producer;
         MethodChannel.Result connectionResult, qualityResult, privacyResult;
@@ -1092,6 +1093,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     "supportsHighFps", videoSettings.supportsHighFps,
                     "maxFps", videoSettings.maxFps(),
                     "supportsVideoSettings", videoSettings.supported,
+                    "maxCustomBitrateMbps", maxCustomBitrateMbps,
                     "videoSettingsPending", videoSettings.pending,
                     "videoSettingsFailed", videoSettings.failed);
         }
@@ -1107,7 +1109,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             int width = display == null ? 0 : display.optInt("right") - display.optInt("left");
             int height = display == null ? 0 : display.optInt("bottom") - display.optInt("top");
             try {
-                JSONObject demand = RemoteVideoSettings.subscription(videoSettings.selectedPreset(),
+                JSONObject demand = videoSettings.subscriptionForSelection(
                         target.frameRate, request, width, height, foreground && audioEnabled, watchOnly);
                 if (hdr.requested()) demand.put("hdr", true).put("hdr_main10", true);
                 session.sendControlJson(demand.toString());
@@ -1520,6 +1522,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         info.optBoolean("supports_deskhub_resolution", false);
                 videoSettings.setSupported(info.optBoolean("supports_video_settings", false),
                         info.optBoolean("supports_high_fps", false));
+                maxCustomBitrateMbps = !supportsSubscription || !videoSettings.supported ? 0
+                        : info.optBoolean("supports_high_bitrate", false) ? 500 : 100;
                 if (!videoSettings.pending) {
                     if (qualityResult != null) completeQuality(false);
                     if (initialSettingsPending) {
@@ -1864,14 +1868,18 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 }
                 case "quality": {
-                    if (args.get("bitrate") != null || args.get("trueColor") != null) {
+                    if (args.get("trueColor") != null ||
+                            (args.containsKey("bitrate") && maxCustomBitrateMbps == 0)) {
                         result.success(false);
                         return;
                     }
                     Integer preset = args.get("preset") == null ? null : integer(args, "preset", 0, 4);
                     Integer fps = args.get("fps") == null ? null : integer(args, "fps", 1, 240);
                     if (preset == null && fps == null) { result.success(false); return; }
-                    long request = videoSettings.beginSelection(preset, fps);
+                    long request = args.containsKey("bitrate")
+                            ? videoSettings.beginSelection(preset, fps,
+                                    integer(args, "bitrate", 0, maxCustomBitrateMbps * 1000000))
+                            : videoSettings.beginSelection(preset, fps);
                     if (request < 0) { result.success(false); return; }
                     if (qualityResult != null) completeQuality(false);
                     cancelInitialSettingsTimeout();

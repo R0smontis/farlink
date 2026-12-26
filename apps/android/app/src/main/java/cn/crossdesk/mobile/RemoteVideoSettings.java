@@ -58,7 +58,17 @@ final class RemoteVideoSettings {
     private final SharedPreferences settings;
     int requestedPreset, requestedFps;
     private int pendingPreset = -1, pendingFps;
-    int selectedPreset() { return pendingPreset >= 0 ? pendingPreset : requestedPreset; }
+    // Only the Flutter client persists caps, keyed by device and route.
+    private int customBps, pendingBps;
+    int selectedCustomBps() { return pending && pendingPreset >= 0 ? pendingBps : customBps; }
+    JSONObject subscriptionForSelection(int fps, long id, int width, int height,
+            boolean audio, boolean watchOnly) throws org.json.JSONException {
+        JSONObject request = subscription(selectedPreset(), fps, id, width, height, audio, watchOnly);
+        int cap = selectedCustomBps();
+        if (cap > 0) request.put("max_bitrate_bps", cap);
+        return request;
+    }
+    int selectedPreset() { return pending && pendingPreset >= 0 ? pendingPreset : requestedPreset; }
 
     RemoteVideoSettings(SharedPreferences settings) { this(1, 1920, settings); }
     Values requestedTarget() {
@@ -69,6 +79,10 @@ final class RemoteVideoSettings {
                 ? requestedPreset : presetForWireQuality(applied.quality);
     }
     long beginSelection(Integer preset, Integer fps) {
+        return beginSelection(preset, fps, preset == null ? selectedCustomBps() : 0);
+    }
+    long beginSelection(Integer preset, Integer fps, int bitrateBps) {
+        if (bitrateBps != 0 && (bitrateBps < 1000000 || bitrateBps > 500000000)) return -1;
         // A second tap may update the other field before the first reply arrives.
         boolean editing = pending && pendingPreset >= 0;
         int nextPreset = preset != null ? preset : editing ? pendingPreset : requestedPreset;
@@ -78,6 +92,7 @@ final class RemoteVideoSettings {
         if (id >= 0) {
             pendingPreset = nextPreset;
             pendingFps = nextFps;
+            pendingBps = bitrateBps;
         }
         return id;
     }
@@ -123,7 +138,8 @@ final class RemoteVideoSettings {
         if(!supportsFrameRate(value.frameRate)||!value.valid()||responseId<0||responseId>0xffffffffL||(int)(requestId-responseId)<0)return;
         if(accepted&&(int)(responseId-appliedRequestId)>=0){applied=value;appliedRequestId=responseId;observed=true;}
         if(responseId!=requestId)return;
-        if (accepted && pendingPreset >= 0) {
+        if (accepted && pending && pendingPreset >= 0) {
+            customBps = pendingBps;
             requestedPreset = pendingPreset;
             requestedFps = pendingFps;
             if (settings != null) settings.edit().putInt(PRESET_KEY, requestedPreset).putInt(FPS_KEY, requestedFps).apply();

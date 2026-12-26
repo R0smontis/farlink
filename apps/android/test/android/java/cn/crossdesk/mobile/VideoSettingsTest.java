@@ -87,6 +87,33 @@ public class VideoSettingsTest {
         assertEquals(0, small.getInt("width"));
         assertEquals(0, small.getInt("height"));
     }
+    @Test public void subscriptionCapFollowsAcceptedRequestOnly() throws Exception {
+        RemoteVideoSettings model = new RemoteVideoSettings(1);
+        model.setSupported(true, true);
+        long initial = model.beginSelection(2, 120, 33000000);
+        assertEquals(33000000, model.subscriptionForSelection(120, initial, 3840, 2160, true, false)
+                .getInt("max_bitrate_bps"));
+        model.receive(model.selection, initial, true);
+        long old = model.beginSelection(1, 90, 48000000);
+        long latest = model.beginSelection(3, 60, 0);
+        model.receive(model.selection, old, true);
+        assertEquals(6000000, model.subscriptionForSelection(60, latest, 3840, 2160, true, false)
+                .getInt("max_bitrate_bps"));
+        model.receive(model.selection, latest, false);
+        assertEquals(33000000, model.selectedCustomBps());
+        assertEquals(2, model.selectedPreset());
+        long timedOut = model.beginSelection(0, 60, 44000000);
+        model.expire(timedOut);
+        model.receive(model.selection, timedOut, true);
+        assertEquals(33000000, model.selectedCustomBps());
+        assertEquals(2, model.selectedPreset());
+        assertEquals(-1, model.beginSelection(0, 60, 999999));
+        assertEquals(-1, model.beginSelection(0, 60, 500000001));
+        long reset = model.beginSelection(0, 120, 0);
+        model.receive(model.selection, reset, true);
+        assertEquals(0, model.selectedCustomBps());
+    }
+
     @Test public void highFrameRateTiersRequirePeerCapability(){
         RemoteVideoSettings state=new RemoteVideoSettings(1);
         state.setSupported(true,false);

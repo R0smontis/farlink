@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -8,13 +9,17 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/route_preferences.dart';
 import '../../core/session_displays.dart';
 import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/android_icon.dart';
 import 'mobile_uu_keyboard.dart';
 import 'mobile_virtual_mouse.dart';
 import 'network_warnings.dart';
+
+part 'android_control_panel.dart';
 
 enum _MobilePanelPage { root, display, network, more }
 
@@ -53,14 +58,34 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
 
   @override
   ConsumerState<MobileRemoteControlOverlay> createState() =>
-      _MobileRemoteControlOverlayState();
+      MobileRemoteControlOverlayState();
 }
 
-class _MobileRemoteControlOverlayState
+class MobileRemoteControlOverlayState
     extends ConsumerState<MobileRemoteControlOverlay> {
   bool _toolbarCollapsed = false;
   bool _drawerOpen = false;
   bool _keyboardBarOpen = false;
+  // System Back closes the innermost transient Android control before offering
+  // to disconnect the session. The explicit disconnect action bypasses it.
+  bool dismissAndroidControl() {
+    if (ref.read(farlinkControllerProvider).snapshot.local.platform !=
+        'android') {
+      return false;
+    }
+    if (!_keyboardBarOpen && !_drawerOpen) return false;
+    setState(() {
+      if (_keyboardBarOpen) {
+        _keyboardBarOpen = false;
+      } else if (_page != _MobilePanelPage.root) {
+        _page = _MobilePanelPage.root;
+      } else {
+        _drawerOpen = false;
+      }
+    });
+    return true;
+  }
+
   SessionVirtualMode? _virtualMode;
   _MobilePanelPage _page = _MobilePanelPage.root;
   final Set<int> _stickyModifiers = <int>{};
@@ -161,10 +186,24 @@ class _MobileRemoteControlOverlayState
     final session = state.activeSession;
     if (session == null) return const SizedBox.shrink();
     final tokens = FarlinkTokens.of(context);
-    final accent = tokens.brandBlue;
+    final android = state.snapshot.local.platform == 'android';
+    final readOnly = session.watchOnly || session.viewOnlyLocked;
+    final accent = android && tokens.brandBlue == const Color(0xff2563eb)
+        ? const Color(0xff3a78ff)
+        : tokens.brandBlue;
     final safePadding = MediaQuery.paddingOf(context);
     final rightInset = safePadding.right;
     final leftInset = safePadding.left;
+    final androidPanelWidth = math.min(
+      _androidPanelWidth,
+      math.max(
+        0.0,
+        MediaQuery.sizeOf(context).width -
+            leftInset -
+            rightInset -
+            _androidRailWidth,
+      ),
+    );
 
     final routeText = sessionRouteLabel(
       traversal: session.traversal,
@@ -192,7 +231,7 @@ class _MobileRemoteControlOverlayState
         if (state.showStatsOverlay)
           Positioned(
             left: leftInset + 8,
-            top: 8,
+            top: android ? safePadding.top + 8 : 8,
             child: IgnorePointer(
               child: Container(
                 key: const ValueKey('session-network-hud'),
@@ -358,8 +397,9 @@ class _MobileRemoteControlOverlayState
           ),
 
         // Bottom UU Remote-style 3-tab keyboard panel when keyboard is open.
-        if (_keyboardBarOpen)
+        if (_keyboardBarOpen && (!android || !readOnly))
           MobileUuKeyboardPanel(
+            android: android,
             isMacHost: session.platform == 'macos',
             accent: accent,
             onSendKey: (vk, down) => ctrl.sendKey(keyCode: vk, isDown: down),
@@ -368,7 +408,28 @@ class _MobileRemoteControlOverlayState
           ),
 
         // Right-side slide-over translucent control panel.
-        if (_drawerOpen)
+        if (android && _drawerOpen)
+          Positioned(
+            top: 0,
+            bottom: 0,
+            right: rightInset + _androidRailWidth,
+            width: androidPanelWidth,
+            child: ColoredBox(
+              color: _androidPanelBg,
+              child: SafeArea(
+                left: false,
+                right: false,
+                child: _buildDrawerContent(
+                  state,
+                  ctrl,
+                  session,
+                  accent,
+                  routeText,
+                ),
+              ),
+            ),
+          )
+        else if (_drawerOpen)
           Positioned(
             top: 8,
             bottom: 8,
@@ -391,119 +452,147 @@ class _MobileRemoteControlOverlayState
             ),
           ),
 
-        // Right-side docked vertical translucent toolbar (or collapsed handle).
-        Positioned(
-          top: 0,
-          bottom: 0,
-          right: rightInset,
-          child: Center(
-            child: _toolbarCollapsed
-                ? GestureDetector(
-                    onTap: () => setState(() => _toolbarCollapsed = false),
-                    child: Container(
-                      width: 24,
-                      height: 64,
+        if (android && (!_keyboardBarOpen || readOnly))
+          Positioned(
+            top: safePadding.top,
+            bottom: safePadding.bottom,
+            right: rightInset,
+            width: _androidRailWidth,
+            child: _AndroidRail(
+              open: _drawerOpen,
+              onResetZoom: widget.zoomScale > 1.02 ? widget.onResetZoom : null,
+              onOpen: () => setState(() {
+                _page = _MobilePanelPage.root;
+                _drawerOpen = !_drawerOpen;
+              }),
+              onKeyboard: readOnly
+                  ? null
+                  : () => setState(() {
+                      _drawerOpen = false;
+                      _keyboardBarOpen = true;
+                    }),
+              onDesktop: readOnly ? null : () => _showDesktop(ctrl, session),
+              onWindows: readOnly ? null : () => _showAllWindows(ctrl, session),
+            ),
+          )
+        else if (!android)
+          Positioned(
+            top: 0,
+            bottom: 0,
+            right: rightInset,
+            child: Center(
+              child: _toolbarCollapsed
+                  ? GestureDetector(
+                      onTap: () => setState(() => _toolbarCollapsed = false),
+                      child: Container(
+                        width: 24,
+                        height: 64,
+                        decoration: BoxDecoration(
+                          color: _barBg,
+                          borderRadius: BorderRadius.horizontal(
+                            left: farlinkPanelRadius.topLeft,
+                          ),
+                          border: Border.all(color: _dividerColor),
+                        ),
+                        child: const Icon(
+                          LucideIcons.chevronLeft,
+                          size: 16,
+                          color: _textPrimary,
+                        ),
+                      ),
+                    )
+                  : Container(
+                      width: 56,
+                      margin: const EdgeInsets.symmetric(vertical: 8),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 8,
+                        horizontal: 4,
+                      ),
                       decoration: BoxDecoration(
                         color: _barBg,
-                        borderRadius: BorderRadius.horizontal(left: farlinkPanelRadius.topLeft),
+                        borderRadius: BorderRadius.horizontal(
+                          left: farlinkDialogRadius.topLeft,
+                        ),
                         border: Border.all(color: _dividerColor),
                       ),
-                      child: const Icon(
-                        LucideIcons.chevronLeft,
-                        size: 16,
-                        color: _textPrimary,
-                      ),
-                    ),
-                  )
-                : Container(
-                    width: 56,
-                    margin: const EdgeInsets.symmetric(vertical: 8),
-                    padding: const EdgeInsets.symmetric(
-                      vertical: 8,
-                      horizontal: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _barBg,
-                      borderRadius: BorderRadius.horizontal(left: farlinkDialogRadius.topLeft),
-                      border: Border.all(color: _dividerColor),
-                    ),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          GestureDetector(
-                            onTap: () => setState(() {
-                              _toolbarCollapsed = true;
-                              _drawerOpen = false;
-                            }),
-                            behavior: HitTestBehavior.opaque,
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(vertical: 4),
-                              child: Icon(
-                                LucideIcons.chevronRight,
-                                size: 15,
-                                color: _textSecondary,
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GestureDetector(
+                              onTap: () => setState(() {
+                                _toolbarCollapsed = true;
+                                _drawerOpen = false;
+                              }),
+                              behavior: HitTestBehavior.opaque,
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(vertical: 4),
+                                child: Icon(
+                                  LucideIcons.chevronRight,
+                                  size: 15,
+                                  color: _textSecondary,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(height: 4),
-                          _ToolbarItem(
-                            icon: LucideIcons.slidersHorizontal,
-                            label: '操作',
-                            active: _drawerOpen,
-                            accent: accent,
-                            onTap: () => setState(() {
-                              _drawerOpen = !_drawerOpen;
-                              if (_drawerOpen) _page = _MobilePanelPage.root;
-                            }),
-                          ),
-                          const SizedBox(height: 10),
-                          _ToolbarItem(
-                            icon: LucideIcons.keyboard,
-                            label: '键盘',
-                            active: _keyboardBarOpen,
-                            accent: accent,
-                            onTap: () {
-                              if (session.watchOnly || session.viewOnlyLocked) {
-                                ctrl.emitToast('观看模式下无法输入键盘');
-                                return;
-                              }
-                              setState(
-                                () => _keyboardBarOpen = !_keyboardBarOpen,
-                              );
-                            },
-                          ),
-                          const SizedBox(height: 10),
-                          _ToolbarItem(
-                            icon: LucideIcons.monitor,
-                            label: '显示桌面',
-                            active: false,
-                            accent: accent,
-                            onTap: () => _showDesktop(ctrl, session),
-                          ),
-                          const SizedBox(height: 10),
-                          if (widget.zoomScale > 1.02)
+                            const SizedBox(height: 4),
                             _ToolbarItem(
-                              icon: LucideIcons.minimize2,
-                              label: '重置缩放',
-                              active: true,
+                              icon: LucideIcons.slidersHorizontal,
+                              label: '操作',
+                              active: _drawerOpen,
                               accent: accent,
-                              onTap: widget.onResetZoom,
-                            )
-                          else
+                              onTap: () => setState(() {
+                                _drawerOpen = !_drawerOpen;
+                                if (_drawerOpen) _page = _MobilePanelPage.root;
+                              }),
+                            ),
+                            const SizedBox(height: 10),
                             _ToolbarItem(
-                              icon: LucideIcons.layoutGrid,
-                              label: '所有窗口',
+                              icon: LucideIcons.keyboard,
+                              label: '键盘',
+                              active: _keyboardBarOpen,
+                              accent: accent,
+                              onTap: () {
+                                if (session.watchOnly ||
+                                    session.viewOnlyLocked) {
+                                  ctrl.emitToast('观看模式下无法输入键盘');
+                                  return;
+                                }
+                                setState(
+                                  () => _keyboardBarOpen = !_keyboardBarOpen,
+                                );
+                              },
+                            ),
+                            const SizedBox(height: 10),
+                            _ToolbarItem(
+                              icon: LucideIcons.monitor,
+                              label: '显示桌面',
                               active: false,
                               accent: accent,
-                              onTap: () => _showAllWindows(ctrl, session),
+                              onTap: () => _showDesktop(ctrl, session),
                             ),
-                        ],
+                            const SizedBox(height: 10),
+                            if (widget.zoomScale > 1.02)
+                              _ToolbarItem(
+                                icon: LucideIcons.minimize2,
+                                label: '重置缩放',
+                                active: true,
+                                accent: accent,
+                                onTap: widget.onResetZoom,
+                              )
+                            else
+                              _ToolbarItem(
+                                icon: LucideIcons.layoutGrid,
+                                label: '所有窗口',
+                                active: false,
+                                accent: accent,
+                                onTap: () => _showAllWindows(ctrl, session),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
+            ),
           ),
-        ),
       ],
     );
   }
@@ -549,6 +638,35 @@ class _MobileRemoteControlOverlayState
     final rttLabel = session.network.rttMs == null
         ? routeText
         : '${session.network.rttMs!.round()} ms';
+
+    if (state.snapshot.local.platform == 'android') {
+      return _AndroidOperations(
+        session: session,
+        accent: accent,
+        ctrl: ctrl,
+        canPrivacy: canPrivacy,
+        network: rttLabel,
+        quality: session.customBitrateEnabled
+            ? '${session.customBitrateMbps} Mbps'
+            : session.displayCount > 1
+            ? '显示屏 ${session.selectedDisplay + 1}'
+            : _qualityPresetLabel(session.qualityPreset),
+        trackpad: widget.touchTrackpadMode,
+        changeTrackpad: widget.onToggleTouchTrackpadMode,
+        virtualMouse: widget.virtualMouseVisible,
+        changeMouse: widget.onVirtualMouseVisibleChanged == null
+            ? null
+            : (visible) {
+                widget.onVirtualMouseVisibleChanged!(visible);
+                if (visible) setState(() => _drawerOpen = false);
+              },
+        onDisconnect: () {
+          setState(() => _drawerOpen = false);
+          widget.onDisconnect();
+        },
+        onPage: (value) => setState(() => _page = value),
+      );
+    }
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(12),
@@ -741,6 +859,45 @@ class _MobileRemoteControlOverlayState
   }
 
   Widget _buildSubHeader(String title) {
+    if (ref.read(farlinkControllerProvider).snapshot.local.platform ==
+        'android') {
+      return SizedBox(
+        height: 40,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Semantics(
+                label: '返回',
+                button: true,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => setState(() => _page = _MobilePanelPage.root),
+                  child: const SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: Icon(
+                      LucideIcons.chevronLeft,
+                      size: 18,
+                      color: _textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Text(
+              title,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: _textPrimary,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     return Container(
       height: 40,
       padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -782,117 +939,162 @@ class _MobileRemoteControlOverlayState
   ) {
     final displays = session.displays;
     final modes = displays.virtualModes;
-    final mode = modes.contains(_virtualMode) ? _virtualMode : modes.firstOrNull;
-    final canManageVirtual = session.isConnected && !displays.virtualPending &&
-        !session.watchOnly && !session.viewOnlyLocked;
+    final mode = modes.contains(_virtualMode)
+        ? _virtualMode
+        : modes.firstOrNull;
+    final canManageVirtual =
+        session.isConnected &&
+        !displays.virtualPending &&
+        !session.watchOnly &&
+        !session.viewOnlyLocked;
     final slots = displays.sources.isNotEmpty
         ? displays.sources.map((source) => source.id)
         : Iterable<int>.generate(session.displayCount);
-    const presets = <(int, String)>[
-      (4, '省流'),
-      (3, '标清'),
-      (2, '高清'),
-      (0, '原画'),
-    ];
+    final android =
+        ref.read(farlinkControllerProvider).snapshot.local.platform ==
+        'android';
+    const presets = <(int, String)>[(4, '省流'), (3, '标清'), (2, '高清'), (0, '原画')];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildSubHeader('显示与画质'),
         Expanded(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(12),
+            padding: android
+                ? const EdgeInsets.fromLTRB(16, 0, 16, 16)
+                : const EdgeInsets.all(12),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  '画质模式',
-                  style: TextStyle(fontSize: 11.5, color: _textSecondary),
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: _cardBg,
-                    borderRadius: farlinkPanelRadius,
+                if (android)
+                  _AndroidQuality(
+                    key: ValueKey((
+                      session.remoteId,
+                      session.traversal,
+                      session.maxCustomBitrateMbps,
+                    )),
+                    session: session,
+                    ctrl: ctrl,
+                    accent: accent,
+                  )
+                else ...[
+                  const Text(
+                    '画质模式',
+                    style: TextStyle(fontSize: 11.5, color: _textSecondary),
                   ),
-                  child: Row(
-                    children: [
-                      for (final (preset, label) in presets)
-                        Expanded(
-                          child: _SegmentPill(
-                            label: label,
-                            selected: session.qualityPreset == preset,
-                            accent: accent,
-                            onTap: () =>
-                                ctrl.setSessionQuality(qualityPreset: preset),
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: farlinkPanelRadius,
+                    ),
+                    child: Row(
+                      children: [
+                        for (final (preset, label) in presets)
+                          Expanded(
+                            child: _SegmentPill(
+                              label: label,
+                              selected: session.qualityPreset == preset,
+                              accent: accent,
+                              onTap: () =>
+                                  ctrl.setSessionQuality(qualityPreset: preset),
+                            ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  '帧率上限',
-                  style: TextStyle(fontSize: 11.5, color: _textSecondary),
-                ),
-                const SizedBox(height: 6),
-                Container(
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: _cardBg,
-                    borderRadius: farlinkPanelRadius,
+                  const SizedBox(height: 12),
+                  const Text(
+                    '帧率上限',
+                    style: TextStyle(fontSize: 11.5, color: _textSecondary),
                   ),
-                  child: Wrap(
-                    spacing: 4,
-                    runSpacing: 4,
-                    children: [
-                      for (final fps in (session.supportsHighFps ||
-                              session.maxFps > 60
-                          ? const [30, 60, 90, 120, 144]
-                          : const [30, 60])
-                          .where((tier) =>
-                              tier <= 60 || tier <= session.maxFps))
-                        SizedBox(
-                          width: (session.supportsHighFps || session.maxFps > 60)
-                              ? 52
-                              : 108,
-                          child: _SegmentPill(
-                            label: (session.supportsHighFps ||
-                                    session.maxFps > 60)
-                                ? '$fps'
-                                : '$fps FPS',
-                            selected: session.targetFps == fps,
-                            accent: accent,
-                            onTap: () => ctrl.setSessionQuality(targetFps: fps),
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: _cardBg,
+                      borderRadius: farlinkPanelRadius,
+                    ),
+                    child: Wrap(
+                      spacing: 4,
+                      runSpacing: 4,
+                      children: [
+                        for (final fps
+                            in (session.supportsHighFps || session.maxFps > 60
+                                    ? const [30, 60, 90, 120, 144]
+                                    : const [30, 60])
+                                .where(
+                                  (tier) =>
+                                      tier <= 60 || tier <= session.maxFps,
+                                ))
+                          SizedBox(
+                            width:
+                                (session.supportsHighFps || session.maxFps > 60)
+                                ? 52
+                                : 108,
+                            child: _SegmentPill(
+                              label:
+                                  (session.supportsHighFps ||
+                                      session.maxFps > 60)
+                                  ? '$fps'
+                                  : '$fps FPS',
+                              selected: session.targetFps == fps,
+                              accent: accent,
+                              onTap: () =>
+                                  ctrl.setSessionQuality(targetFps: fps),
+                            ),
                           ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                if (ref.read(farlinkControllerProvider).snapshot.local.platform == 'android') ...[
+                  const SizedBox(height: 12),
+                ],
+                if (android) ...[
                   Row(
                     children: [
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('HDR 画质', style: TextStyle(fontSize: 12, color: _textPrimary)),
+                            const Text(
+                              'HDR 画质',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _textPrimary,
+                              ),
+                            ),
                             Text(
-                              session.media.hdrActive ? 'HDR10 · HEVC 4:2:0' :
-                              session.media.hdrRequested ? '等待 10 位 PQ 画面…' :
-                              (session.media.hdrUnavailable ?? '').isNotEmpty
-                                  ? sessionMediaReason(session.media.hdrUnavailable)
+                              session.media.hdrActive
+                                  ? 'HDR10 · HEVC 4:2:0'
+                                  : session.media.hdrRequested
+                                  ? '等待 10 位 PQ 画面…'
+                                  : (session.media.hdrUnavailable ?? '')
+                                        .isNotEmpty
+                                  ? sessionMediaReason(
+                                      session.media.hdrUnavailable,
+                                    )
                                   : 'HEVC Main10 · 4:2:0',
-                              style: const TextStyle(fontSize: 11.5, color: _textSecondary),
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: _textSecondary,
+                              ),
                             ),
                           ],
                         ),
                       ),
                       ShadSwitch(
                         key: const ValueKey('mobile-hdr'),
+                        width: 32,
+                        height: 20,
+                        margin: 2,
+                        checkedTrackColor: accent,
+                        thumbColor: _androidWhite,
+                        uncheckedTrackColor: const Color(0xff494b52),
                         value: session.media.hdrRequested,
-                        enabled: session.media.hdrRequested || session.media.hdrUnavailable == '',
+                        enabled:
+                            session.media.hdrRequested ||
+                            session.media.hdrUnavailable == '',
                         onChanged: (on) => ctrl.setSessionHdr(session, on),
                       ),
                     ],
