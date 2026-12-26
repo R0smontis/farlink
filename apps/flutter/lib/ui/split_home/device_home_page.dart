@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui show ImageFilter, TileMode;
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
@@ -248,12 +249,201 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
         : null;
     final hasThumb = thumbFile != null && thumbFile.existsSync();
     final feedback = _macPreview ? Duration.zero : farlinkButtonFeedback;
+    final launchPreview = _macPreview && widget.isOnline && !widget.connected;
+    final image = hasThumb
+        ? Image.file(
+            thumbFile,
+            key: ValueKey(
+              '${widget.device.thumbnailPath}|${widget.device.thumbnailVersion}',
+            ),
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+          )
+        : null;
     final endpointText = widget.device.lan
         ? widget.device.endpoint
         : widget.device.id;
 
+    Widget layers(BuildContext _, double progress, Widget? wallpaper) => Stack(
+      fit: StackFit.expand,
+      children: [
+        if (wallpaper != null)
+          if (launchPreview)
+            ClipRect(
+              child: Transform.scale(
+                scale: 1 + .045 * progress,
+                child: ImageFiltered(
+                  enabled: progress > 0,
+                  imageFilter: ui.ImageFilter.blur(
+                    sigmaX: 4.5 * progress,
+                    sigmaY: 4.5 * progress,
+                    tileMode: ui.TileMode.clamp,
+                  ),
+                  child: Opacity(opacity: .98, child: wallpaper),
+                ),
+              ),
+            )
+          else
+            AnimatedScale(
+              scale: !_macPreview && _hovered ? 1.015 : 1.0,
+              duration: feedback,
+              curve: Curves.easeOutCubic,
+              child: Opacity(
+                opacity: widget.isOnline
+                    ? (_hovered ? 0.92 : 0.98)
+                    : (_macPreview ? 0.92 : 0.45),
+                child: wallpaper,
+              ),
+            ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: widget.isOnline
+                ? LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: const [0.0, 0.45, 1.0],
+                    colors: [
+                      const Color(0x00000000),
+                      const Color(0x14000000),
+                      !launchPreview && _hovered
+                          ? const Color(0x78000000)
+                          : const Color(0x5E000000),
+                    ],
+                  )
+                : null,
+            color: widget.isOnline || (_macPreview && hasThumb)
+                ? null
+                : const Color(0x44000000),
+          ),
+        ),
+        if (!_macPreview && endpointText.isNotEmpty)
+          Positioned(
+            left: 14,
+            top: 12,
+            child: AnimatedOpacity(
+              duration: feedback,
+              opacity: _hovered ? 1.0 : 0.0,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: const Color(0x66000000),
+                  borderRadius: farlinkCompactButtonRadius,
+                ),
+                child: Text(
+                  endpointText,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xEEFFFFFF),
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        if (widget.connected)
+          ColoredBox(
+            color: const Color(0x77000000),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const HomeIcon(
+                  HomeGlyph.controlled,
+                  color: Color(0xFFFFFFFF),
+                  size: 36,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '已建立远程连接',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w500,
+                    color: Color(0xFFFFFFFF),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                ShadButton(
+                  onPressed: widget.onEnterDesktop,
+                  child: const Text('显示远控窗口'),
+                ),
+              ],
+            ),
+          )
+        else if (widget.isOnline)
+          Align(
+            alignment: Alignment(0, _macPreview ? 0.77 : 0.68),
+            child: AnimatedOpacity(
+              duration: feedback,
+              opacity: _macPreview || _hovered ? 1.0 : 0.94,
+              child: Transform.translate(
+                offset: Offset(0, -10 * progress),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      '进入桌面',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w500,
+                        color: Color(0xFFFFFFFF),
+                        letterSpacing: 0.4,
+                        shadows: [
+                          Shadow(
+                            color: Color(0x66000000),
+                            blurRadius: 8,
+                            offset: Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                    ),
+                    // Keep the pair centered: 10 pt of extra space moves
+                    // the label left and the arrow right by 5 pt each.
+                    SizedBox(width: _macPreview ? 12 + 10 * progress : 8),
+                    HomeIcon(
+                      HomeGlyph.enterDesktop,
+                      width: _macPreview ? 20 : 26,
+                      size: _macPreview ? 15 : 19.5,
+                      color: const Color(0xFFFFFFFF),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          )
+        else if (!_macPreview || widget.onWake != null)
+          Center(
+            child: AnimatedContainer(
+              duration: feedback,
+              curve: Curves.easeOutCubic,
+              width: 54,
+              height: 54,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: _hovered && widget.onWake != null
+                    ? const Color(0xFFFFFFFF)
+                    : const Color(0xF2FFFFFF),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x28000000),
+                    blurRadius: 12,
+                    offset: Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: const HomeIcon(
+                HomeGlyph.restartPreview,
+                size: 28,
+                width: 27,
+                semanticLabel: '远程开机',
+              ),
+            ),
+          ),
+      ],
+    );
+
     return MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: _macPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -273,159 +463,17 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   )
                 : null,
           ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              if (hasThumb)
-                AnimatedScale(
-                  scale: !_macPreview && _hovered ? 1.015 : 1.0,
-                  duration: feedback,
+          child: launchPreview
+              ? TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 0.0, end: _hovered ? 1.0 : 0.0),
+                  duration: !MediaQuery.disableAnimationsOf(context)
+                      ? const Duration(milliseconds: 200)
+                      : Duration.zero,
                   curve: Curves.easeOutCubic,
-                  child: Opacity(
-                    opacity: widget.isOnline
-                        ? (_hovered ? 0.92 : 0.98)
-                        : (_macPreview ? 0.92 : 0.45),
-                    child: Image.file(
-                      thumbFile,
-                      key: ValueKey(
-                        '${widget.device.thumbnailPath}|${widget.device.thumbnailVersion}',
-                      ),
-                      fit: BoxFit.cover,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                    ),
-                  ),
-                ),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: widget.isOnline
-                      ? LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          stops: const [0.0, 0.45, 1.0],
-                          colors: [
-                            const Color(0x00000000),
-                            const Color(0x14000000),
-                            _hovered
-                                ? const Color(0x78000000)
-                                : const Color(0x5E000000),
-                          ],
-                        )
-                      : null,
-                  color: widget.isOnline || (_macPreview && hasThumb)
-                      ? null
-                      : const Color(0x44000000),
-                ),
-              ),
-              if (endpointText.isNotEmpty)
-                Positioned(
-                  left: 14,
-                  top: 12,
-                  child: AnimatedOpacity(
-                    duration: feedback,
-                    opacity: _hovered ? 1.0 : 0.0,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x66000000),
-                        borderRadius: farlinkCompactButtonRadius,
-                      ),
-                      child: Text(
-                        endpointText,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Color(0xEEFFFFFF),
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              if (widget.connected)
-                ColoredBox(
-                  color: const Color(0x77000000),
-                  child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    const HomeIcon(HomeGlyph.controlled, color: Color(0xFFFFFFFF), size: 36),
-                    const SizedBox(height: 12),
-                    const Text('已建立远程连接', style: TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w500, color: Color(0xFFFFFFFF))),
-                    const SizedBox(height: 18),
-                    ShadButton(
-                      onPressed: widget.onEnterDesktop,
-                      child: const Text('显示远控窗口'),
-                    ),
-                  ]),
+                  builder: layers,
+                  child: image,
                 )
-              else if (widget.isOnline)
-                Align(
-                  alignment: Alignment(0, _macPreview ? 0.77 : 0.68),
-                  child: AnimatedOpacity(
-                    duration: feedback,
-                    opacity: _macPreview || _hovered ? 1.0 : 0.94,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Text(
-                          '进入桌面',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w500,
-                            color: Color(0xFFFFFFFF),
-                            letterSpacing: 0.4,
-                            shadows: [
-                              Shadow(
-                                color: Color(0x66000000),
-                                blurRadius: 8,
-                                offset: Offset(0, 1),
-                              ),
-                            ],
-                          ),
-                        ),
-                        SizedBox(width: _macPreview ? 12 : 8),
-                        HomeIcon(
-                          HomeGlyph.enterDesktop,
-                          width: _macPreview ? 20 : 26,
-                          size: _macPreview ? 15 : 19.5,
-                          color: const Color(0xFFFFFFFF),
-                        ),
-                      ],
-                    ),
-                  ),
-                )
-              else if (!_macPreview || widget.onWake != null)
-                Center(
-                  child: AnimatedContainer(
-                    duration: feedback,
-                    curve: Curves.easeOutCubic,
-                    width: 54,
-                    height: 54,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _hovered && widget.onWake != null
-                          ? const Color(0xFFFFFFFF)
-                          : const Color(0xF2FFFFFF),
-                      boxShadow: const [
-                        BoxShadow(
-                          color: Color(0x28000000),
-                          blurRadius: 12,
-                          offset: Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: const HomeIcon(
-                      HomeGlyph.restartPreview,
-                      size: 28,
-                      width: 27,
-                      semanticLabel: '远程开机',
-                    ),
-                  ),
-                ),
-            ],
-          ),
+              : layers(context, 0, image),
         ),
       ),
     );

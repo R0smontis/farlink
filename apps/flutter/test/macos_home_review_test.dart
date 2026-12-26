@@ -33,6 +33,7 @@ class _ReviewController extends FarlinkController {
             platform: 'windows',
             online: true,
             presenceKnown: true,
+            thumbnailPath: 'assets/app_icon.png',
             deviceInfoJson:
                 '{"os_version":"Windows 11","cpu":"CPU model",'
                 '"memory_gb":48,"gpu":"GPU A | USB virtual display | GPU B"}',
@@ -169,6 +170,58 @@ void main() {
       );
     }, variant: mac);
   }
+
+  testWidgets(
+    'Mac zooms and blurs only the wallpaper, moving label and arrow apart and back',
+    (tester) async {
+      await _open(tester);
+      final label = find.text('进入桌面');
+      final arrow = find.byWidgetPredicate(
+        (w) => w is HomeIcon && w.glyph == HomeGlyph.enterDesktop,
+      );
+      final preview = find
+          .ancestor(of: label, matching: find.byType(Stack))
+          .first;
+      final blur = find.descendant(
+        of: preview,
+        matching: find.byType(ImageFiltered),
+      );
+      final image = find.descendant(of: blur, matching: find.byType(Image));
+      final before = tester.getCenter(label),
+          arrowBefore = tester.getCenter(arrow);
+      final width = tester.getRect(image).width;
+      expect(tester.widget<ImageFiltered>(blur).enabled, false);
+      final mouse = TestPointer(5, PointerDeviceKind.mouse);
+      Future<void> move(Offset point) async {
+        await tester.sendEventToBinding(mouse.hover(point));
+        await tester.pump();
+      }
+
+      await move(tester.getCenter(preview));
+      await tester.pump(const Duration(milliseconds: 70));
+      expect(
+        tester.getCenter(label).dy,
+        inExclusiveRange(before.dy - 10, before.dy),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<ImageFiltered>(blur).enabled, true);
+      expect(tester.getRect(image).width, closeTo(width * 1.045, .01));
+      expect(find.descendant(of: blur, matching: label), findsNothing);
+      expect(tester.getCenter(label) - before, const Offset(-5, -10));
+      expect(tester.getCenter(arrow) - arrowBefore, const Offset(5, -10));
+      expect(
+        find.descendant(of: preview, matching: find.text('pc')),
+        findsNothing,
+      );
+      await move(tester.getCenter(_inside(SplitHomeSidebar, find.text('Workstation'))));
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(label), before);
+      expect(tester.getCenter(arrow), arrowBefore);
+      expect(tester.widget<ImageFiltered>(blur).enabled, false);
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: mac,
+  );
 
   testWidgets('desktop preview and toolbar share a centered card', (
     tester,
