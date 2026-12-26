@@ -340,6 +340,82 @@ void main() {
     }
   }, variant: mac);
 
+  testWidgets(
+    'Mac launch icons and captions zoom together without moving the grid',
+    (tester) async {
+      await _open(tester);
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer();
+      addTearDown(pointer.removePointer);
+      Finder icons(HomeGlyph glyph) => _inside(
+        DeviceHomePage,
+        find.byWidgetPredicate((w) => w is HomeIcon && w.glyph == glyph),
+      );
+      final appIcon = icons(HomeGlyph.defaultApp).first;
+      final plus = icons(HomeGlyph.addApp);
+      final grid = [for (var i = 0; i < 5; i++) tester.getRect(_app(i))];
+      for (final (icon, label) in [
+        (appIcon, find.text('App 0')),
+        (plus, find.text('添加')),
+      ]) {
+        final initial = tester.getRect(icon);
+        final caption = tester.getRect(label);
+        final tint = tester.widget<HomeIcon>(icon).color;
+        await pointer.moveTo(initial.center);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 55));
+        expect(
+          tester.getRect(icon).width / initial.width,
+          inExclusiveRange(1, 1.08),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getRect(icon).width, closeTo(initial.width * 1.08, .01));
+        expect(tester.getRect(label).width, closeTo(caption.width * 1.08, .01));
+        expect(tester.getCenter(icon).dy - initial.center.dy, closeTo(-1.85, .2));
+        expect(tester.getCenter(label).dy - caption.center.dy, closeTo(2, .2));
+        expect(tester.widget<HomeIcon>(icon).color, tint);
+        for (var i = 0; i < 5; i++) {
+          expect(tester.getRect(_app(i)), grid[i]);
+        }
+        await pointer.moveTo(const Offset(5, 5));
+        await tester.pumpAndSettle();
+        expect(tester.getRect(icon), initial);
+        expect(tester.getRect(label), caption);
+      }
+      await _tap(tester, find.text('应用管理'));
+      expect(plus, findsNothing);
+      final edit = tester.getRect(appIcon);
+      await pointer.moveTo(edit.center);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(appIcon), edit);
+      expect(icons(HomeGlyph.removeApp), findsNWidgets(5));
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: mac,
+  );
+
+  testWidgets(
+    'Mac launch tiles stay still when the system disables animations',
+    (tester) async {
+      final dispatcher = tester.binding.platformDispatcher;
+      dispatcher.accessibilityFeaturesTestValue =
+          const FakeAccessibilityFeatures(disableAnimations: true);
+      addTearDown(dispatcher.clearAccessibilityFeaturesTestValue);
+      await _open(tester);
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer();
+      addTearDown(pointer.removePointer);
+      for (final label in [find.text('App 0'), find.text('添加')]) {
+        final initial = tester.getRect(label);
+        await pointer.moveTo(initial.center);
+        await tester.pumpAndSettle();
+        expect(tester.getRect(label), initial);
+      }
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: mac,
+  );
+
   testWidgets('All Devices groups collapse and reopen independently', (
     tester,
   ) async {

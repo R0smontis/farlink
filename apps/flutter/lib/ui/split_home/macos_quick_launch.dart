@@ -45,6 +45,33 @@ class MacQuickLaunchGrid extends StatelessWidget {
   }
 }
 
+/// Keep the hit area stationary. Pivot between the icon and the caption so
+/// they move apart without shrinking the Mac grid's 64 pt application art.
+class MacQuickLaunchHover extends StatelessWidget {
+  const MacQuickLaunchHover({
+    super.key,
+    required this.hovered,
+    required this.child,
+  });
+
+  final bool hovered;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return AnimatedScale(
+      scale: hovered && !reduceMotion ? 1.08 : 1,
+      alignment: const Alignment(0, .25),
+      duration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      child: child,
+    );
+  }
+}
+
 class _EmptyOutline extends CustomPainter {
   const _EmptyOutline(this.color);
   final Color color;

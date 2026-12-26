@@ -671,7 +671,7 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
           managing: managing,
           onTap: () => managing ? widget.onRemove(item) : widget.onLaunch(item),
         ),
-      if (!managing) _QuickLaunchAddTile(onTap: widget.onAdd),
+      if (!managing) _QuickLaunchTile(onTap: widget.onAdd),
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -733,12 +733,12 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
 class _QuickLaunchTile extends StatefulWidget {
   const _QuickLaunchTile({
     super.key,
-    required this.item,
-    required this.managing,
+    this.item,
+    this.managing = false,
     required this.onTap,
   });
 
-  final QuickLaunchItem item;
+  final QuickLaunchItem? item;
   final bool managing;
   final VoidCallback onTap;
 
@@ -752,8 +752,47 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final mac = MacQuickLaunchGrid.enabled;
+    final item = widget.item;
+    final hover = _hovered && !widget.managing;
+    final face = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (item == null)
+          SizedBox.square(
+            dimension: _quickLaunchIconSize,
+            child: Center(
+              child: HomeIcon(
+                HomeGlyph.addApp,
+                size: 48,
+                color: !mac && hover ? tokens.brandBlue : tokens.textPrimary,
+              ),
+            ),
+          )
+        else if (mac)
+          _QuickLaunchIcon(iconBase64: item.iconBase64)
+        else
+          AnimatedScale(
+            scale: hover ? 1.06 : 1,
+            duration: farlinkButtonFeedback,
+            child: _QuickLaunchIcon(iconBase64: item.iconBase64),
+          ),
+        SizedBox(height: mac ? 8 : 10),
+        Text(
+          item?.title ?? '添加',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontSize: 13,
+            height: mac || item != null ? 1.25 : null,
+            color: tokens.textPrimary,
+          ),
+        ),
+      ],
+    );
     return MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: mac ? SystemMouseCursors.basic : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -761,37 +800,20 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
         onTap: widget.onTap,
         child: SizedBox(
           width: _quickLaunchTileWidth,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
+          child: Stack(
+            alignment: Alignment.topCenter,
+            clipBehavior: Clip.none,
             children: [
-              Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  AnimatedScale(
-                    scale: _hovered && !widget.managing ? 1.06 : 1,
-                    duration: farlinkButtonFeedback,
-                    child: _QuickLaunchIcon(iconBase64: widget.item.iconBase64),
-                  ),
-                  if (widget.managing)
-                    const Positioned(
-                      top: -6,
-                      right: -6,
-                      child: HomeIcon(HomeGlyph.removeApp, size: 20),
-                    ),
-                ],
-              ),
-              SizedBox(height: MacQuickLaunchGrid.enabled ? 8 : 10),
-              Text(
-                widget.item.title,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13,
-                  height: 1.25,
-                  color: tokens.textPrimary,
+              if (mac)
+                MacQuickLaunchHover(hovered: hover, child: face)
+              else
+                face,
+              if (widget.managing)
+                Positioned(
+                  top: -6,
+                  right: (_quickLaunchTileWidth - _quickLaunchIconSize) / 2 - 6,
+                  child: const HomeIcon(HomeGlyph.removeApp, size: 20),
                 ),
-              ),
             ],
           ),
         ),
@@ -847,57 +869,6 @@ class _QuickLaunchIconState extends State<_QuickLaunchIcon> {
       filterQuality: FilterQuality.medium,
       gaplessPlayback: true,
       errorBuilder: (_, _, _) => fallback,
-    );
-  }
-}
-
-class _QuickLaunchAddTile extends StatefulWidget {
-  const _QuickLaunchAddTile({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  State<_QuickLaunchAddTile> createState() => _QuickLaunchAddTileState();
-}
-
-class _QuickLaunchAddTileState extends State<_QuickLaunchAddTile> {
-  bool _hovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final tokens = FarlinkTokens.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: SizedBox(
-          width: _quickLaunchTileWidth,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // The artwork includes its own circle. Keep the full tile tappable.
-              SizedBox.square(
-                dimension: _quickLaunchIconSize,
-                child: Center(
-                  child: HomeIcon(
-                    HomeGlyph.addApp,
-                    size: 48,
-                    color: _hovered ? tokens.brandBlue : tokens.textPrimary,
-                  ),
-                ),
-              ),
-              SizedBox(height: MacQuickLaunchGrid.enabled ? 8 : 10),
-              Text(
-                '添加',
-                style: TextStyle(fontSize: 13, color: tokens.textPrimary),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
