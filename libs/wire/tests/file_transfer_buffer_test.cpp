@@ -45,6 +45,47 @@ static bool RoundTrip(const fs::path& dir, size_t bytes) {
   return input && std::string(std::istreambuf_iterator<char>(input), {}) == content;
 }
 
+static bool BrowserFolderPaths(const fs::path& dir) {
+  using Json = FileBrowser::Json;
+  const auto root = fs::canonical(dir);
+  const auto bytes = root.u8string();
+  const std::string destination(bytes.begin(), bytes.end());
+  const auto prepare = [&](const std::string& folder, bool from_windows,
+                           bool success, const fs::path& expected = {}) {
+    std::promise<bool> replied;
+    auto done = replied.get_future();
+    fs::path reserved;
+    FileBrowser browser([&](const std::string&, const Json& reply) {
+      replied.set_value(reply.value("ok", false));
+      return true;
+    }, {}, [&](const std::string&, uint32_t id, const fs::path& path) {
+      reserved = path;
+      return id == 7;
+    });
+    browser.Handle("peer", {{"version", 1}, {"op", "prepare"}, {"id", 2u},
+        {"destination", destination},
+        {"items", Json::array({Json{{"file_id", 7u}, {"directory", folder}}})}}, from_windows);
+    const bool ready = done.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    browser.Stop();
+    return ready && done.get() == success &&
+        (success ? reserved == (expected.empty() ? root : root / expected)
+                 : reserved.empty());
+  };
+  const auto nested = fs::path("Farlink") / "data" / "mcp";
+  if (!prepare("", true, true) ||
+      !prepare(R"(Farlink\data\mcp)", true, true, nested) ||
+      !prepare("Farlink/data/mcp", false, true, nested) ||
+      !fs::is_directory(root / nested) ||
+      !prepare(R"(bad\..\outside)", true, false) || fs::exists(root / "bad") ||
+      !prepare(R"(C:\other)", true, false) ||
+      !prepare(R"(\rooted)", true, false)) return false;
+#ifndef _WIN32
+  if (fs::exists(root / R"(Farlink\data\mcp)") ||
+      !prepare(R"(literal\name)", false, true, R"(literal\name)")) return false;
+#endif
+  return true;
+}
+
 static bool BrowserPauseRoundTrip() {
   // Cross the actual browser JSON request/reply path in both directions.
   FileBrowser* controller = nullptr;
@@ -203,7 +244,7 @@ int main() {
   const bool ok = sent && received && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
       RoundTrip(dir, 17 * kFileChunkSize + 33) && AwaitFinalAck(dir) &&
       PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip() &&
-      BrowserNavigationDuringPreview(dir);
+      BrowserNavigationDuringPreview(dir) && BrowserFolderPaths(dir);
   fs::remove_all(dir);
   if (!ok) std::cerr << "File packet reuse or inline ACK regression\n";
   return ok ? 0 : 1;

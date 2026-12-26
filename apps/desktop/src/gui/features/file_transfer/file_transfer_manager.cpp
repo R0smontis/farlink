@@ -878,7 +878,9 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     // Browsing a controller's disk still requires that controller to open the
     // file manager for this connection.
     if (!props || browser_opened_.count(remote) || op == "reply") {
-      browser_.Handle(remote, std::move(message));
+      const bool windows_sender = props &&
+          props->remote_platform_atomic_.load(std::memory_order_relaxed) == HostPlatform::Windows;
+      browser_.Handle(remote, std::move(message), windows_sender);
       return true;
     }
   }

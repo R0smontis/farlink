@@ -52,7 +52,8 @@ class FileBrowser {
   void PauseTransfer(const std::string& peer, uint32_t id, bool paused,
                      std::function<void()> accepted);
   void CancelTransfer(const std::string& peer, uint32_t id, uint32_t local_id = 0);
-  void Handle(const std::string& peer, Json message);
+  // Older Windows clients sent relative folder names using native separators.
+  void Handle(const std::string& peer, Json message, bool windows_sender = false);
   void Disconnect(const std::string& peer);
   uint64_t Generation(const std::string& peer);
   // Valid only inside a callback invoked by this browser's worker.
@@ -100,7 +101,7 @@ class FileBrowser {
   void Request(const std::string& peer, Json message,
                std::function<void(const Json&)> complete);
   void Publish(const std::string& peer, uint32_t id, Json result);
-  void Serve(const std::string& peer, const Json& message);
+  void Serve(const std::string& peer, const Json& message, bool windows_sender);
   void ListPage(const std::shared_ptr<Listing>& listing);
   void FinishList(const std::shared_ptr<Listing>& listing, Json result);
   void ReleaseList(const std::string& peer, const std::string& cursor);
