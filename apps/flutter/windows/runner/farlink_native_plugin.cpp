@@ -34,6 +34,7 @@
 #include "farlink_hdr_presenter.h"
 #include "farlink_native_pixel_frame.h"
 #include "farlink_raster_mailbox.h"
+#include "farlink_remote_frame_win.h"
 #include "resource.h"
 
 #pragma comment(lib, "Comctl32.lib")
@@ -56,6 +57,9 @@ using farlink::windows_runner::DxgiPresenter;
 using farlink::windows_runner::DxgiSurface;
 using farlink::windows_runner::HdrLayout;
 using farlink::windows_runner::NativePixelFrame;
+using farlink::windows_runner::RemoteFrameRequests;
+using farlink::windows_runner::VideoSurface;
+namespace remote_jpeg = farlink::windows_runner::remote_jpeg;
 
 struct PixelBufferLease {
   std::shared_ptr<const NativePixelFrame> frame;
@@ -65,6 +69,69 @@ struct PixelBufferLease {
 void ReleasePixelBuffer(void* context) {
   delete static_cast<PixelBufferLease*>(context);
 }
+
+struct RemoteFrameCapture {
+  std::shared_ptr<NativePixelFrame> pixels;
+  VideoSurface surface;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+  int64_t max_width = 0, max_height = 0;
+  std::shared_ptr<RemoteFrameRequests> requests;
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+
+  flutter::EncodableValue Encode() {
+    using Microsoft::WRL::ComPtr;
+    using flutter::EncodableValue;
+    const UINT width = pixels ? static_cast<UINT>(pixels->width) : surface.width;
+    const UINT height = pixels ? static_cast<UINT>(pixels->height) : surface.height;
+    const auto size = farlink::windows_runner::FitRemoteFrame(
+        width, height, max_width, max_height);
+    if (!size.width || !size.height ||
+        static_cast<size_t>(width) * height * 4 > kMaximumTextureBytes) return EncodableValue();
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+      return EncodableValue();
+    }
+    ComPtr<IWICBitmap> bitmap;
+    if (pixels) {
+      if (FAILED(factory->CreateBitmapFromMemory(
+              width, height, GUID_WICPixelFormat32bppRGBA, width * 4,
+              width * height * 4, pixels->pixels(), &bitmap))) return EncodableValue();
+      pixels.reset();
+    } else {
+      bitmap = remote_jpeg::ReadSurface(factory.Get(), adapter.Get(), surface.handle,
+                                        width, height);
+      surface = {};
+    }
+    auto bytes = remote_jpeg::Encode(factory.Get(), bitmap.Get(), size);
+    if (bytes.empty()) return EncodableValue();
+    flutter::EncodableMap response;
+    response.emplace(EncodableValue("bytes"), EncodableValue(std::move(bytes)));
+    response.emplace(EncodableValue("width"), EncodableValue(static_cast<int>(size.width)));
+    response.emplace(EncodableValue("height"), EncodableValue(static_cast<int>(size.height)));
+    return EncodableValue(std::move(response));
+  }
+
+  static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) {
+    std::unique_ptr<RemoteFrameCapture> capture(static_cast<RemoteFrameCapture*>(context));
+    flutter::EncodableValue response;
+    if (capture->requests->IsRegistered() &&
+        SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
+      try {
+        response = capture->Encode();
+      } catch (const std::bad_alloc&) {
+        // Return a null frame on allocation failure.
+      }
+      CoUninitialize();
+    }
+    // Flutter's Windows reply handler supports background threads. The
+    // job owns its leases and never dereferences the plugin or registrar.
+    capture->requests->Finish([&](bool registered) {
+      if (registered) capture->result->Success(response);
+      else capture->result->Success();
+    });
+  }
+};
 
 class VideoTextureState final {
  public:
@@ -76,11 +143,15 @@ class VideoTextureState final {
   bool EnableDxgi(IDXGIAdapter* adapter) {
     auto presenter = std::make_unique<DxgiPresenter>();
     if (!presenter->Initialize(adapter)) return false;
+    adapter_ = adapter;
     presenter_ = std::move(presenter);
     return true;
   }
 
-  void DisableDxgi() { presenter_.reset(); }
+  void DisableDxgi() {
+    presenter_.reset();
+    adapter_.Reset();
+  }
 
   int LayoutHdr(HWND window, RECT bounds, bool visible, const HdrLayout& layout) {
     if (!presenter_) return -1;
@@ -100,8 +171,9 @@ class VideoTextureState final {
     if (!presenter_ || !remote_id || remote_id_ != remote_id) return false;
     std::lock_guard lock(pending_mutex_);
     if (stop_worker_) return false;
-    DxgiSurface surface;
+    VideoSurface surface;
     if (!presenter_->Import(frame, surface)) return false;
+    surface.retain = frame.retain;
     if (frame.hdr10_texture) {
       hdr_.Present(static_cast<ID3D11Device*>(frame.device),
                    static_cast<ID3D11Texture2D*>(frame.hdr10_texture), frame.width, frame.height,
@@ -162,6 +234,19 @@ class VideoTextureState final {
     texture_id_ = texture_id;
   }
 
+  bool PinRemoteFrame(int64_t texture_id, RemoteFrameCapture& capture) {
+    std::lock_guard lock(mutex_);
+    if (!active_ || texture_id_ != texture_id) return false;
+    if (latest_frame_) {
+      capture.pixels = latest_frame_;
+      return true;
+    }
+    if (!latest_surface_.handle) return false;
+    capture.adapter = adapter_;
+    capture.surface = latest_surface_.Pin();
+    return capture.surface.handle != nullptr;
+  }
+
   void Deactivate() {
     {
       std::lock_guard lock(pending_mutex_);
@@ -177,6 +262,7 @@ class VideoTextureState final {
     std::lock_guard lock(mutex_);
     active_ = false;
     latest_frame_.reset();
+    latest_surface_ = {};
   }
 
   const FlutterDesktopPixelBuffer* CopyPixelBuffer() {
@@ -264,9 +350,10 @@ class VideoTextureState final {
     pending_cv_.notify_one();
   }
 
-  void PublishSurface(DxgiSurface surface) {
+  void PublishSurface(VideoSurface surface) {
     std::lock_guard lock(mutex_);
     if (!active_ || !registrar_) return;
+    latest_surface_ = surface.Pin();
     ready_.Publish(std::move(surface), Clock::now());
     published_once_ = true;
     registrar_->MarkTextureFrameAvailable(texture_id_);
@@ -277,7 +364,7 @@ class VideoTextureState final {
     while (true) {
       size_t w = 0, h = 0;
       bool is_bgra = false;
-      std::optional<DxgiSurface> surface;
+      std::optional<VideoSurface> surface;
       {
         std::unique_lock lock(pending_mutex_);
         pending_cv_.wait(lock, [this] { return pending_ready_ || redraw_hdr_ || stop_worker_; });
@@ -313,7 +400,7 @@ class VideoTextureState final {
         continue;
       }
       if (presenter_ && is_bgra) {
-        DxgiSurface upload;
+        VideoSurface upload;
         if (presenter_->Upload(working_buf.data(), static_cast<UINT>(w), static_cast<UINT>(h),
                                true, upload)) PublishSurface(std::move(upload));
         continue;
@@ -349,7 +436,7 @@ class VideoTextureState final {
           : writable->WriteNv12(working_buf.data(), w, h);
       if (!ok) continue;
       if (presenter_) {
-        DxgiSurface upload;
+        VideoSurface upload;
         if (presenter_->Upload(writable->pixels(), static_cast<UINT>(w), static_cast<UINT>(h),
                                false, upload)) PublishSurface(std::move(upload));
         continue;
@@ -371,6 +458,8 @@ class VideoTextureState final {
   bool active_ = true;
   std::array<std::shared_ptr<NativePixelFrame>, 4> frame_pool_{};
   std::shared_ptr<NativePixelFrame> latest_frame_;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> adapter_;
+  VideoSurface latest_surface_;
   std::unique_ptr<DxgiPresenter> presenter_;
   farlink::windows_runner::HdrPresenter hdr_;
   farlink::windows_runner::RasterMailbox<DxgiSurface> ready_;
@@ -382,7 +471,7 @@ class VideoTextureState final {
   bool pixel_updated_ = false, published_once_ = false;
 
   std::mutex pending_mutex_;
-  std::optional<DxgiSurface> pending_surface_;
+  std::optional<VideoSurface> pending_surface_;
   std::condition_variable pending_cv_;
   std::thread worker_;
   std::vector<uint8_t> pending_buf_;
@@ -1765,6 +1854,7 @@ struct FarlinkNativePlugin::VideoRegistration {
   uintptr_t token = 0;
   std::shared_ptr<VideoTextureState> state;
   std::shared_ptr<flutter::TextureVariant> texture;
+  std::shared_ptr<RemoteFrameRequests> requests = std::make_shared<RemoteFrameRequests>();
 };
 
 FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
@@ -2307,6 +2397,39 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success(flutter::EncodableValue(status));
     return;
   }
+  if (call.method_name() == "captureRemoteFrame") {
+    std::string remote_id;
+    int64_t texture_id = -1, max_width = 0, max_height = 0;
+    if (!map || !ReadString(*map, "remoteId", &remote_id) || remote_id.empty() ||
+        !ReadInt64(*map, "textureId", &texture_id) || texture_id < 0 ||
+        !ReadInt64(*map, "maxWidth", &max_width) || max_width <= 0 ||
+        !ReadInt64(*map, "maxHeight", &max_height) || max_height <= 0) {
+      result->Success();
+      return;
+    }
+    const auto found = registrations_.find(remote_id);
+    if (found == registrations_.end() || found->second->texture_id != texture_id) {
+      result->Success();
+      return;
+    }
+    const auto& registration = *found->second;
+    auto* capture = new (std::nothrow) RemoteFrameCapture;
+    if (!capture || !registration.state->PinRemoteFrame(texture_id, *capture) ||
+        !registration.requests->Begin()) {
+      delete capture;
+      result->Success();
+      return;
+    }
+    capture->max_width = max_width;
+    capture->max_height = max_height;
+    capture->requests = registration.requests;
+    capture->result = std::move(result);
+    if (!TrySubmitThreadpoolCallback(RemoteFrameCapture::Run, capture, nullptr)) {
+      capture->requests->Finish([&](bool) { capture->result->Success(); });
+      delete capture;
+    }
+    return;
+  }
   if (call.method_name() == "registerVideoTexture") {
     std::string remote_id;
     int64_t core_address = 0;
@@ -2395,6 +2518,7 @@ void FarlinkNativePlugin::UnregisterVideoTexture(const std::string& remote_id,
                                                  bool detach_core) {
   const auto found = registrations_.find(remote_id);
   if (found == registrations_.end()) return;
+  found->second->requests->Invalidate();
   auto registration = std::move(found->second);
   registrations_.erase(found);
 

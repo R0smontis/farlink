@@ -287,6 +287,101 @@ std::string CreateHostPasswordRequestId(uint64_t sequence) {
          std::to_string(sequence);
 }
 
+nlohmann::json ParseSessionToolCommand(const std::string& request) {
+  if (request.size() > 65536) return {};
+  auto command = nlohmann::json::parse(request, nullptr, false);
+  if (!command.is_object() || !command.contains("op") || !command["op"].is_string()) return {};
+  // Annotation points and JSON escapes in a text commit can exceed 4 KiB.
+  const auto& op = command["op"];
+  if (request.size() > 4096 && op != "send_annotation" && op != "session_text") return {};
+  return command;
+}
+
+bool ValidSessionText(std::string_view text) {
+  // The JSON parser already verified UTF-8. Reject C0 (including NUL), DEL
+  // and C1 (U+0080..U+009F) without rejecting continuation bytes in other text.
+  constexpr size_t kMaxBytes = 4000;
+  static_assert(kMaxBytes <= kMaxTextInputBytes);
+  if (text.empty() || text.size() > kMaxBytes) return false;
+  unsigned char previous = 0;
+  for (unsigned char byte : text) {
+    if (byte < 0x20 || byte == 0x7f || (previous == 0xc2 && byte <= 0x9f)) return false;
+    previous = byte;
+  }
+  return true;
+}
+
+// The caller holds remote_sessions_mutex_ from the exact ID lookup through
+// the send. Never resolve a saved-device alias or route through group input.
+std::string AgentSessionTool(const nlohmann::json& command, auto& session) {
+  using Json = nlohmann::json;
+  const auto fail = [](const char* error) { return Json{{"ok", false}, {"error", error}}.dump(); };
+  const auto binding = command.find("media_binding");
+  if (binding == command.end() || !binding->is_number_unsigned() || *binding == 0)
+    return fail("invalid_request");
+  const auto expected = binding->get<uint64_t>();
+  if (expected != session.media_binding_.load()) return fail("session_replaced");
+
+  const bool send_text = command["op"] == "session_text";
+  std::string message;
+  if (send_text) {
+    const auto text = command.find("text");
+    if (text == command.end() || !text->is_string() ||
+        !ValidSessionText(text->get_ref<const std::string&>())) return fail("invalid_request");
+    RemoteAction action{};
+    action.type = ControlType::text_input;
+    action.text = text->get_ref<const std::string&>();
+    message = action.to_json();
+    if (message.empty()) return fail("invalid_request");
+  } else if (command["op"] != "check_agent_access") {
+    return fail("invalid_request");
+  }
+
+  if (session.closing_ || session.remote_close_pending_ || session.media_reconnect_queued_ ||
+      session.host_disconnected_ || session.host_restarting_ || !session.connection_established_ ||
+      session.connection_status_ != MiniRtcConnectionConnected || !session.peer_ ||
+      !session.peer_events_ || !session.peer_events_->IsActive())
+    return fail("session_not_connected");
+  if (!session.peer_events_->DataAllowed() || session.credential_rejected_ ||
+      session.password_prompt_reset_pending_ || session.media_paused_for_file_only_ ||
+      !session.stream_window_open_) return fail("session_not_allowed");
+  {
+    // ICE can connect before the host admits the controller.
+    std::lock_guard lock(session.remote_version_mutex_);
+    if (!session.remote_host_info_received_ || !session.trust_reject_reason_.empty())
+      return fail("session_not_allowed");
+  }
+  {
+    std::lock_guard lock(session.privacy_status_mutex_);
+    if (!session.privacy_desktop_available_) return fail("session_not_allowed");
+  }
+  const auto& stats = session.net_traffic_stats_;
+  if (!stats.HasRecentReport() || !stats.SrtpActive() || !stats.AudioDataSrtpActive())
+    return fail("encryption_required");
+  // A short renegotiation can leave the previous connection's frame cached.
+  const auto frame = session.received_video_stats_.Get();
+  const auto connected = session.session_observability_
+      ? session.session_observability_->connected_since_epoch_ns.load() : -1;
+  if (frame.width <= 0 || frame.height <= 0 || connected < 0 ||
+      frame.decoded_at.time_since_epoch() < std::chrono::nanoseconds(connected) ||
+      std::chrono::steady_clock::now() - frame.decoded_at >= std::chrono::seconds(3))
+    return fail("video_unavailable");
+
+  // control_mouse_ gates both key and mouse events in SendRemoteInput.
+  const bool control = !session.watch_only_ && !session.view_only_locked_ && session.control_mouse_;
+  const bool keyboard = control && !session.keyboard_label_.empty();
+  const bool mouse = control && session.enable_mouse_control_ && !session.mouse_label_.empty();
+  // A transport callback can retire the binding without replacing the map entry.
+  if (expected != session.media_binding_.load()) return fail("session_replaced");
+  if (!send_text)
+    return Json{{"ok", true}, {"control", control}, {"keyboard", keyboard}, {"mouse", mouse}}.dump();
+  if (!keyboard) return fail("session_not_allowed");
+  // The host accepts text_input only on its reliable keyboard stream.
+  if (MiniRtcSendReliableDataFrame(session.peer_, message.data(), message.size(),
+                                   session.keyboard_label_.c_str()) != 0) return fail("send_failed");
+  return Json{{"ok", true}}.dump();
+}
+
 }  // namespace
 
 class FarlinkCoreEngine : public GuiRuntime {
@@ -1245,18 +1340,20 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto reply = [](bool ok, const std::string& error = {}) {
       return Json{{"ok", ok}, {"error", error}}.dump();
     };
-    // Annotation strokes carry up to hundreds of normalized [x, y] pairs;
-    // non-annotation control commands stay bounded at 4 KiB below.
-    if (request.size() > 65536) return reply(false, "invalid_request");
-    const auto command = Json::parse(request, nullptr, false);
-    if (!command.is_object() || !command.contains("op") || !command["op"].is_string())
-      return reply(false, "invalid_request");
+    const auto command = ParseSessionToolCommand(request);
+    if (!command.is_object()) return reply(false, "invalid_request");
     const auto& op = command["op"].get_ref<const std::string&>();
-    if (op != "send_annotation" && request.size() > 4096)
-      return reply(false, "invalid_request");
     if (LocalClientLocked() && op != "disconnect_incoming" &&
         !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
       return reply(false, "app_locked");
+    if (op == "check_agent_access" || op == "session_text") {
+      if (!started_ || stopping_ || unattended_host_ || remote_id.empty() ||
+          dismissed_sessions_.contains(remote_id)) return reply(false, "session_not_allowed");
+      std::shared_lock lock(remote_sessions_mutex_);
+      const auto it = remote_sessions_.find(remote_id);
+      if (it == remote_sessions_.end() || !it->second) return reply(false, "session_not_connected");
+      return AgentSessionTool(command, *it->second);
+    }
     if (op == "connect_data") {
       // Set intent before creating the peer, including deferred reconnects.
       // Keep the existing connect ABI and its view-only flag unchanged.

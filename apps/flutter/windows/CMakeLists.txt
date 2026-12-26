@@ -104,6 +104,13 @@ install(FILES ${FARLINK_CORE_RUNTIME_DLLS}
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 
+# Optional local stdio integration. Nothing starts or registers at install time.
+install(FILES
+  "${FARLINK_REPO_ROOT}/apps/mcp/server.mjs"
+  "${FARLINK_REPO_ROOT}/apps/mcp/README.md"
+  "${FARLINK_REPO_ROOT}/apps/mcp/protocol.md"
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/mcp" COMPONENT Runtime)
+
 install(FILES "${FLUTTER_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 

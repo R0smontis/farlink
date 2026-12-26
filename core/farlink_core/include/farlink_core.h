@@ -186,6 +186,12 @@ FARLINK_CORE_API int32_t farlink_core_shell_drag_view(
 // A successful send is pending until the host confirms the operation. Screen
 // selection also waits for the matching decoded stream. Unknown is nullable.
 // Media commands require the live session's media.binding as media_binding.
+// check_agent_access and session_text require the exact remote_id and positive
+// media_binding of an admitted session with live video and encrypted media and
+// data. check_agent_access returns ok, control, keyboard and mouse. A watch-only
+// session can be viewed with all three input flags false. session_text rechecks
+// keyboard access and takes text (1..4000 UTF-8 bytes, no C0, DEL or C1).
+// Its ok means accepted for sending on the keyboard stream, not host injection.
 // set_microphone and set_true_color take enabled. turn_once takes transport
 // (udp, tcp or default). Reconnect responses return the replacement remote_id.
 // Read microphone_active, chroma, texture and turn_state after negotiation.
