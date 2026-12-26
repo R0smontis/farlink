@@ -25,3 +25,6 @@ flutter:
   assets:
     - assets/app_icon.png
     - assets/home_icons/
+    - path: assets/android_icons/
+      platforms:
+        - android
