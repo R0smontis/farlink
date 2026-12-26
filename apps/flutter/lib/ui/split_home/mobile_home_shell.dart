@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -13,14 +14,21 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../session/floating_ball.dart';
 import '../widgets/mobile_page_route.dart';
+import '../widgets/home_icon.dart';
+import '../widgets/android_icon.dart';
 import 'all_devices_page.dart';
+import 'android_widgets.dart';
+import 'device_tools.dart';
 import 'favorites_page.dart';
 import 'home_devices_provider.dart';
 import 'remote_assist_page.dart';
 import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 
-enum _MobileSubView { allDevices, deviceDetail, favorites, settings }
+part 'android_home.dart';
+part 'android_device.dart';
+
+enum _MobileSubView { allDevices, deviceDetail, favorites, settings, recent }
 
 /// 改版后的 mobile 3-tab home shell (`我的设备` / `远程协助` / `我的`).
 class MobileHomeShell extends ConsumerStatefulWidget {
@@ -186,19 +194,48 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final devices = ref.watch(homeDeviceListProvider);
     final selectedDevice = ref.watch(homeSelectedDeviceProvider);
+    final android = state.snapshot.local.platform == 'android';
+    void openDetail(DeviceEntry device) {
+      ctrl.selectDevice(device.id);
+      _pushSubView(_MobileSubView.deviceDetail);
+    }
 
     final Widget content = switch (_subView) {
       _MobileSubView.allDevices => _MobileSubPageScaffold(
+        android: android,
         title: '全部设备',
         onBack: _popSubView,
         child: AllDevicesPage(
           onShowDeviceInfo: widget.onShowDeviceInfo,
-          onOpenDevice: (d) {
-            ctrl.selectDevice(d.id);
-            _pushSubView(_MobileSubView.deviceDetail);
-          },
+          onOpenDevice: openDetail,
         ),
       ),
+      _MobileSubView.recent => _MobileSubPageScaffold(
+        android: android,
+        title: '最近连接',
+        onBack: _popSubView,
+        child: _AndroidRecent(
+          devices: state.snapshot.devices,
+          onConnect: (d) => widget.onConnectDevice(d, viewOnly: false),
+        ),
+      ),
+      _MobileSubView.deviceDetail
+          when android &&
+              (selectedDevice == null ||
+                  selectedDevice.id != state.selectedDeviceId) =>
+        _MobileSubPageScaffold(
+          android: true,
+          title: '设备详情',
+          onBack: _popSubView,
+          child: const Center(child: Text('设备已不在列表中')),
+        ),
+      _MobileSubView.deviceDetail when android && selectedDevice != null =>
+        _AndroidDevice(
+          key: ValueKey(selectedDevice.id),
+          device: selectedDevice,
+          actions: widget,
+          onBack: _popSubView,
+        ),
       _MobileSubView.deviceDetail when selectedDevice != null =>
         _MobileDeviceDetailView(
           device: selectedDevice,
@@ -234,6 +271,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               ctrl.removeQuickLaunch(selectedDevice.id, itemId),
         ),
       _MobileSubView.favorites => _MobileSubPageScaffold(
+        android: android,
         title: '收藏设备',
         onBack: _popSubView,
         child: FavoritesPage(
@@ -246,11 +284,13 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         ),
       ),
       _MobileSubView.settings => _MobileSubPageScaffold(
+        android: android,
         title: '设置',
         onBack: _popSubView,
         child: SettingsPage(initialTab: _settingsInitialTab),
       ),
       _ => PageView(
+        key: android ? const PageStorageKey('android-primary-tabs') : null,
         controller: _pageController,
         physics: const BouncingScrollPhysics(
           parent: AlwaysScrollableScrollPhysics(),
@@ -263,11 +303,48 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
             });
           }
         },
-        children: [
-          _buildMyDevicesTab(tokens, isDark, devices, ctrl),
-          _buildRemoteAssistTab(tokens, isDark, state, devices, ctrl),
-          _buildMineTab(tokens, isDark, state, ctrl),
-        ],
+        children: android
+            ? [
+                _AndroidDevices(
+                  devices: devices,
+                  onAll: () => _pushSubView(_MobileSubView.allDevices),
+                  onRefresh: ctrl.refreshMobileDevices,
+                  onDetail: openDetail,
+                  onConnect: (d) {
+                    ctrl.selectDevice(d.id);
+                    unawaited(widget.onConnectDevice(d, viewOnly: false));
+                  },
+                  onAssist: () => _selectTab(1),
+                  onLan: widget.onOpenLanConnect,
+                ),
+                _AndroidAssist(
+                  input: _partnerCtrl,
+                  onStart: widget.onConnectPartner,
+                  onRecent: () => _pushSubView(_MobileSubView.recent),
+                  onFavorites: () => _pushSubView(_MobileSubView.favorites),
+                  onLan: widget.onOpenLanConnect,
+                ),
+                _AndroidMine(
+                  actions: widget,
+                  state: state,
+                  deviceId: _formatId(state.snapshot.local.deviceId),
+                  onSettings: (index) =>
+                      _pushSubView(_MobileSubView.settings, settingsTab: index),
+                  onFavorites: () => _pushSubView(_MobileSubView.favorites),
+                  onLock: () => ctrl.changeAppLock(AppLockAction.lock),
+                  onCopy: () {
+                    Clipboard.setData(
+                      ClipboardData(text: state.snapshot.local.deviceId),
+                    );
+                    ctrl.emitToast('已复制设备 ID');
+                  },
+                ),
+              ]
+            : [
+                _buildMyDevicesTab(tokens, isDark, devices, ctrl),
+                _buildRemoteAssistTab(tokens, isDark, state, devices, ctrl),
+                _buildMineTab(tokens, isDark, state, ctrl),
+              ],
       ),
     };
 
@@ -297,10 +374,12 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         }
       },
       child: ColoredBox(
-        color: _canvasBg(isDark, tokens),
+        color: android
+            ? AndroidStyle.of(context).canvas
+            : _canvasBg(isDark, tokens),
         child: SafeArea(
           top: true,
-          bottom: true,
+          bottom: !android || _subView != null,
           child: Column(
             children: [
               Expanded(
@@ -362,14 +441,19 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     key: _subView == null
                         ? const ValueKey<String>('root_tabs')
                         : ValueKey((_subView, selectedDevice?.id)),
-                    child: content,
+                    child: android && _subView == null
+                        ? ColoredBox(
+                            color: AndroidStyle.of(context).canvas,
+                            child: content,
+                          )
+                        : content,
                   ),
                 ),
               ),
-              _MobileBottomBar(
-                activeIndex: _tabIndex,
-                onSelect: _selectTab,
-              ),
+              if (android && _subView == null)
+                _AndroidTabs(index: _tabIndex, onSelect: _selectTab)
+              else if (!android)
+                _MobileBottomBar(activeIndex: _tabIndex, onSelect: _selectTab),
             ],
           ),
         ),
@@ -1274,17 +1358,30 @@ class _MobilePullToRefreshState extends State<_MobilePullToRefresh>
 
 class _MobileSubPageScaffold extends StatelessWidget {
   const _MobileSubPageScaffold({
+    this.android = false,
     required this.title,
     required this.onBack,
     required this.child,
   });
 
+  final bool android;
   final String title;
   final VoidCallback onBack;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
+    if (android) {
+      return ColoredBox(
+        color: AndroidStyle.of(context).canvas,
+        child: Column(
+          children: [
+            AndroidPageHeader(title, onBack: onBack),
+            Expanded(child: child),
+          ],
+        ),
+      );
+    }
     final tokens = FarlinkTokens.of(context);
     return Column(
       children: [

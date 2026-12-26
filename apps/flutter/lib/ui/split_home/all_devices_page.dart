@@ -10,6 +10,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
+import 'android_widgets.dart';
 import 'home_devices_provider.dart';
 import 'split_home_sidebar.dart';
 
@@ -44,6 +45,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
         final device = value.snapshot.local;
         return (
           deviceId: device.deviceId,
+          hostName: device.hostName,
           platform: device.platform,
           deviceInfoJson: device.deviceInfoJson,
           lanEndpoint: device.lanListening
@@ -55,11 +57,13 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
     final lan = local.lanEndpoint;
     final localEntry = DeviceEntry(
       id: local.deviceId.isNotEmpty ? local.deviceId : 'local',
-      displayName: local.platform == 'macos'
+      displayName: local.platform == 'android' && local.hostName.isNotEmpty
+          ? local.hostName
+          : local.platform == 'macos'
           ? '本机 Mac'
           : local.platform == 'windows'
-              ? '本机 Windows'
-              : '本机设备',
+          ? '本机 Windows'
+          : '本机设备',
       online: true,
       presenceKnown: true,
       platform: local.platform,
@@ -68,6 +72,62 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
     );
 
     final all = ref.watch(allDevicesListProvider);
+
+    if (local.platform == 'android') {
+      bool mobile(DeviceEntry d) =>
+          d.platform == 'android' || d.platform == 'ios';
+      final s = AndroidStyle.of(context);
+      final others = all.where((d) => d.id != localEntry.id);
+      final handhelds = [localEntry, ...others.where(mobile)];
+      final pcs = others.where((d) => !mobile(d)).toList();
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        children: [
+          for (final (title, members) in [('手机/平板', handhelds), ('电脑', pcs)])
+            if (members.isNotEmpty) ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 2, 0, 12),
+                child: Text(
+                  '$title ${members.length}',
+                  style: s.text(13, color: s.secondary),
+                ),
+              ),
+              AndroidGroup(
+                indent: 54,
+                children: [
+                  for (final d in members)
+                    AndroidRow(
+                      d.displayName.isEmpty ? d.id : d.displayName,
+                      leading: AndroidPlatformBadge(d, size: 28),
+                      detail: identical(d, localEntry)
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: s.blue.withValues(alpha: .12),
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                              child: Text(
+                                '本机',
+                                style: s.text(10, color: s.blue),
+                              ),
+                            )
+                          : null,
+                      onTap: () => mobile(d)
+                          ? widget.onShowDeviceInfo(d, identical(d, localEntry))
+                          : widget.onOpenDevice(d),
+                      onLongPress: () =>
+                          widget.onShowDeviceInfo(d, identical(d, localEntry)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 22),
+            ],
+        ],
+      );
+    }
 
     final computers = <(DeviceEntry, bool)>[
       (localEntry, true),

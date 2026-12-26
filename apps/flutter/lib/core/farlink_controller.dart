@@ -704,6 +704,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _saveLocalUiPrefs();
   }
 
+  List<String> _androidShortcuts = const [];
+  List<String> get androidShortcuts => _androidShortcuts;
+
+  void saveAndroidShortcuts(List<String> order) {
+    _androidShortcuts = List.unmodifiable(order);
+    _saveLocalUiPrefs();
+  }
+
   final _transferWidths = <String, List<double>>{};
   Map<String, List<double>> get transferWidths => Map.unmodifiable(_transferWidths);
 
@@ -719,6 +727,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       final raw = jsonDecode(file.readAsStringSync());
       if (raw is! Map) return;
       _routes.load(raw['route_preferences']);
+      if (_mobilePlatform == 'android' && raw['android_shortcuts'] is List) {
+        _androidShortcuts = List.unmodifiable(
+          (raw['android_shortcuts'] as List).whereType<String>(),
+        );
+      }
       final skipClose = raw['skip_close_session_confirm'] == true;
       final closeToTray = raw['close_to_tray'] is bool
           ? raw['close_to_tray'] as bool
@@ -829,6 +842,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'lock_window_aspect': _lockWindowAspect,
           'window_frames': frames,
           'route_preferences': _routes,
+          if (_mobilePlatform == 'android') 'android_shortcuts': _androidShortcuts,
           'quick_launch_by_device': quick,
           'mac_modifier_order': state.macModifierOrder,
           'file_transfer_columns': _transferWidths,
@@ -1136,6 +1150,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         local: LocalDeviceState(
           platform: _mobilePlatform ?? 'ios',
           deviceId: _mobileDeviceId,
+          hostName: _mobilePlatform == 'android' ? _mobileDeviceName : '',
           signalStatus: _mobileSignal,
           signalTlsError: _mobileSignal == 'tls_cert_error',
           signalConnected: _mobileSignal == 'connected',
