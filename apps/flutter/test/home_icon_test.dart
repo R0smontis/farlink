@@ -50,7 +50,7 @@ void main() {
   test('all desktop icon assets are bundled and decode as bitmaps', () async {
     final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
     final paths = HomeGlyph.values
-        .map((glyph) => glyph.assetPath)
+        .expand((glyph) => [glyph.assetPath, glyph.macToolbarAsset])
         .whereType<String>()
         .toSet();
     expect(
@@ -65,6 +65,10 @@ void main() {
         Uint8List.sublistView(bytes),
       );
       final frame = await codec.getNextFrame();
+      if (path.startsWith('assets/home_icons/mac_icon_device_tool')) {
+        expect(frame.image.width, 40, reason: path);
+        expect(frame.image.height, 40, reason: path);
+      }
       expect(frame.image.width, greaterThan(0), reason: path);
       expect(frame.image.height, greaterThan(0), reason: path);
       frame.image.dispose();

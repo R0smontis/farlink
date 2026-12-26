@@ -136,6 +136,19 @@ enum HomeGlyph {
 
   String? get assetPath =>
       _asset == null ? null : 'assets/home_icons/$_asset.png';
+
+  // Original 40 px renditions for the 20 pt Mac toolbar. Resampling the
+  // enlarged, shared 128 px assets softens these thin strokes.
+  String? get macToolbarAsset => switch (this) {
+    shutdown ||
+    reboot ||
+    wake ||
+    viewMode ||
+    fileTransfer ||
+    portMapping ||
+    tools => 'assets/home_icons/mac_$_asset.png',
+    _ => null,
+  };
 }
 
 class HomeIcon extends StatelessWidget {
@@ -220,7 +233,13 @@ class HomeIcon extends StatelessWidget {
         theme.color ??
         DefaultTextStyle.of(context).style.color ??
         const Color(0xff1a1a1a);
-    final path = glyph.assetPath;
+    final nativeTool =
+        Platform.isMacOS &&
+            height == 20 &&
+            MediaQuery.maybeDevicePixelRatioOf(context) == 2
+        ? glyph.macToolbarAsset
+        : null;
+    final path = nativeTool ?? glyph.assetPath;
     return Semantics(
       label: semanticLabel,
       child: SizedBox(
@@ -234,7 +253,9 @@ class HomeIcon extends StatelessWidget {
                 excludeFromSemantics: true,
                 color: glyph.fullColor ? null : tint,
                 colorBlendMode: BlendMode.srcIn,
-                filterQuality: glyph.fullColor
+                filterQuality: nativeTool != null
+                    ? FilterQuality.none
+                    : glyph.fullColor
                     ? FilterQuality.medium
                     : FilterQuality.high,
               ),

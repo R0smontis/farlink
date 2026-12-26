@@ -9,9 +9,11 @@ import 'package:farlink_app/ui/split_home/split_home_sidebar.dart';
 import 'package:farlink_app/ui/split_home/workspace_header.dart';
 import 'package:farlink_app/ui/widgets/home_icon.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shadcn_ui/shadcn_ui.dart' show ShadApp;
 
 class _ReviewController extends FarlinkController {
   _ReviewController(FarlinkThemeMode mode) : super(autoStartCore: false) {
@@ -181,6 +183,77 @@ void main() {
       tester.getCenter(find.text('文件传输')).dy,
       inExclusiveRange(preview.bottom, card.bottom),
     );
+  }, variant: mac);
+
+  testWidgets('Mac toolbar tracks hover, press, exit and cancel on the first frame', (tester) async {
+    addTearDown(tester.view.reset);
+    tester.view.devicePixelRatio = 2;
+    tester.view.physicalSize = const Size(1840, 1360);
+    var opens = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          farlinkControllerProvider.overrideWith((_) => _ReviewController(FarlinkThemeMode.light)),
+        ],
+        child: ShadApp(
+          theme: buildFarlinkTheme(Brightness.light),
+          home: DeviceHomePage(
+            device: const DeviceEntry(id: 'pc', displayName: 'Workstation', online: true),
+            onEnterDesktop: () {},
+            onWatchMode: () {},
+            onFileTransfer: () => opens++,
+            onPortForward: () {},
+            onOpenMoreTools: () {},
+            onAddQuickLaunch: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final files = find.byKey(const ValueKey('mac-tool-fileTransfer'));
+    final disabled = find.byKey(const ValueKey('mac-tool-shutdown'));
+    final center = tester.getCenter(files);
+    final text = find.descendant(of: files, matching: find.text('文件传输'));
+    final icon = find.descendant(of: files, matching: find.byType(HomeIcon));
+    expect(tester.getCenter(icon).dy, tester.getCenter(text).dy);
+    expect(tester.getRect(text).left - tester.getRect(icon).right, 8);
+    expect(tester.widget<Text>(text).style?.fontSize, 15);
+    Color? face(Finder button) {
+      final decoration = tester.widget<Container>(button).decoration as BoxDecoration;
+      return (decoration.gradient as LinearGradient?)?.colors.first;
+    }
+    const over = Color(0xFFE9E8E8);
+    const pressed = Color(0xFFE1E0E0);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    expect(face(files), isNull);
+    await mouse.moveTo(center);
+    await tester.pump();
+    expect(face(files), over);
+    await mouse.down(center);
+    await tester.pump();
+    expect(face(files), pressed);
+    await mouse.up();
+    await tester.pump();
+    expect(face(files), over);
+    expect(opens, 1);
+    await mouse.down(center);
+    await mouse.moveTo(tester.getCenter(disabled));
+    await tester.pump();
+    expect(face(files), isNull);
+    await mouse.up();
+    await mouse.down(tester.getCenter(disabled));
+    await tester.pump();
+    expect(face(disabled), isNull);
+    await mouse.up();
+    await mouse.moveTo(center);
+    await mouse.down(center);
+    await mouse.cancel();
+    await tester.pump();
+    expect(face(files), isNot(pressed));
+    expect(opens, 1);
+    await tester.pumpWidget(const SizedBox());
   }, variant: mac);
 
   testWidgets('five launch tiles span the row at regular and uneven widths', (

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -143,9 +144,20 @@ class DeviceHomePage extends ConsumerWidget {
                           color: isDark
                               ? tokens.cardBg
                               : const Color(0xFFFFFFFF),
-                          border: Border(
-                            top: BorderSide(color: line),
-                          ),
+                          gradient: _macPreview && !isDark
+                              ? const LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  stops: [0, .52, .84, 1],
+                                  colors: [
+                                    Color(0xFFF7F7F7), Color(0xFFFCFCFC),
+                                    Color(0xFFFEFEFE), Color(0xFFFFFFFF),
+                                  ],
+                                )
+                              : null,
+                          border: _macPreview
+                              ? null
+                              : Border(top: BorderSide(color: line)),
                         ),
                         child: Row(
                           children: [
@@ -235,6 +247,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
         ? File(widget.device.thumbnailPath)
         : null;
     final hasThumb = thumbFile != null && thumbFile.existsSync();
+    final feedback = _macPreview ? Duration.zero : farlinkButtonFeedback;
     final endpointText = widget.device.lan
         ? widget.device.endpoint
         : widget.device.id;
@@ -265,8 +278,8 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             children: [
               if (hasThumb)
                 AnimatedScale(
-                  scale: _hovered ? 1.015 : 1.0,
-                  duration: farlinkButtonFeedback,
+                  scale: !_macPreview && _hovered ? 1.015 : 1.0,
+                  duration: feedback,
                   curve: Curves.easeOutCubic,
                   child: Opacity(
                     opacity: widget.isOnline
@@ -309,7 +322,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                   left: 14,
                   top: 12,
                   child: AnimatedOpacity(
-                    duration: farlinkButtonFeedback,
+                    duration: feedback,
                     opacity: _hovered ? 1.0 : 0.0,
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -350,12 +363,12 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                 Align(
                   alignment: Alignment(0, _macPreview ? 0.77 : 0.68),
                   child: AnimatedOpacity(
-                    duration: farlinkButtonFeedback,
-                    opacity: _hovered ? 1.0 : 0.94,
-                    child: const Row(
+                    duration: feedback,
+                    opacity: _macPreview || _hovered ? 1.0 : 0.94,
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
+                        const Text(
                           '进入桌面',
                           style: TextStyle(
                             fontSize: 16,
@@ -371,12 +384,12 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                             ],
                           ),
                         ),
-                        SizedBox(width: 8),
+                        SizedBox(width: _macPreview ? 12 : 8),
                         HomeIcon(
                           HomeGlyph.enterDesktop,
-                          width: 26,
-                          size: 19.5,
-                          color: Color(0xFFFFFFFF),
+                          width: _macPreview ? 20 : 26,
+                          size: _macPreview ? 15 : 19.5,
+                          color: const Color(0xFFFFFFFF),
                         ),
                       ],
                     ),
@@ -385,7 +398,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               else if (!_macPreview || widget.onWake != null)
                 Center(
                   child: AnimatedContainer(
-                    duration: farlinkButtonFeedback,
+                    duration: feedback,
                     curve: Curves.easeOutCubic,
                     width: 54,
                     height: 54,
@@ -438,59 +451,118 @@ class _ToolbarSegmentButton extends StatefulWidget {
 
 class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
   bool _hovered = false;
-  bool _pressed = false;
+  int? _pressedPointer;
+
+  @override
+  void didUpdateWidget(_ToolbarSegmentButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled || widget.icon != oldWidget.icon) _pressedPointer = null;
+  }
+
+  void _release(PointerEvent event) {
+    if (_pressedPointer == event.pointer) setState(() => _pressedPointer = null);
+  }
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final fg = widget.enabled ? tokens.textPrimary : tokens.textMuted;
+    final mac = _macPreview;
+    final dark = ShadTheme.of(context).brightness == Brightness.dark;
+    final pressed = widget.enabled && _pressedPointer != null;
+    final hover = widget.enabled && _hovered;
+    final fg = mac && !dark
+        ? !widget.enabled
+              ? const Color(0xFFA6A6A6)
+              : pressed
+              ? const Color(0xFF181818)
+              : const Color(0xFF262626)
+        : widget.enabled
+        ? tokens.textPrimary
+        : tokens.textMuted;
     final label = Text(
       widget.label ?? '',
-      maxLines: _macPreview ? 1 : null,
-      overflow: _macPreview ? TextOverflow.ellipsis : null,
+      maxLines: mac ? 1 : null,
+      overflow: mac ? TextOverflow.ellipsis : null,
       style: TextStyle(
-        fontSize: _macPreview ? 14 : 13.5,
+        fontSize: mac ? 15 : 13.5,
+        height: mac ? 1.2 : null,
         fontWeight: FontWeight.w400,
         color: fg,
       ),
     );
+    final contents = Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        HomeIcon(
+          widget.icon,
+          size: 20,
+          color: !widget.enabled
+              ? fg
+              : dark
+              ? const Color(0xFFFFFFFF)
+              : const Color(0xFF000000),
+          semanticLabel: widget.label == null ? '更多工具' : null,
+        ),
+        if (widget.label != null) ...[
+          SizedBox(width: mac ? 8 : 7),
+          if (mac) Flexible(child: label) else label,
+        ],
+      ],
+    );
+
+    // Track the primary press immediately. Tap recognition can wait for a
+    // scroll gesture to lose the arena, which is too late to paint a fast click.
+    final macFace = pressed
+        ? const [Color(0xFFE1E0E0), Color(0xFFEAEAEA), Color(0xFFEFEFEF), Color(0xFFEFEFEF)]
+        : const [Color(0xFFE9E8E8), Color(0xFFF2F2F2), Color(0xFFF7F7F7), Color(0xFFF7F7F7)];
     final button = MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = _pressed = false),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _pressedPointer = null;
+      }),
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: widget.enabled ? widget.onTap : null,
-        onTapDown: _macPreview && widget.enabled ? (_) => setState(() => _pressed = true) : null,
-        onTapCancel: _macPreview && widget.enabled ? () => setState(() => _pressed = false) : null,
-        onTapUp: _macPreview && widget.enabled ? (_) => setState(() => _pressed = false) : null,
-        child: AnimatedContainer(
-          duration: farlinkButtonFeedback,
-          height: double.infinity,
-          color: _pressed && widget.enabled
-              ? tokens.textPrimary.withValues(alpha: .12)
-              : _hovered && widget.enabled
-              ? tokens.sidebarHoverBg.withValues(alpha: 0.65)
-              : tokens.sidebarHoverBg.withValues(alpha: 0),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              HomeIcon(
-                widget.icon,
-                size: 20,
-                color: widget.enabled
-                    ? (ShadTheme.of(context).brightness == Brightness.dark
-                          ? const Color(0xFFFFFFFF)
-                          : const Color(0xFF000000))
-                    : fg,
-                semanticLabel: widget.label == null ? '更多工具' : null,
+        onTapCancel: mac && widget.enabled ? () {
+          if (_pressedPointer != null) setState(() => _pressedPointer = null);
+        } : null,
+        child: mac
+            ? Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: (event) {
+                  if (widget.enabled && event.buttons == kPrimaryButton) {
+                    setState(() => _pressedPointer = event.pointer);
+                  }
+                },
+                onPointerUp: _release,
+                onPointerCancel: _release,
+                child: Container(
+                  key: ValueKey('mac-tool-${widget.icon.name}'),
+                  height: double.infinity,
+                  decoration: BoxDecoration(
+                    color: dark && (pressed || hover)
+                        ? Color(pressed ? 0x26FFFFFF : 0x14FFFFFF)
+                        : null,
+                    gradient: !dark && (pressed || hover)
+                        ? LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            stops: const [0, .52, .84, 1],
+                            colors: macFace,
+                          )
+                        : null,
+                  ),
+                  child: contents,
+                ),
+              )
+            : AnimatedContainer(
+                duration: farlinkButtonFeedback,
+                height: double.infinity,
+                color: tokens.sidebarHoverBg.withValues(alpha: hover ? .65 : 0),
+                child: contents,
               ),
-              if (widget.label != null) ...[
-                SizedBox(width: _macPreview ? 9 : 7),
-                if (_macPreview) Flexible(child: label) else label,
-              ],
-            ],
-          ),
-        ),
       ),
     );
     if (widget.enabled) return button;
