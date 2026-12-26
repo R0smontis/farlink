@@ -72,5 +72,14 @@ add_executable(farlink_native_texture_test EXCLUDE_FROM_ALL
 apply_standard_settings(farlink_native_texture_test)
 target_include_directories(farlink_native_texture_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
+add_executable(farlink_remote_frame_test EXCLUDE_FROM_ALL
+  "tests/farlink_remote_frame_test.cpp"
+)
+apply_standard_settings(farlink_remote_frame_test)
+target_compile_definitions(farlink_remote_frame_test PRIVATE NOMINMAX)
+target_include_directories(farlink_remote_frame_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}" "${FARLINK_CORE_INCLUDE_DIR}")
+target_link_libraries(farlink_remote_frame_test PRIVATE Ole32 Windowscodecs d3d11)
+
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)

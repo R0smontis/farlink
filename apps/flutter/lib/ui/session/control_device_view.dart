@@ -24,6 +24,7 @@ import '../widgets/farlink_toast.dart';
 import '../widgets/macos_control_cursor.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
+import 'mcp_access.dart';
 import 'mobile_control_overlay.dart';
 import 'remote_key_code.dart';
 import 'session_network_panel.dart';
@@ -62,6 +63,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _hotZoneVisible = false;
   Timer? _hotZoneHideTimer;
   final _surfaceKey = GlobalKey();
+  final _agentAccess = GlobalKey<McpAccessState>();
   final _hdrPanels = WindowsHdrPanels();
   int _hdrHighlights = 100;
   Rect? _menuAnchor;
@@ -426,6 +428,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_externalFrame || !node.hasPrimaryFocus || !_canFocusViewport) {
       return KeyEventResult.ignored;
     }
+    if (event is KeyDownEvent) _agentAccess.currentState?.pause();
     if ((_pointerLocked || _pointerLockRequested || _altPointer || _autoLockEscaped) &&
         event is KeyDownEvent) {
       final pressed = HardwareKeyboard.instance.physicalKeysPressed;
@@ -1002,6 +1005,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         if (!mounted) return;
         if (down) {
           if (!_canFocusViewport || _focusedViewportId == null) return;
+          _agentAccess.currentState?.pause();
           _resumeSuspendedModifiers();
           if (alt &&
               !_remoteKeys.values.any((c) => c == 0xA4 || c == 0xA5 || c == 0x12) &&
@@ -1921,6 +1925,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 onScaleChanged: _updateZoomScale,
                 onPointerEvent: (flag, nx, ny, wheel, isHover) {
                   if (!mounted || pointerEpoch != _pointerEpoch) return;
+                  final agent = _agentAccess.currentState;
+                  // Hovering over the video en route to Pause must not move
+                  // the host pointer in the middle of an agent drag.
+                  if (agent != null && agent.agent.paired && !agent.agent.paused) {
+                    if (isHover) return;
+                    agent.pause();
+                  }
                   final now = DateTime.now();
                   if (now.difference(_lastLocalPointerActiveAt).inMilliseconds >= 250) {
                     _hiddenDuringActiveMotionSince = null;
@@ -2304,6 +2315,37 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       onRequestDisconnect: () => unawaited(_handleMobileBack(ctrl)),
                     ),
                   ),
+          if (!_externalFrame && !state.mobileViewer &&
+              (defaultTargetPlatform == TargetPlatform.macOS ||
+               defaultTargetPlatform == TargetPlatform.windows) &&
+              session.isConnected && session.displayCoreLoaded && texture != null)
+            Positioned(
+              top: videoTop + 8,
+              left: 6,
+              right: 6,
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: McpAccess(
+                  key: _agentAccess,
+                  controller: ctrl,
+                  identity: (session.remoteId, session.microphoneBinding, texture,
+                      session.displayBinding, session.activeDisplayId,
+                      session.watchOnly, session.viewOnlyLocked),
+                  panelKey: panels?.agent,
+                  canPrompt: () => mounted && !_localDialogOpen &&
+                      _menuAnchor == null && _networkAnchor == null &&
+                      _safetyAnchor == null && !_pointerLocked &&
+                      ModalRoute.isCurrentOf(context) != false,
+                  onDialog: (visible) {
+                    if (!mounted) return;
+                    setState(() => _localDialogOpen = visible);
+                    if (visible) _releaseInput();
+                    _syncViewportFocus();
+                    _syncPointerLockAndCursor();
+                  },
+                ),
+              ),
+            ),
         ],
       ),
     );

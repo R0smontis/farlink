@@ -19,6 +19,7 @@ class WindowsHdrPanels {
   final toolbar = GlobalKey();
   final ball = GlobalKey();
   final caption = GlobalKey();
+  final agent = GlobalKey();
 
   // Control center, safety and network are mutually exclusive. At most
   // three menu cards, HUD, watch toolbar, ball and caption are visible.
@@ -58,6 +59,7 @@ class WindowsHdrPanels {
     add(toolbar, panel);
     add(ball, 20);
     add(caption, 0);
+    add(agent, panel);
     return Int32List.fromList(values);
   }
 }

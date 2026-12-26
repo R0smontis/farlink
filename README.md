@@ -58,6 +58,10 @@ go run ./cmd/farlink-server serve --cert /path/to/fullchain.pem --key /path/to/p
 
 The server listens on TCP port `9099` by default and creates `farlink-server.db` in the working directory. For relay support, deploy a TURN server separately. Create a private `config.json` with the [server settings](server/internal/config/config.go) `turn_host`, `turn_port` and `turn_secret`, then add `--config config.json` to the command above.
 
+## Desktop MCP
+
+[Farlink MCP](apps/mcp/README.md) connects a local stdio client to an existing Windows or macOS control window. The operator chooses the device, permission and duration and can pause or revoke access. Keyboard access can also interact with a terminal.
+
 ## Build
 
 The desktop app uses [Flutter](apps/flutter/) and the [native C++ core](core/farlink_core/). The release workflow uses Xmake 3.1.2 and Flutter 3.50.1. Install the [build dependencies for your platform](.github/workflows/release.yml), then clone the repository with its submodules.

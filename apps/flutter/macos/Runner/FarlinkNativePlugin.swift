@@ -3,8 +3,10 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Cocoa
 import CoreGraphics
+import CoreImage
 import CoreVideo
 import FlutterMacOS
+import ImageIO
 import Metal
 import IOKit.hid
 
@@ -718,6 +720,44 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     guard let buffer = mailbox.snapshot() else { return nil }
     return Unmanaged.passRetained(buffer)
   }
+
+  private static let captureContext = CIContext(options: [
+    .cacheIntermediates: false, .priorityRequestLow: true,
+  ])
+
+  // Read the decoder's latest buffer without draining a wake or taking hdrPending.
+  // The SDR mailbox may still contain an older image during HDR playback.
+  fileprivate func captureJPEG(textureId: Int64, maxWidth: Int, maxHeight: Int)
+    -> (bytes: Data, width: Int, height: Int)? {
+    guard mailbox.registeredID == textureId else { return nil }
+    hdrLock.lock()
+    let hdr = lastHdrImage
+    let frame = hdr ?? mailbox.snapshot()
+    hdrLock.unlock()
+    guard let frame else { return nil }
+
+    let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame)
+    guard w > 0, h > 0, let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    let scale = min(1, Double(maxWidth) / Double(w), Double(maxHeight) / Double(h))
+    let width = max(1, Int((Double(w) * scale).rounded()))
+    let height = max(1, Int((Double(h) * scale).rounded()))
+
+    var options: [CIImageOption: Any] = [:]
+    if hdr != nil {
+      guard let pq = CGColorSpace(name: CGColorSpace.itur_2100_PQ) else { return nil }
+      options = [.colorSpace: pq, .toneMapHDRtoSDR: true]
+    }
+    let image = CIImage(cvPixelBuffer: frame, options: options)
+    let transform = CGAffineTransform(scaleX: CGFloat(width) / CGFloat(w),
+                                      y: CGFloat(height) / CGFloat(h))
+    let scaled = image.transformed(by: transform, highQualityDownsample: true)
+      .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+    guard let bytes = Self.captureContext.jpegRepresentation(
+      of: scaled, colorSpace: sRGB, options: [quality: 0.9]
+    ), !bytes.isEmpty else { return nil }
+    return (bytes, width, height)
+  }
 }
 
 // Track the physical pad, not the on-screen pointer. AppKit may also deliver
@@ -1024,6 +1064,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private let textureRegistry: FlutterTextureRegistry
   private let texturesLock = NSLock()
   private var textures: [String: FarlinkVideoTexture] = [:]
+  private let captureQueue = DispatchQueue(label: "cn.farlink.video.capture", qos: .utility)
   private var sessionWindow: NSWindow?
   private static let confirmationID = NSUserInterfaceItemIdentifier("Farlink.DeviceConfirmation")
   private var controlMenus: SessionControlMenus?
@@ -1158,6 +1199,47 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     texturesLock.lock()
     defer { texturesLock.unlock() }
     return textures.values.first { $0.textureId == id }
+  }
+
+  private func videoTexture(remoteId: String, textureId: Int64) -> FarlinkVideoTexture? {
+    texturesLock.lock()
+    defer { texturesLock.unlock() }
+    guard let texture = textures[remoteId], texture.textureId == textureId else { return nil }
+    return texture
+  }
+
+  private func captureRemoteFrame(_ args: [String: Any], result: @escaping FlutterResult) {
+    func integer(_ key: String) -> Int? {
+      guard let value = args[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+            !CFNumberIsFloatType(value) else { return nil }
+      return Int(exactly: value)
+    }
+    guard let remoteId = args["remoteId"] as? String, !remoteId.isEmpty,
+          let id = integer("textureId"),
+          let maxWidth = integer("maxWidth"), maxWidth > 0,
+          let maxHeight = integer("maxHeight"), maxHeight > 0,
+          let texture = videoTexture(remoteId: remoteId, textureId: Int64(id)) else {
+      result(nil)
+      return
+    }
+
+    // Snapshot only when the worker is ready so queued requests don't pin decoder buffers.
+    let textureId = Int64(id)
+    captureQueue.async { [weak self, weak texture] in
+      let jpeg = autoreleasepool {
+        texture?.captureJPEG(textureId: textureId, maxWidth: maxWidth, maxHeight: maxHeight)
+      }
+      DispatchQueue.main.async { [weak self, weak texture] in
+        // A reconnect can reuse a numeric ID. Only reply for the original registration.
+        guard let texture, let jpeg,
+              self?.videoTexture(remoteId: remoteId, textureId: textureId) === texture else {
+          result(nil)
+          return
+        }
+        result(["bytes": FlutterStandardTypedData(bytes: jpeg.bytes),
+                "width": jpeg.width, "height": jpeg.height])
+      }
+    }
   }
 
   func createArgsCodec() -> (FlutterMessageCodec & NSObjectProtocol)? {
@@ -1299,6 +1381,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         return
       }
       result(videoTexture(tid)?.syncHdr(viewID: viewID) ?? -1)
+    case "captureRemoteFrame":
+      captureRemoteFrame(args, result: result)
     case "registerVideoTexture":
       guard let remoteId = args["remoteId"] as? String,
             let coreAddr = (args["coreHandleAddress"] as? NSNumber)?.int64Value,

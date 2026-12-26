@@ -6,6 +6,8 @@ import 'dart:ui' show PlatformDispatcher;
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 
+import 'mcp/agent_session.dart';
+
 class FarlinkNativeBridge {
   static const _channel = MethodChannel('cn.farlink.app/native');
   static int _nextShellToken = 0;
@@ -523,6 +525,25 @@ class FarlinkNativeBridge {
     } on PlatformException {
       return -1;
     }
+  }
+
+  static Future<AgentFrame?> captureRemoteFrame(
+    AgentBinding binding, int maxWidth, int maxHeight,
+  ) async {
+    if (!(Platform.isMacOS || Platform.isWindows)) return null;
+    final data = await _channel.invokeMapMethod<String, dynamic>(
+      'captureRemoteFrame',
+      {
+        'remoteId': binding.remote,
+        'textureId': binding.texture,
+        'maxWidth': maxWidth,
+        'maxHeight': maxHeight,
+      },
+    );
+    if (data case {'bytes': Uint8List jpeg, 'width': int w, 'height': int h}) {
+      return (width: w, height: h, bytes: jpeg);
+    }
+    return null;
   }
 
   static Future<int?> registerVideoTexture({

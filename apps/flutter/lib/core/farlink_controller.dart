@@ -15,6 +15,7 @@ import 'farlink_models.dart';
 import 'foreground_shortcuts.dart';
 import 'incoming_session.dart';
 import 'local_preferences.dart';
+import 'mcp/agent_session.dart';
 import 'session_displays.dart';
 import 'session_media.dart';
 import 'session_safety_capabilities.dart';
@@ -5744,6 +5745,55 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     _pullSnapshot(force: true);
     return result?['ok'] == true;
+  }
+
+  /// The raw core row and the registered texture must both belong to the
+  /// current window. UI preferences are never evidence of host permission.
+  AgentTarget? agentTarget() {
+    if (!mounted || state.mobileViewer || state.appLocked) return null;
+    final session = state.activeKeyboardSession;
+    final texture = state.activeTextureId;
+    final binding = session?.media.binding;
+    if (session == null || !session.isConnected || texture == null ||
+        binding == null || session.width < 1 || session.height < 1 ||
+        session.displays.busy || session.hostDisconnected) {
+      return null;
+    }
+    final access = sendSessionMediaRequest(session.remoteId, {
+      'op': 'check_agent_access',
+      'media_binding': binding,
+    });
+    if (access?['ok'] != true) return null;
+    final control = access?['control'] == true &&
+        !session.watchOnly && !session.viewOnlyLocked;
+    final alias = state.activeSession?.displayName ?? '';
+    return (
+      name: alias.trim().isEmpty ? session.remoteId : alias,
+      binding: (
+        remote: session.remoteId,
+        texture: texture,
+        media: binding,
+        displayBinding: session.displays.binding,
+        display: session.displays.received ?? session.selectedDisplay,
+        displayKey: session.displays.active?.key,
+      ),
+      width: session.width,
+      height: session.height,
+      mouse: control && access?['mouse'] == true,
+      keyboard: control && access?['keyboard'] == true,
+    );
+  }
+
+  bool sendAgentText(AgentBinding binding, String text) {
+    final target = agentTarget();
+    if (target == null || target.binding != binding || !target.keyboard) {
+      return false;
+    }
+    return sendSessionMediaRequest(binding.remote, {
+      'op': 'session_text',
+      'media_binding': binding.media,
+      'text': text,
+    })?['ok'] == true;
   }
 
   void sendText(String text) {
