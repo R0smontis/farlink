@@ -37,11 +37,11 @@ class _DevicePreferencesDialogState
   ];
 
   static const _qualities = [
-    (0, '原画'),
-    (1, '超清'),
-    (2, '高清'),
-    (3, '标清'),
     (4, '省流'),
+    (3, '标清'),
+    (2, '高清'),
+    (1, '超清'),
+    (0, '原画'),
   ];
 
   static const _fpsOptions = routeFrameRates;
@@ -236,7 +236,7 @@ class _DevicePreferencesDialogState
                           RouteQuality(preset, _quality.fps, hdr: _quality.hdr)),
                     ),
                   ),
-                  if (preset != 4) const SizedBox(width: 6),
+                  if (preset != _qualities.last.$1) const SizedBox(width: 6),
                 ],
               ],
             ),

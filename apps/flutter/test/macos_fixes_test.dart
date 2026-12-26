@@ -274,6 +274,16 @@ void main() {
 
     await tester.tap(find.text('中继'));
     await tester.pump();
+    const qualities = ['省流', '标清', '高清', '超清', '原画'];
+    final centers = [
+      for (final label in qualities) tester.getCenter(find.text(label)).dx,
+    ];
+    for (var i = 1; i < centers.length; i++) {
+      expect(centers[i], greaterThan(centers[i - 1]));
+      expect(centers[i] - centers[i - 1], closeTo(centers[1] - centers[0], 1));
+    }
+    await tester.tap(find.text('超清'));
+    await tester.pump();
     final hdrSwitch = find.byKey(const ValueKey('route-hdr'));
     await tester.ensureVisible(hdrSwitch);
     await tester.tap(hdrSwitch);
@@ -286,6 +296,8 @@ void main() {
     expect(ctrl.prefUpdates.single.deviceId, '300000003');
     expect(ctrl.prefUpdates.single.connectionMode, 'relay');
     expect(ctrl.deviceQuality(device, 'relay').fps, 120);
+    expect(ctrl.deviceQuality(device, 'relay').preset, 1);
+    expect(ctrl.deviceQuality(device, 'relay').bitrate, 30000000);
     expect(ctrl.deviceQuality(device, 'relay').hdr, isTrue);
     expect(ctrl.deviceQuality(device, 'lan').hdr, isNot(isTrue));
     expect(ctrl.deviceQuality(device, 'direct').hdr, isNot(isTrue));
