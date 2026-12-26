@@ -20,7 +20,7 @@
 ## 人工配对
 
 1. Node 只监听 `127.0.0.1` 随机 TCP 端口。macOS/Linux 请求目录为 `$HOME/.farlink/mcp`，Windows 为 `%LOCALAPPDATA%/Farlink/mcp`。POSIX 目录权限为 0700，文件为 0600。Windows 依赖用户私有 LocalAppData 的继承 ACL。Node 拒绝目录符号链接，使用同目录临时文件和硬链接原子发布，不覆盖已有文件。
-2. Flutter 只在用户点开已连接窗口的 MCP 配对界面时查找 `request-<id>.json`。忽略临时文件、链接、过期文件、版本或字段不符的文件。文件字段为 `{version:1,id,code,client,mode,port,expires,secret,proof}`。文件名和内容中的 `id` 一致，为 32 位小写十六进制。`code` 为保留前导零的 6 位十进制字符串。`client` 为清理过的客户端名，仅作显示。时间戳均为 UTC Unix 毫秒，请求有效 120 秒。`secret` 和 `proof` 为分别随机生成的 64 位小写十六进制字符串。禁止记录或展示文件内容、凭据、端口。配对码仅供人核对。
+2. Flutter 在已有的桌面远控窗口中每 1.25 秒查找 `request-<id>.json`。忽略临时文件、链接、过期文件、版本或字段不符的文件。文件字段为 `{version:1,id,code,client,mode,port,expires,secret,proof}`。文件名和内容中的 `id` 一致，为 32 位小写十六进制。`code` 为保留前导零的 6 位十进制字符串。`client` 为清理过的客户端名，仅作显示。时间戳均为 UTC Unix 毫秒，请求有效 120 秒。`secret` 和 `proof` 为分别随机生成的 64 位小写十六进制字符串。禁止记录或展示文件内容、凭据、端口。配对码仅供人核对。
 3. 用户核对窗口、配对码和模式并确认后，Flutter 只连接 `127.0.0.1:port`。使用原始 TCP，双向 UTF-8 单行 JSON 加 LF。首行在 3 秒内发完，最多 4096 字节。最多同时接收 8 个候选连接。首行字段为 `{version:1,id,secret,granted,device,expires}`。其中 `device` 是用户可见别名，授权截止时间须在未来 30 分钟内。权限从低到高依次为 `view`、`control`、`terminal`，允许降权。
 4. Node 仅接受首个有效握手，关闭监听和其他候选连接，删除配对文件，回复 `{ok:true,proof}`。Flutter 必须在连接前保存本次请求的 proof，校验回复成功且 proof 一致后才能处理工具。握手失败直接断开。禁止自动批准、重连、切换目标或扩大权限。
 
@@ -35,8 +35,10 @@
 {"id":2,"ok":false,"error":"paused"}
 ```
 
-成功回包的 `data` 是 JSON 对象。截图和操作成功时，另在顶层 `image` 传完整 JPEG 的标准 base64 字符串，不含 data URL 前缀或换行。示例省略图片。请为 MCP 外层封装留出字节空间。Node 把 `data` 序列化为 MCP text，图片原样放入 `image/jpeg` 内容项。窗口应在每次截图、动作或终端成功后返回新的 `data.frame_id`。Node 收到后拒绝旧帧。Flutter 对目标窗口、暂停、帧有效性、坐标边界、授权、重复操作和终端焦点作最终校验。回复错误仅传短代码，避免包含命令、异常详情或配对信息。
+成功回包的 `data` 是 JSON 对象。截图和操作成功时，另在顶层 `image` 传完整 JPEG 的标准 base64 字符串，不含 data URL 前缀或换行。示例省略图片。请为 MCP 外层封装留出字节空间。Node 把 `data` 序列化为 MCP text，图片原样放入 `image/jpeg` 内容项。窗口应在每次截图、动作或终端成功后返回新的 `data.frame_id`。Node 收到后拒绝旧帧。Flutter 对目标窗口、暂停、帧有效性、坐标边界、授权和重复操作作最终校验。远端应用的焦点由用户在逐条确认命令时检查。回复错误仅传短代码，避免包含命令、异常详情或配对信息。
 
 并发调用立即返回 `busy`。终端超时 70 秒，其他远端调用 15 秒。无队列、无自动重试。取消等待状态只结束该次等待。取消已发出的操作、超时、连接异常、授权到期、释放或 stdio EOF 均关闭连接，须重新配对。Flutter 应在断线时关闭确认框，丢弃未执行的操作，并在真正发送输入前再次核验原授权仍有效。断线无法撤回已执行的输入。
 
 从仓库根目录运行 `node --test apps/mcp/server.test.mjs`。测试为每个子进程设置独立临时用户目录，仅使用本机模拟 socket。超时测试只在测试子进程内缩短对应计时器。
+
+在 `apps/flutter` 目录运行 `flutter test test/mcp_agent_session_test.dart test/mcp_desktop_action_test.dart`。安装 Node.js 22 或更高版本后会运行真实 stdio 到 Dart 的配对、暂停、降权、撤销和终端确认测试。测试不连接真实设备。
