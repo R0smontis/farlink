@@ -201,6 +201,50 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('Mac file window dedicates three rows to tasks and all extra height to browsing',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(976, 638);
+    addTearDown(tester.view.reset);
+    final client = _FileClient()..tasks = [
+      for (var id = 1; id <= 7; id++)
+        FarlinkFileTransferTask(id: id, name: 'task-$id', size: 100,
+            transferred: 17, rateBps: 0, receiving: false, status: 'sending'),
+    ];
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: FileTransferDialog(
+        client: client, peerName: '983', standaloneWindow: true,
+      ),
+    ));
+    await _open(tester, client);
+    Finder listOf(String text) => find.ancestor(
+      of: find.text(text), matching: find.byType(ListView),
+    ).first;
+    final queue = listOf('task-1');
+    final local = listOf('local.txt');
+    final remote = listOf('remote.txt');
+    final viewport = tester.getRect(queue);
+    expect(viewport.height, 122);
+    expect(tester.getRect(local).height, greaterThan(210));
+    expect(tester.getRect(remote), isNot(tester.getRect(local)));
+    expect(tester.getRect(remote).height, tester.getRect(local).height);
+    final firstHeight = tester.getRect(local).height;
+    expect(tester.getCenter(find.text('task-3')).dy, closeTo(viewport.bottom - 20, 1));
+    expect(find.text('task-3').hitTestable(), findsOneWidget);
+    expect(find.text('task-4').hitTestable(), findsNothing);
+    tester.view.physicalSize = const Size(976, 938);
+    await tester.pump();
+    expect(tester.getRect(queue).height, viewport.height);
+    expect(tester.getRect(local).height, firstHeight + 300);
+    expect(tester.getRect(remote).height, firstHeight + 300);
+    await tester.drag(queue, const Offset(0, -260));
+    await tester.pumpAndSettle();
+    expect(find.text('task-7').hitTestable(), findsOneWidget);
+    expect(find.text('local.txt').hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
   testWidgets('Mac window can resume and pause independent subsets of a mixed queue', (tester) async {
     tester.view.physicalSize = const Size(960, 680);
     tester.view.devicePixelRatio = 1;
@@ -259,7 +303,7 @@ void main() {
     expect(find.text('remote.txt'), findsOneWidget);
     expect(find.text('发送 (1)'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
-  });
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
 
   testWidgets('Path edits own paste and select all on both desktop keyboards', (tester) async {
     final client = _FileClient();

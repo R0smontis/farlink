@@ -77,6 +77,44 @@ void main() {
     ...desktop.values,
     TargetPlatform.android,
   });
+  testWidgets(
+    'The Mac transfer title never covers tools on resize or with a long device name',
+    (tester) async {
+      const name = '长设备名称 — Office Workstation in Studio 2 / 2026';
+      await _pump(
+        tester,
+        Brightness.light,
+        const Size(1040, 680),
+        FileTransferDialog(
+          client: _Files(),
+          standaloneWindow: true,
+          peerName: name,
+          defaultQuickDir: '/Users/Demo/Downloads/默认快捷目录名称较长的场景',
+        ),
+      );
+      for (final size in const [
+        Size(1040, 680),
+        Size(820, 600),
+        Size(732, 468),
+        Size(731, 840),
+        Size(480, 320),
+      ]) {
+        tester.view.physicalSize = size;
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$size');
+        final title = find.text('文件传输 · $name');
+        final bounds = tester.getRect(title);
+        expect(bounds.left, greaterThanOrEqualTo(75));
+        expect(tester.widget<Text>(title).overflow, TextOverflow.ellipsis);
+        expect(tester.getRect(find.text('列表')).overlaps(bounds), isFalse);
+        expect(find.text('网格').hitTestable(), findsOneWidget);
+        expect(find.text('记住传输路径').hitTestable(), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
+
   for (final brightness in Brightness.values) {
     final dark = brightness == Brightness.dark;
     final tokens = FarlinkTokens.forPalette(
@@ -85,7 +123,7 @@ void main() {
     );
 
     testWidgets(
-      'Standalone transfer toolbar has no duplicate title ($brightness)',
+      'Only Mac puts the file window title beside the toolbar ($brightness)',
       (tester) async {
         final mac = defaultTargetPlatform == TargetPlatform.macOS;
         String? mode;
@@ -103,7 +141,19 @@ void main() {
             onRememberPathsChanged: (value) => remember = value,
           ),
         );
-        expect(find.textContaining('文件传输'), findsNothing);
+        final title = find.text('文件传输 · Peer');
+        expect(title, mac ? findsOneWidget : findsNothing);
+        if (mac) {
+          expect(tester.getRect(title).left, greaterThan(75));
+          expect(
+            tester.getRect(title).right,
+            lessThan(tester.getRect(find.text('列表')).left),
+          );
+          expect(
+            tester.getCenter(title).dy,
+            closeTo(tester.getCenter(find.text('列表')).dy, 1),
+          );
+        }
         final quickDir = find.ancestor(
           of: find.text('设置默认快捷目录'),
           matching: find.byType(ShadButton),
@@ -125,7 +175,7 @@ void main() {
 
         tester.view.physicalSize = const Size(464, 278);
         await tester.pump();
-        expect(find.textContaining('文件传输'), findsNothing);
+        expect(title, mac ? findsOneWidget : findsNothing);
         await tester.tap(find.text('网格'));
         await tester.tap(find.text('记住传输路径'));
         await tester.pump();

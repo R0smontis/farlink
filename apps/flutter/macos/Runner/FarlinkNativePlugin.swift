@@ -305,12 +305,10 @@ private final class FullscreenNotchBarPanel: NSPanel {
   }
 }
 
-/// Session window subclass that remains key/main while borderless (for true
-/// notch-spanning fullscreen on MacBook Pro) and routes green-button
-/// toggleFullScreen through the plugin's fullscreen handler.
-final class FarlinkSessionWindow: NSWindow {
-  var onToggleFullScreenOverride: (() -> Bool)?
-  private var dragPress: NSEvent?
+/// The Flutter title row recognizes a drag after the original mouse-down.
+/// Retain the event separately for each window.
+class FarlinkAuxiliaryWindow: NSWindow {
+  private(set) var dragPress: NSEvent?
 
   override func sendEvent(_ event: NSEvent) {
     switch event.type {
@@ -327,7 +325,66 @@ final class FarlinkSessionWindow: NSWindow {
     dragPress = nil
     performDrag(with: press)
   }
+}
 
+/// The transparent AppKit title strip can still intercept mouse presses
+/// over Flutter. Limit its hit area to the traffic lights. AppKit lays it out
+/// again on activation, live resize and when the sharing indicator changes.
+private final class FarlinkFileWindow: FarlinkAuxiliaryWindow {
+  private static let headerHeight: CGFloat = 52
+  private var completedDrag: NSRect?
+
+  override func sendEvent(_ event: NSEvent) {
+    // A quick drag can end before the Flutter pan recognizer calls back.
+    // Retain the final displacement until the next press. Only a recognized
+    // drag of the title (never a button, file or selection) can apply it.
+    if event.type == .leftMouseDown {
+      completedDrag = nil
+    } else if event.type == .leftMouseUp, let press = dragPress,
+              press.locationInWindow.y >= frame.height - Self.headerHeight {
+      completedDrag = frame.offsetBy(
+        dx: event.locationInWindow.x - press.locationInWindow.x,
+        dy: event.locationInWindow.y - press.locationInWindow.y
+      )
+    }
+    super.sendEvent(event)
+  }
+
+  override func beginTitleDrag() {
+    guard !styleMask.contains(.fullScreen) else { return }
+    if let target = completedDrag {
+      completedDrag = nil
+      setFrameOrigin(constrainFrameRect(target, to: screen).origin)
+    } else {
+      super.beginTitleDrag()
+    }
+  }
+
+  override func update() {
+    super.update()
+    alignTrafficLights()
+  }
+
+  func alignTrafficLights() {
+    guard !styleMask.contains(.fullScreen), let content = contentView,
+          let close = standardWindowButton(.closeButton),
+          let zoom = standardWindowButton(.zoomButton),
+          let strip = close.superview?.superview, let parent = strip.superview,
+          strip !== content, !content.isDescendant(of: strip),
+          zoom.isDescendant(of: strip), strip.bounds.height <= Self.headerHeight else { return }
+    let center = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+    let dy = content.convert(content.bounds, to: nil).maxY - Self.headerHeight / 2 - center.y
+    guard abs(dy) < Self.headerHeight / 2 else { return }
+    var target = strip.frame
+    target.size.width = zoom.convert(zoom.bounds, to: strip).maxX + 8
+    target.origin.y += parent.isFlipped ? -dy : dy
+    if target != strip.frame { strip.frame = target }
+  }
+}
+
+/// Only control sessions may switch to borderless notch-spanning fullscreen.
+final class FarlinkSessionWindow: FarlinkAuxiliaryWindow {
+  var onToggleFullScreenOverride: (() -> Bool)?
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
 
@@ -976,7 +1033,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private var resizeChrome: CGFloat = 0
   private var lockWindowAspect = false
   private var sessionViewController: FlutterViewController?
-  private var fileTransferWindow: NSWindow?
+  private var fileTransferWindow: FarlinkAuxiliaryWindow?
   private var sessionDrag: (core: UnsafeMutableRawPointer, invoke: FarlinkShellDragViewC)?
   private var savedNormalFrame: NSRect?
   private var savedMinSize: NSSize?
@@ -1412,6 +1469,14 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
 
     case "focusFileTransferWindow":
       if let win = fileTransferWindow { focusWindow(win) }
+      result(nil)
+
+    case "startFileTransferWindowDrag":
+      fileTransferWindow?.beginTitleDrag()
+      result(nil)
+
+    case "zoomFileTransferWindow":
+      fileTransferWindow?.performZoom(nil)
       result(nil)
 
     case "closeSessionWindow":
@@ -2138,7 +2203,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
 
   private func makeAuxiliaryWindow(
     title: String, width: Double, height: Double, origin: NSPoint?, forSession: Bool
-  ) -> (NSWindow, FlutterViewController)? {
+  ) -> (FarlinkAuxiliaryWindow, FlutterViewController)? {
     guard width.isFinite, height.isFinite, let engine = self.engine
       ?? mainViewController?.engine
       ?? (window?.contentViewController as? FlutterViewController)?.engine else {
@@ -2166,26 +2231,22 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       x: max(visible.minX, min(x, visible.maxX - targetW)),
       y: max(visible.minY, min(y, visible.maxY - targetH)), width: targetW, height: targetH
     )
-    var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-    if forSession { style.insert(.fullSizeContentView) }
-    let win: NSWindow
-    if forSession {
-      let sw = FarlinkSessionWindow(
-        contentRect: initialRect, styleMask: style, backing: .buffered, defer: false
-      )
-      win = sw
-    } else {
-      win = NSWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
-    }
+    let style: NSWindow.StyleMask = [
+      .titled, .closable, .miniaturizable, .resizable, .fullSizeContentView
+    ]
+    let win: FarlinkAuxiliaryWindow = forSession
+      ? FarlinkSessionWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
+      : FarlinkFileWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
     win.tabbingMode = .disallowed
     win.title = title
     win.acceptsMouseMovedEvents = true
-    if forSession {
-      win.titlebarAppearsTransparent = true
-      win.titleVisibility = .hidden
-      win.toolbar = nil
-    }
+    // AppKit owns the traffic lights and the Window menu title. The visible
+    // title and tools share the first row of the full-size Flutter content.
+    win.titlebarAppearsTransparent = true
+    win.titleVisibility = .hidden
+    win.toolbar = nil
+    if !forSession { win.titlebarSeparatorStyle = .none }
     win.isMovableByWindowBackground = false
     win.backgroundColor = darkBg
     win.minSize = NSSize(width: 480, height: 320)
@@ -2232,6 +2293,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     ) else { return nil }
     fileTransferWindow = win
     focusWindow(win)
+    (win as? FarlinkFileWindow)?.alignTrafficLights()
     return vc.viewIdentifier
   }
 

@@ -664,6 +664,17 @@ class FarlinkNativeBridge {
     }
   }
 
+  static Future<void> fileTransferTitleGesture({bool zoom = false}) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>(
+        zoom ? 'zoomFileTransferWindow' : 'startFileTransferWindowDrag',
+      );
+    } on MissingPluginException {
+      // Older runners still show their own title bar.
+    }
+  }
+
   static Future<void> closeFileTransferWindow() async {
     if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {

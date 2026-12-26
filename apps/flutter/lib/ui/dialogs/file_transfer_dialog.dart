@@ -17,6 +17,7 @@ import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/mobile_page_route.dart';
+import 'macos_transfer_window.dart';
 
 part 'mobile_file_transfer.dart';
 
@@ -154,7 +155,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
     final tokens = FarlinkTokens.of(context);
     final remoteId = state.fileTransferRemoteId;
     if (remoteId == null || remoteId.isEmpty) {
-      return ColoredBox(
+      final empty = ColoredBox(
         color: tokens.workspaceBg,
         child: Center(
           child: Text(
@@ -163,6 +164,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
           ),
         ),
       );
+      return _finderStyle ? MacTransferWindow(peerName: '', child: empty) : empty;
     }
     RemoteSessionState? session;
     for (final s in state.snapshot.sessions) {
@@ -179,7 +181,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
     final client = ctrl.fileTransferClient(remoteId);
     if (client == null || session == null || !session.isConnected) {
       final failed = session?.isFailed == true;
-      return ColoredBox(
+      final status = ColoredBox(
         color: tokens.workspaceBg,
         child: Center(
           child: Column(
@@ -216,6 +218,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
           ),
         ),
       );
+      return _finderStyle ? MacTransferWindow(peerName: peerName, child: status) : status;
     }
 
     final localName = ctrl.localHostName.trim();
@@ -1278,7 +1281,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       // Opening was already requested by the user. An admission failure is
       // not a consent prompt, and local consent cannot grant remote access.
       final message = _error;
-      return Center(
+      final status = Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1307,14 +1310,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ],
         ),
       );
+      return _macWindow ? MacTransferWindow(peerName: widget.peerName, child: status) : status;
     }
 
     final size = MediaQuery.sizeOf(context);
     final compact = size.width < 780;
     final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
-    final wideMac = _macWindow && size.width >= 820 && textScale <= 1.3;
-    // Keep the larger file area when panes stack or the toolbar needs more lines.
-    final tallMac = wideMac && size.height >= 600;
+    final inlineTools = _macWindow && size.width >= MacTransferWindow.inlineWidth;
     final contentHeight = compact || textScale > 1.3
         ? math.max(compact ? 820.0 : 620.0, 660.0 * textScale)
         : math.max(420.0, math.min(680.0, size.height - 140.0));
@@ -1328,20 +1330,21 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         style: TextStyle(fontSize: 12, color: _error != null ? tokens.danger : tokens.textSecondary),
       )),
     );
-    final queue = ValueListenableBuilder<int>(
+    Widget queue({bool threeRows = false}) => ValueListenableBuilder<int>(
       valueListenable: _queueRevision,
-      builder: (_, _, _) => _buildTransferList(tokens),
+      builder: (_, _, _) => _buildTransferList(tokens, threeRows: threeRows),
     );
     final workspace = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // The Mac file window already has a native title and traffic lights.
-        _buildToolbarStrip(tokens),
-        const SizedBox(height: 8),
+        if (!inlineTools) ...[
+          _buildToolbarStrip(tokens),
+          const SizedBox(height: 8),
+        ],
         _buildTopHeaderRow(tokens, localTitle),
         const SizedBox(height: 10),
         Expanded(
-          flex: tallMac ? 9 : 3,
+          flex: 3,
           child: LayoutBuilder(
             builder: (context, constraints) {
               final panes = [
@@ -1369,21 +1372,21 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         ),
         if (feedback != null) feedback,
         const SizedBox(height: 10),
-        Expanded(flex: tallMac ? 11 : 2, child: queue),
+        if (_macWindow) queue(threeRows: true) else Expanded(flex: 2, child: queue()),
       ],
     );
 
     if (widget.standaloneWindow) {
-      return ColoredBox(
-        color: !_macWindow ? tokens.workspaceBg
-            : ShadTheme.of(context).brightness == Brightness.dark
-                ? tokens.sidebarBg : const Color(0xFFEDEDED),
-        child: LayoutBuilder(builder: (context, bounds) {
-          final narrow = bounds.maxWidth < 732;
-          final short = bounds.maxHeight < (narrow ? 784 : 462);
+      final body = LayoutBuilder(
+        builder: (context, bounds) {
+          final narrow = bounds.maxWidth < MacTransferWindow.inlineWidth;
+          // With the tools in the window header, this height is measured
+          // below them. The other layouts still need 48 pt for their strip.
+          final minWorkspaceHeight = narrow ? 784 : inlineTools ? 414 : 462;
+          final short = bounds.maxHeight < minWorkspaceHeight;
           if (!short) {
             return Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+              padding: EdgeInsets.fromLTRB(16, inlineTools ? 0 : 12, 16, 14),
               child: workspace,
             );
           }
@@ -1393,7 +1396,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           final files = _compactSection != 2;
           final content = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _buildTopHeaderRow(tokens, localTitle, tabbed: true),
-            if (files) ...[
+            if (files && !inlineTools) ...[
               const SizedBox(height: 6),
               SingleChildScrollView(scrollDirection: Axis.horizontal, child: _buildToolbarStrip(tokens)),
             ],
@@ -1401,7 +1404,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             const SizedBox(height: 6),
             Expanded(child: files
                 ? _pane(isLocal ? _local : _remote, local: isLocal, tokens: tokens)
-                : queue),
+                : queue()),
           ]);
           final minHeight = (files ? 246.0 : 202.0) * math.max(1.0, textScale);
           const inset = EdgeInsets.all(8);
@@ -1410,8 +1413,15 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             child: bounds.maxHeight >= minHeight + inset.vertical ? content :
                 SingleChildScrollView(child: SizedBox(height: minHeight, child: content)),
           );
-        }),
+        },
       );
+      return _macWindow
+          ? MacTransferWindow(
+              peerName: widget.peerName,
+              tools: inlineTools ? _buildToolbarStrip(tokens) : null,
+              child: body,
+            )
+          : ColoredBox(color: tokens.workspaceBg, child: body);
     }
 
     return ShadDialog(
@@ -2693,7 +2703,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     );
   }
 
-  Widget _buildTransferList(FarlinkTokens tokens) {
+  Widget _buildTransferList(FarlinkTokens tokens, {required bool threeRows}) {
+    const rowHeight = 40.0;
+    const divider = 1.0;
+    // Let the toolbar and column headings take their natural height. Cap only
+    // the scroll viewport in the shared Mac browser, not the task-only tab.
+    Widget viewport({required Widget child}) => threeRows
+        ? SizedBox(height: 3 * rowHeight + 2 * divider, child: child)
+        : Expanded(child: child);
     final dismissed = _dismissedIds;
     final tasks = (_snapshot?.tasks ?? const <FarlinkFileTransferTask>[])
         .where((t) => !dismissed.contains(t.id)).toList();
@@ -2798,15 +2815,16 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
               ]),
             ),
             Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
-            Expanded(
+            viewport(
               child: tasks.isEmpty
                   ? Center(child: Text(_operationPending ? '等待对方准备文件…' : '暂无传输任务',
                       style: TextStyle(fontSize: 12.5, color: tokens.textMuted)))
                   : ListView.separated(
                       controller: _taskScroll,
+                      padding: threeRows ? EdgeInsets.zero : null,
                       itemCount: tasks.length,
                       findItemIndexCallback: (key) => key is ValueKey<int> ? indexById[key.value] : null,
-                      separatorBuilder: (_, _) => Container(height: 1, color: tokens.separator),
+                      separatorBuilder: (_, _) => Container(height: divider, color: tokens.separator),
                       itemBuilder: (context, index) {
                         final task = tasks[index];
                         final selected = _selectedTasks.contains(task.id);
@@ -2824,7 +2842,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                           behavior: HitTestBehavior.opaque,
                           onTap: () => _tapTask(tasks, index),
                           child: Container(
-                            height: 40,
+                            height: rowHeight,
                             color: selected ? tokens.brandBlue.withValues(alpha: .12) : null,
                             padding: const EdgeInsets.symmetric(horizontal: 10),
                             child: Row(children: [
