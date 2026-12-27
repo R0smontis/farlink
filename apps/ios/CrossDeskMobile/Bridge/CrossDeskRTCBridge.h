@@ -34,6 +34,10 @@ typedef NS_ENUM(NSInteger, CrossDeskPointerAction) {
   CrossDeskPointerActionRightUp,
   CrossDeskPointerActionMiddleDown,
   CrossDeskPointerActionMiddleUp,
+  CrossDeskPointerActionBackDown = 10,
+  CrossDeskPointerActionBackUp,
+  CrossDeskPointerActionForwardDown,
+  CrossDeskPointerActionForwardUp,
 };
 
 typedef NS_ENUM(NSInteger, CrossDeskVideoAdaptationPolicy) {

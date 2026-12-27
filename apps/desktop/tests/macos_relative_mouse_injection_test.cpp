@@ -206,10 +206,16 @@ int main() {
   // Dragged event type mapping: dragging with a button held must emit the
   // dragged types games read, plain moves must not.
   {
-    const auto plain = crossdesk::RelativeMoveEventType(crossdesk::RelativeDragState::none);
-    const auto left = crossdesk::RelativeMoveEventType(crossdesk::RelativeDragState::left);
-    const auto right = crossdesk::RelativeMoveEventType(crossdesk::RelativeDragState::right);
-    const auto other = crossdesk::RelativeMoveEventType(crossdesk::RelativeDragState::other);
+    const auto plain = crossdesk::RelativeMoveEventType(0);
+    const auto left = crossdesk::RelativeMoveEventType(1);
+    const auto right = crossdesk::RelativeMoveEventType(2);
+    const auto other = crossdesk::RelativeMoveEventType(4);
+    const auto back = crossdesk::RelativeMoveEventType(8);
+    const auto forward = crossdesk::RelativeMoveEventType(16);
+    ok &= Expect(back.event_type == 27 && back.mouse_button == 3 &&
+                     forward.event_type == 27 && forward.mouse_button == 4 &&
+                     crossdesk::RelativeMoveEventType(17).mouse_button == 0,
+                 "side drags retain their button number and left drag priority");
     ok &= Expect(plain.event_type == 5 && left.event_type == 6 &&
                      right.event_type == 7 && other.event_type == 27 &&
                      left.mouse_button == 0 && right.mouse_button == 1 &&

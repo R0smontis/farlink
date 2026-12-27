@@ -26,7 +26,7 @@ int? remoteKeyCode(PhysicalKeyboardKey key, {
     0x27 => 0x30,
     0x28 || 0x58 => 0x0d,
     0x29 => 0x1b,
-    0x2a => 0x08,
+    0x2a || 0xbb => 0x08, // Backspace / keypad backspace
     0x2b => 0x09,
     0x2c => 0x20,
     0x2d => 0xbd,
@@ -63,6 +63,19 @@ int? remoteKeyCode(PhysicalKeyboardKey key, {
     0x63 => 0x6e,
     0x64 => 0xe2,
     0x65 => 0x5d,
+    0x67 => 0x92, // Keypad =
+    0x75 => 0x2f, // Help
+    0x77 => 0x29, // Select
+    0x7f => 0xad, // Mute
+    0x80 => 0xaf, // Volume up
+    0x81 => 0xae, // Volume down
+    0x85 => 0x6c, // Keypad separator
+    0x88 || 0x90 => 0x15, // Kana / Hangul
+    0x8a => 0x1c, // Convert
+    0x8b => 0x1d, // NonConvert
+    0x91 => 0x19, // Hanja
+    0x9b => 0x03, // Cancel
+    0xd8 => 0x0c, // Keypad Clear
     0xe0 => swapCtrlCommand ? 0x5b : 0xa2,
     0xe1 => 0xa0,
     0xe2 => 0xa4,
@@ -71,6 +84,29 @@ int? remoteKeyCode(PhysicalKeyboardKey key, {
     0xe5 => 0xa1,
     0xe6 => 0xa5,
     0xe7 => swapCtrlCommand ? 0xa3 : 0x5c,
-    _ => null,
+    // Consumer controls use a separate HID page.
+    _ => switch (key) {
+      // Some keyboards report volume on the consumer page instead of 0x07.
+      PhysicalKeyboardKey(usbHidUsage: 0x000c00e2) => 0xad,
+      PhysicalKeyboardKey(usbHidUsage: 0x000c00ea) => 0xae,
+      PhysicalKeyboardKey(usbHidUsage: 0x000c00e9) => 0xaf,
+      PhysicalKeyboardKey.browserBack => 0xa6,
+      PhysicalKeyboardKey.browserForward => 0xa7,
+      PhysicalKeyboardKey.browserRefresh => 0xa8,
+      PhysicalKeyboardKey.browserStop => 0xa9,
+      PhysicalKeyboardKey.browserSearch => 0xaa,
+      PhysicalKeyboardKey.browserFavorites => 0xab,
+      PhysicalKeyboardKey.browserHome => 0xac,
+      PhysicalKeyboardKey.mediaTrackNext => 0xb0,
+      PhysicalKeyboardKey.mediaTrackPrevious => 0xb1,
+      PhysicalKeyboardKey.mediaStop => 0xb2,
+      PhysicalKeyboardKey.mediaPlayPause => 0xb3,
+      PhysicalKeyboardKey.launchMail => 0xb4,
+      PhysicalKeyboardKey.mediaSelect => 0xb5,
+      PhysicalKeyboardKey.launchApp1 => 0xb6,
+      PhysicalKeyboardKey.launchApp2 => 0xb7,
+      PhysicalKeyboardKey.print => 0x2a,
+      _ => null,
+    },
   };
 }

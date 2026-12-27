@@ -5,6 +5,7 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/foreground_shortcuts.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
+import 'package:farlink_app/ui/session/remote_key_code.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -120,6 +121,112 @@ Future<void> _chord(WidgetTester tester, LogicalKeyboardKey modifier, LogicalKey
 
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
+
+  test('function keys and consumer HID codes keep their own usage page', () {
+    for (var n = 0; n < 12; n++) {
+      expect(remoteKeyCode(PhysicalKeyboardKey(0x00070068 + n)), 0x7c + n);
+    }
+    expect(remoteKeyCode(const PhysicalKeyboardKey(0x000c00e2)), 0xad);
+    expect(remoteKeyCode(const PhysicalKeyboardKey(0x000c00ea)), 0xae);
+    expect(remoteKeyCode(const PhysicalKeyboardKey(0x000c00e9)), 0xaf);
+    expect(remoteKeyCode(PhysicalKeyboardKey.altLeft), 0xa4);
+    expect(remoteKeyCode(PhysicalKeyboardKey.numpadBackspace), 0x08);
+    expect(remoteKeyCode(PhysicalKeyboardKey.numpadClear), 0x0c);
+    expect(remoteKeyCode(const PhysicalKeyboardKey(0x000d00e2)), isNull);
+    expect(remoteKeyCode(PhysicalKeyboardKey.power), isNull);
+  });
+
+  testWidgets('Windows sends both edges through the keyboard event pipeline',
+      variant: const TargetPlatformVariant({TargetPlatform.windows}), (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    for (final (key, physical, code) in const [
+      (LogicalKeyboardKey.browserBack, PhysicalKeyboardKey.browserBack, 0xa6),
+      (LogicalKeyboardKey.mediaPlayPause, PhysicalKeyboardKey.mediaPlayPause, 0xb3),
+      (LogicalKeyboardKey.launchMail, PhysicalKeyboardKey.launchMail, 0xb4),
+      (LogicalKeyboardKey.audioVolumeMute, PhysicalKeyboardKey.audioVolumeMute, 0xad),
+      (LogicalKeyboardKey.numpadComma, PhysicalKeyboardKey.numpadComma, 0x6c),
+      (LogicalKeyboardKey.help, PhysicalKeyboardKey.help, 0x2f),
+    ]) {
+      await tester.sendKeyEvent(key, physicalKey: physical);
+      expect(ctrl.wire, [(_peer, code, true), (_peer, code, false)]);
+      ctrl.wire.clear();
+    }
+  });
+
+  testWidgets('extended keys preserve both edges at the viewport',
+      variant: const TargetPlatformVariant({TargetPlatform.windows}), (tester) async {
+    final ctrl = _KeyboardController();
+    final focus = await _mount(tester, ctrl);
+    // Flutter's raw Windows test simulator lacks some media and IME keys.
+    // Exercise the actual focused handler with their physical HID codes.
+    for (final (key, physical, code) in const [
+      (LogicalKeyboardKey.browserBack, PhysicalKeyboardKey.browserBack, 0xa6),
+      (LogicalKeyboardKey.browserForward, PhysicalKeyboardKey.browserForward, 0xa7),
+      (LogicalKeyboardKey.browserRefresh, PhysicalKeyboardKey.browserRefresh, 0xa8),
+      (LogicalKeyboardKey.browserStop, PhysicalKeyboardKey.browserStop, 0xa9),
+      (LogicalKeyboardKey.browserSearch, PhysicalKeyboardKey.browserSearch, 0xaa),
+      (LogicalKeyboardKey.browserFavorites, PhysicalKeyboardKey.browserFavorites, 0xab),
+      (LogicalKeyboardKey.browserHome, PhysicalKeyboardKey.browserHome, 0xac),
+      (LogicalKeyboardKey.audioVolumeMute, PhysicalKeyboardKey.audioVolumeMute, 0xad),
+      (LogicalKeyboardKey.audioVolumeDown, PhysicalKeyboardKey.audioVolumeDown, 0xae),
+      (LogicalKeyboardKey.audioVolumeUp, PhysicalKeyboardKey.audioVolumeUp, 0xaf),
+      (LogicalKeyboardKey.mediaTrackNext, PhysicalKeyboardKey.mediaTrackNext, 0xb0),
+      (LogicalKeyboardKey.mediaTrackPrevious, PhysicalKeyboardKey.mediaTrackPrevious, 0xb1),
+      (LogicalKeyboardKey.mediaStop, PhysicalKeyboardKey.mediaStop, 0xb2),
+      (LogicalKeyboardKey.mediaPlayPause, PhysicalKeyboardKey.mediaPlayPause, 0xb3),
+      (LogicalKeyboardKey.launchMail, PhysicalKeyboardKey.launchMail, 0xb4),
+      (LogicalKeyboardKey.launchMediaPlayer, PhysicalKeyboardKey.mediaSelect, 0xb5),
+      (LogicalKeyboardKey.launchApplication1, PhysicalKeyboardKey.launchApp1, 0xb6),
+      (LogicalKeyboardKey.launchApplication2, PhysicalKeyboardKey.launchApp2, 0xb7),
+      (LogicalKeyboardKey.f13, PhysicalKeyboardKey.f13, 0x7c),
+      (LogicalKeyboardKey.f24, PhysicalKeyboardKey.f24, 0x87),
+      (LogicalKeyboardKey.contextMenu, PhysicalKeyboardKey.contextMenu, 0x5d),
+      (LogicalKeyboardKey.numpadEqual, PhysicalKeyboardKey.numpadEqual, 0x92),
+      (LogicalKeyboardKey.numpadComma, PhysicalKeyboardKey.numpadComma, 0x6c),
+      (LogicalKeyboardKey.help, PhysicalKeyboardKey.help, 0x2f),
+      (LogicalKeyboardKey.convert, PhysicalKeyboardKey.convert, 0x1c),
+      (LogicalKeyboardKey.nonConvert, PhysicalKeyboardKey.nonConvert, 0x1d),
+      (LogicalKeyboardKey.lang1, PhysicalKeyboardKey.lang1, 0x15),
+      (LogicalKeyboardKey.lang2, PhysicalKeyboardKey.lang2, 0x19),
+    ]) {
+      focus.onKeyEvent!(focus, KeyDownEvent(
+        physicalKey: physical, logicalKey: key, timeStamp: Duration.zero,
+      ));
+      focus.onKeyEvent!(focus, KeyUpEvent(
+        physicalKey: physical, logicalKey: key, timeStamp: const Duration(milliseconds: 1),
+      ));
+      expect(ctrl.wire, [(_peer, code, true), (_peer, code, false)]);
+      ctrl.wire.clear();
+    }
+  });
+
+  testWidgets('intercepted media repeats and forced releases stay on the original peer',
+      variant: const TargetPlatformVariant({TargetPlatform.windows}), (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    const channel = MethodChannel('cn.farlink.app/native');
+    Future<void> edge(int vk, bool down, {bool forced = false}) async {
+      final message = channel.codec.encodeMethodCall(MethodCall('onInterceptedKey', {
+        'vk': vk, 'down': down, 'forced': forced,
+      }));
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name, message, (_) {},
+      );
+    }
+    await edge(0xaf, true);
+    await edge(0xaf, true);
+    await edge(0xaf, false, forced: true);
+    await edge(0xaf, false);
+    await edge(0xb3, true);
+    ctrl.show(id: 'other-peer');
+    await tester.pump();
+    await edge(0xb3, false);
+    expect(ctrl.wire, [
+      (_peer, 0xaf, true), (_peer, 0xaf, true), (_peer, 0xaf, false),
+      (_peer, 0xb3, true), (_peer, 0xb3, false),
+    ]);
+  });
 
   testWidgets('Option+Tab is sent as ordered Windows Alt and Tab edges', variant: mac, (tester) async {
     final ctrl = _KeyboardController();

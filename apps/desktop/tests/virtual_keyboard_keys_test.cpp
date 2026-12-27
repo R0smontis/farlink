@@ -46,6 +46,12 @@ int main() {
         "Pause, Print Screen and Num Lock have irregular scan codes");
   check(UsageFromKey(0xad, 0, false, us) == 0 && UsageFromKey(0xe8, 0, false, us) == 0,
         "media keys and unassigned keys are not on the keyboard page");
+  for (int vk = 0x7c; vk <= 0x87; ++vk)
+    check(UsageFromKey(vk, 0, false, us) == 0x68 + vk - 0x7c,
+          "F13-F24 must reach the virtual keyboard without a layout mapping");
+  for (int vk = 0xa6; vk <= 0xb7; ++vk)
+    check(UsageFromKey(vk, 0, false, us) == 0,
+          "browser, volume, media and launch keys must fall back to the VK route");
   check(UsageFromKey(0, 0xe035, false, us) == 0x54 &&
         UsageFromKey(0, 0x35, false, us) == 0x38 &&
         UsageFromKey(0, 0xe11d, false, us) == 0,

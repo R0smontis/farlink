@@ -231,7 +231,8 @@ inline constexpr uint16_t kButtonEpochShift = 1u;  // epoch low bits at [1..9)
 inline std::size_t EncodeMouseButton(char* out, float x, float y,
                                      MouseFlag mouse_flag, uint8_t display_idx,
                                      uint32_t seq, uint64_t send_ts_us) {
-  if (!out || !std::isfinite(x) || !std::isfinite(y)) return 0;
+  if (!out || !std::isfinite(x) || !std::isfinite(y) || MouseButtonIndex(mouse_flag) < 0)
+    return 0;
   char* payload =
       detail::WriteHeader(out, Kind::mouse_button, 0, seq, send_ts_us);
   detail::StoreFloatLE(payload, x);
@@ -250,7 +251,7 @@ inline std::size_t EncodeMouseButtonCumulative(
     char* out, int32_t cum_dx, int32_t cum_dy, uint32_t epoch,
     MouseFlag mouse_flag, uint8_t display_idx, uint32_t seq,
     uint64_t send_ts_us) {
-  if (!out) return 0;
+  if (!out || MouseButtonIndex(mouse_flag) < 0) return 0;
   const uint16_t flags = static_cast<uint16_t>(
       kButtonFlagCumulative |
       ((epoch & 0xFFu) << kButtonEpochShift));
@@ -392,9 +393,7 @@ inline bool Decode(const char* data, std::size_t size, Decoded& output) {
       const int flag = static_cast<uint8_t>(payload[8]);
       // Only real button transitions are valid here; moves and wheels have
       // their own kinds and must never be smuggled through this one.
-      if (flag < static_cast<int>(MouseFlag::left_down) ||
-          flag > static_cast<int>(MouseFlag::middle_up))
-        return false;
+      if (MouseButtonIndex(flag) < 0) return false;
       result.action.type = ControlType::mouse;
       result.action.m.flag = static_cast<MouseFlag>(flag);
       result.action.m.s = 0;

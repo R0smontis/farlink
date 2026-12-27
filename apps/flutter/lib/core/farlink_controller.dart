@@ -13,6 +13,7 @@ import 'app_access_lock.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'foreground_shortcuts.dart';
+import 'remote_mouse_buttons.dart';
 import 'incoming_session.dart';
 import 'local_preferences.dart';
 import 'mcp/agent_session.dart';
@@ -1025,6 +1026,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String? _pressedKeyPeer;
   int _microphoneIntent = 0;
   final _pressedButtons = <int>{};
+  ({String id, int? binding})? _buttonTarget;
   double _pointerX = 0;
   double _pointerY = 0;
 
@@ -1293,6 +1295,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       _pressedKeys.clear();
       _pressedKeyPeer = null;
       _pressedButtons.clear();
+      _buttonTarget = null;
     }
     final trustReason =
         ((args['trust_reject_reason'] as String?) ??
@@ -5653,14 +5656,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }) {
     final s = state._activeInputSession;
     if (s == null || !s.isConnected || s.watchOnly || s.viewOnlyLocked) return;
+    final held = _buttonTarget;
+    if (held != null && (held.id != s.remoteId || held.binding != s.media.binding)) {
+      releaseSessionInput();
+    }
+    if (isRemoteButtonDown(actionFlag)) {
+      if (!_pressedButtons.add(actionFlag)) return;
+      _buttonTarget ??= (id: s.remoteId, binding: s.media.binding);
+    } else if (isRemoteButtonDown(actionFlag - 1)) {
+      if (!_pressedButtons.remove(actionFlag - 1)) return;
+      if (_pressedButtons.isEmpty) _buttonTarget = null;
+    }
     _pointerX = normX;
     _pointerY = normY;
-    switch (actionFlag) {
-      case 1 || 3 || 5:
-        _pressedButtons.add(actionFlag);
-      case 2 || 4 || 6:
-        if (!_pressedButtons.remove(actionFlag - 1)) return;
-    }
     if (_mobileAttempt case final attempt?) {
       unawaited(
         _runMobileCommand(attempt, 'mouse', {
@@ -5672,7 +5680,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       );
       return;
     }
-    _ffi?.sendMouse(
+    sendDesktopMouse(
       remoteId: s.remoteId,
       actionFlag: actionFlag,
       normX: normX,
@@ -5682,6 +5690,25 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       wheelY: wheelY,
     );
   }
+
+  @protected
+  void sendDesktopMouse({
+    required String remoteId,
+    required int actionFlag,
+    required double normX,
+    required double normY,
+    double dx = 0,
+    double dy = 0,
+    double wheelY = 0,
+  }) => _ffi?.sendMouse(
+    remoteId: remoteId,
+    actionFlag: actionFlag,
+    normX: normX,
+    normY: normY,
+    dx: dx,
+    dy: dy,
+    wheelY: wheelY,
+  );
 
   void sendKey({required int keyCode, required bool isDown}) {
     final s = state._activeInputSession;
@@ -5864,10 +5891,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (_pressedKeyPeer case final peer?) {
         _releaseDesktopKeys(peer, _pressedKeys);
       }
-      if (state._activeInputSession case final session?) {
+      // Selection can already have changed when the old surface loses focus.
+      // A replacement connection can even reuse the original remote ID.
+      final target = _buttonTarget;
+      if (target != null && state.snapshot.sessions.any(
+          (s) => s.remoteId == target.id && s.media.binding == target.binding)) {
         for (final button in _pressedButtons) {
-          _ffi?.sendMouse(
-            remoteId: session.remoteId,
+          sendDesktopMouse(
+            remoteId: target.id,
             actionFlag: button + 1,
             normX: _pointerX,
             normY: _pointerY,
@@ -5878,6 +5909,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _pressedKeys.clear();
     _pressedKeyPeer = null;
     _pressedButtons.clear();
+    _buttonTarget = null;
   }
 
   String sessionNetworkSummary({

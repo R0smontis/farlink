@@ -982,7 +982,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         };
         String virtualDisplayError = "";
         long nextControlRequestId = 1;
-        int selectedDisplay, buttons;
+        int selectedDisplay;
+        final Set<Integer> heldMouseButtons = new HashSet<>();
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
         boolean watchOnly, ready, desiredPrivacy, usedSavedPassword;
@@ -1725,11 +1726,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         void releaseInput() {
             if (session != null) {
                 for (int code : keys) session.key(code, false);
-                for (int button = 0; button < 3; ++button)
-                    if ((buttons & (1 << button)) != 0) session.pointer(pointerX, pointerY, 2 + button * 2, 0);
+                for (int down : heldMouseButtons)
+                    session.pointer(pointerX, pointerY, down + 1, 0);
             }
             keys.clear();
-            buttons = 0;
+            heldMouseButtons.clear();
             wheelRemainderX = wheelRemainderY = 0;
         }
 
@@ -1795,7 +1796,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             switch (action) {
                 case "mouse": {
                     if (!canInput) { result.success(false); return; }
-                    int flag = integer(args, "flag", 0, 8);
+                    int flag = integer(args, "flag", 0, 13);
+                    if (flag == 9) { result.success(false); return; } // Desktop relative motion
                     double x = decimal(args, "x"), y = decimal(args, "y");
                     double wheel = optionalDecimal(args, "wheel", 0.0);
                     double dx = optionalDecimal(args, "dx", 0.0);
@@ -1830,11 +1832,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     }
                     pointerX = (float)x;
                     pointerY = (float)y;
-                    if (flag >= 1 && flag <= 6) {
-                        int bit = 1 << ((flag - 1) / 2);
-                        if ((flag & 1) != 0) buttons |= bit;
-                        else buttons &= ~bit;
-                    }
+                    if (flag == 1 || flag == 3 || flag == 5 || flag == 10 || flag == 12)
+                        heldMouseButtons.add(flag);
+                    else if (flag != 0)
+                        heldMouseButtons.remove(flag - 1);
                     session.pointer(pointerX, pointerY, flag, amount);
                     result.success(true);
                     return;

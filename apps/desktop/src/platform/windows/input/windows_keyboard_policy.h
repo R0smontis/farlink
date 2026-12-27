@@ -13,8 +13,9 @@ struct Key {
   bool extended = false;
 };
 
-// The controller's explicit scan/extended pair takes precedence, including
-// non-extended navigation on the number pad. Only an unknown VK needs scan mode.
+// Keep explicit physical scans, including non-extended keypad navigation.
+// Browser/media VKs have no unprefixed form. A missing E0 on a legacy
+// sender must not turn their scans into ordinary keyboard input.
 template <typename MapScan>
 Key ResolveKey(int vk, uint32_t scan, bool extended, MapScan map_scan) {
   if (vk < 0 || vk > 254) return {};
@@ -24,7 +25,8 @@ Key ResolveKey(int vk, uint32_t scan, bool extended, MapScan map_scan) {
   }
   // The wire can carry MAPVK_VK_TO_VSC_EX's packed E0 prefix or a
   // separate flag. A keypad Enter may have only the flag and a VK.
-  extended = extended || (scan & 0xff00) == 0xe000;
+  extended = extended || (scan & 0xff00) == 0xe000 ||
+             (vk >= 0xa6 && vk <= 0xb7);
   // E1 cannot be represented by KEYEVENTF_EXTENDEDKEY. Never turn a
   // scan-only Pause sequence into a bare Ctrl press by truncating it.
   if (!vk && (scan & 0xff00) == 0xe100) return {};
