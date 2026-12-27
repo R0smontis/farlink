@@ -137,9 +137,10 @@ enum HomeGlyph {
   String? get assetPath =>
       _asset == null ? null : 'assets/home_icons/$_asset.png';
 
-  // Original 40 px renditions for the 20 pt Mac toolbar. Resampling the
-  // enlarged, shared 128 px assets softens these thin strokes.
+  // Original 2x renditions keep the thin strokes and alpha masks intact.
   String? get macToolbarAsset => switch (this) {
+    titleMore ||
+    account ||
     shutdown ||
     reboot ||
     wake ||
@@ -235,7 +236,7 @@ class HomeIcon extends StatelessWidget {
         const Color(0xff1a1a1a);
     final nativeTool =
         Platform.isMacOS &&
-            height == 20 &&
+            (height == 20 || (glyph == HomeGlyph.account && height == 22)) &&
             MediaQuery.maybeDevicePixelRatioOf(context) == 2
         ? glyph.macToolbarAsset
         : null;

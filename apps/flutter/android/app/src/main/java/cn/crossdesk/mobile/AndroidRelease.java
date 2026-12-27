@@ -4,16 +4,21 @@ import static cn.crossdesk.mobile.FarlinkMobilePlugin.mapOf;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Selects matching APK and checksum assets from the same Farlink release. */
 final class AndroidRelease {
     static final String API = "https://api.github.com/repos/R0smontis/farlink/releases?per_page=20";
-    private static final String RELEASES = "/R0smontis/farlink/releases/";
+    static final String LIST = "/R0smontis/farlink/releases";
+    static final String WEB = "https://github.com" + LIST;
+    static final String RELEASES = LIST + "/";
     private static final String DOWNLOADS = RELEASES + "download/";
     private static final String PREFIX = "farlink-android-arm64-";
     private static final String SUMS = "SHA256SUMS";
@@ -23,7 +28,17 @@ final class AndroidRelease {
     static final Pattern SHA256 = Pattern.compile("[a-fA-F0-9]{64}");
     private static final Pattern CHECKSUM_LINE = Pattern.compile("(?m)^([a-fA-F0-9]{64})[ \\t]+\\*?(?:\\./)?([^\\r\\n]+)$");
 
-    private AndroidRelease() {}
+    interface Fetcher {
+        String text(String address, int limit) throws IOException;
+    }
+
+    private final JSONObject release;
+    private final Version version;
+
+    private AndroidRelease(JSONObject release, Version version) {
+        this.release = release;
+        this.version = version;
+    }
 
     private static final class Version implements Comparable<Version> {
         final String name;
@@ -36,6 +51,7 @@ final class AndroidRelease {
         }
 
         static Version parse(String tag) {
+            if (tag.length() > 255) return null;
             Matcher match = VERSION.matcher(tag);
             if (!match.matches()) return null;
             Version version = new Version(match);
@@ -67,22 +83,54 @@ final class AndroidRelease {
         }
     }
 
-    static Map<String, Object> select(JSONArray releases, String current, String channel) {
+    static Map<String, Object> check(String current, String channel, Fetcher fetch) throws IOException, JSONException {
+        try {
+            JSONArray releases = GitHubReleasePage.releases(fetch);
+            Map<String, Object> result = select(releases, current, channel, fetch);
+            if (result != null) return result;
+        } catch (IOException | JSONException error) {
+            if (Thread.currentThread().isInterrupted()) throw error;
+            // A failed web request must not prevent the independent API fallback.
+        }
+        return select(new JSONArray(fetch.text(API, 5 * 1024 * 1024)), current, channel);
+    }
+
+    static Map<String, Object> select(JSONArray releases, String current, String channel) throws IOException, JSONException {
+        return select(releases, current, channel, null);
+    }
+
+    private static Map<String, Object> select(JSONArray releases, String current, String channel, Fetcher web)
+            throws IOException, JSONException {
         Version installed = Version.parse(current);
         if (installed == null) return failed("Invalid current version");
         if (channel.isEmpty()) channel = installed.pre.length > 0 ? "beta" : "stable";
         if (!channel.equals("stable") && !channel.equals("beta")) return failed("Invalid update channel");
-        Version highest = installed;
-        Map<String, Object> chosen = null;
-        boolean missingChecksums = false;
+        boolean stable = channel.equals("stable");
+        List<AndroidRelease> candidates = new ArrayList<>();
+        boolean recognized = false;
         for (int i = 0; i < releases.length(); i++) {
             JSONObject release = releases.optJSONObject(i);
             if (release == null || release.optBoolean("draft", true)) continue;
             String tag = release.optString("tag_name", "");
             Version version = Version.parse(tag);
-            if (version == null || version.compareTo(highest) <= 0) continue;
-            if (channel.equals("stable") && (version.pre.length > 0 || release.optBoolean("prerelease"))) continue;
-            JSONArray assets = release.optJSONArray("assets");
+            if (version == null) continue;
+            if (!(RELEASES + "tag/" + tag).equals(releasePath(release.optString("html_url")))) continue;
+            if (!validName(PREFIX + version.name + ".apk")) continue;
+            recognized = true;
+            if (stable && (version.pre.length > 0 || release.optBoolean("prerelease"))) continue;
+            if (version.compareTo(installed) <= 0) continue;
+            candidates.add(new AndroidRelease(release, version));
+        }
+        candidates.sort((a, b) -> b.version.compareTo(a.version));
+        boolean missingChecksums = false;
+        int remainingPages = 3;
+        for (AndroidRelease candidate : candidates) {
+            JSONObject release = candidate.release;
+            Version version = candidate.version;
+            String tag = release.optString("tag_name");
+            if (web != null && remainingPages-- == 0) break;
+            JSONArray assets = web == null ? release.optJSONArray("assets") :
+                    GitHubReleasePage.assets(web.text(WEB + "/expanded_assets/" + tag, 1024 * 1024), tag);
             if (assets == null) continue;
             String apk = PREFIX + version.name + ".apk";
             String download = "", checksums = "";
@@ -104,14 +152,12 @@ final class AndroidRelease {
                 missingChecksums = true;
                 continue;
             }
-            String page = release.optString("html_url");
-            if (!(RELEASES + "tag/" + tag).equals(releasePath(page))) continue;
-            highest = version;
-            chosen = mapOf("status", "available", "tag", tag, "version", version.name, "releaseUrl", page,
+            return mapOf("status", "available", "tag", tag, "version", version.name, "releaseUrl", release.optString("html_url"),
                     "downloadUrl", download, "checksumUrl", checksums, "sizeBytes", size,
                     "notes", release.isNull("body") ? "" : release.optString("body"), "error", "");
         }
-        if (chosen != null) return chosen;
+        // An unreadable page or unconfirmed assets need API confirmation, a filtered list does not.
+        if (web != null && (!recognized || !candidates.isEmpty())) return null;
         if (missingChecksums) return failed("Release is missing SHA256SUMS");
         return result("current", installed.name, "");
     }

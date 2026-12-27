@@ -7,7 +7,8 @@ function main(plat, portable)
     config.set("plat", plat or "windows", {force = true})
     config.set("arch", plat == "macosx" and "arm64" or "x64", {force = true})
     config.set("CROSSDESK_PORTABLE", portable == "true", {force = true})
-    config.set("CROSSDESK_VERSION", "v1.5.3-2-20260913", {force = true})
+    local version = "1.5.3-beta.8.pre.123.2"
+    config.set("CROSSDESK_VERSION", version, {force = true})
     local targets = project.targets()
     local function flatten(values)
         local result = {}
@@ -43,6 +44,8 @@ function main(plat, portable)
 
     local core = targets.farlink_core
     local version_files = {
+        ["core/farlink_core/src/farlink_core.cpp"] = true,
+        ["apps/desktop/src/gui/runtime/account_runtime.cpp"] = true,
         ["apps/desktop/src/gui/runtime/peer_event_handler.cpp"] = true
     }
     local seen = {}
@@ -51,7 +54,7 @@ function main(plat, portable)
         assert(not seen[normalized], "duplicate core source: " .. file)
         seen[normalized] = true
         local defines = (core:fileconfig(file) or {}).defines
-        assert(contains(defines, 'CROSSDESK_VERSION="v1.5.3-2-20260913"') ==
+        assert(contains(defines, 'CROSSDESK_VERSION="' .. version .. '"') ==
             (version_files[normalized] == true), "unexpected version scope: " .. file)
     end
     for file in pairs(version_files) do
@@ -72,7 +75,7 @@ function main(plat, portable)
         for name, resource in pairs(resources) do
             local defines = targets[name]:fileconfig(path.translate(
                 "apps/desktop/resources/windows/" .. resource .. ".rc")).defines
-            assert(contains(defines, 'CROSSDESK_VERSION_STRING="v1.5.3-2-20260913"'),
+            assert(contains(defines, 'CROSSDESK_VERSION_STRING="' .. version .. '"'),
                 name .. " resource has an incorrect version string")
             assert(contains(defines, "CROSSDESK_VERSION_NUMERIC=1,5,3,0"),
                 name .. " resource has an incorrect numeric version")

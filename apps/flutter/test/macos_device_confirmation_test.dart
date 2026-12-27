@@ -4,6 +4,7 @@ import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/dialogs/device_confirmation.dart';
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -28,6 +29,61 @@ class _Controller extends PreviewController {
 
 void main() {
   final mac = TargetPlatformVariant.only(TargetPlatform.macOS);
+  final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+  testWidgets(
+    'Windows Fluent power dialog cancels on Escape and rejects a stale device',
+    (tester) async {
+      tester.view.physicalSize = const Size(1840, 1360);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
+      final ctrl = _Controller();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+          child: const FarlinkApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(String label) async {
+        await tester.tap(find.text(label));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('关机');
+      expect(find.byType(fluent.ContentDialog), findsOneWidget);
+      final title = find.text('确认关机「983」？');
+      expect(tester.widget<Text>(title).style?.fontSize, 17);
+      expect(
+        tester.getRect(find.text('取消')).right,
+        lessThan(tester.getRect(find.text('确认关机')).left),
+      );
+      expect(
+        tester.widget<fluent.Button>(find.byType(fluent.Button)).autofocus,
+        isTrue,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.byType(fluent.ContentDialog), findsNothing);
+      await tap('关机');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.byType(fluent.ContentDialog), findsNothing);
+      expect(ctrl.actions, isEmpty);
+      await tap('重启');
+      await tap('取消');
+      expect(ctrl.actions, isEmpty);
+      await tap('重启');
+      await tap('确认重启');
+      expect(ctrl.actions, [('120010001', true)]);
+      await tap('关机');
+      ctrl.selectDevice('120010002');
+      await tester.pump();
+      await tap('确认关机');
+      expect(ctrl.actions, hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+    },
+    variant: windows,
+  );
   const native = MethodChannel('cn.farlink.app/native');
   testWidgets(
     'Home power waits for explicit confirmation on the same Mac view and device',

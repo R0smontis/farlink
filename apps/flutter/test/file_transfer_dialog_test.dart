@@ -201,7 +201,7 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
-  testWidgets('Mac file window dedicates three rows to tasks and all extra height to browsing',
+  testWidgets('Desktop file window dedicates three rows to tasks and all extra height to browsing',
       (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(976, 638);
@@ -243,9 +243,32 @@ void main() {
     expect(find.text('task-7').hitTestable(), findsOneWidget);
     expect(find.text('local.txt').hitTestable(), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
-  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}));
 
-  testWidgets('Mac window can resume and pause independent subsets of a mixed queue', (tester) async {
+  testWidgets('Windows file sizes have space for units and Fluent selection toggles once', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1027, 673);
+    addTearDown(tester.view.reset);
+    final client = _FileClient();
+    await tester.pumpWidget(ShadApp(
+      theme: buildFarlinkTheme(Brightness.light),
+      home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true),
+    ));
+    await _open(tester, client);
+    final size = find.text('1.00 KB').first;
+    expect(tester.getSize(size).width, greaterThan(70));
+    final check = find.byKey(const ValueKey('check-local:/authorized/local.txt'));
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(find.text('发送 (1)'), findsOneWidget);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(find.text('发送 (1)'), findsNothing);
+    expect(client.copies, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('Desktop window can resume and pause independent subsets of a mixed queue', (tester) async {
     tester.view.physicalSize = const Size(960, 680);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -263,8 +286,9 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('全部暂停'));
     expect(client.pauses, [(2, false), (1, true)]);
+    await tester.pump(const Duration(milliseconds: 110));
     await tester.pumpWidget(const SizedBox());
-  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }, variant: const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}));
 
   testWidgets('Minimum native window switches panes without losing selection or active controls', (tester) async {
     final client = _FileClient()..tasks = [

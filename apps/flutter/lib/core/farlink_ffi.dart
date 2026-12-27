@@ -861,14 +861,10 @@ class FarlinkCoreFfi {
     return ffi;
   }
 
-  int start({String appVersion = '1.8.1'}) {
+  int start() {
     if (_handle != null) return 0;
-    final verPtr = appVersion.toNativeUtf8();
-    try {
-      _handle = _create(verPtr);
-    } finally {
-      malloc.free(verPtr);
-    }
+    // The native core embeds the release tag, including both pre counters.
+    _handle = _create(nullptr);
     final result = _start(_handle!);
     if (result == 0) _activeInstance = this;
     return result;

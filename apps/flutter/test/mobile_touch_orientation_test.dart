@@ -124,8 +124,10 @@ void main() {
 
         await mobile.session({'width': 1280, 'height': 720});
         final portrait = mobile.picture();
-        expect(portrait.width, 480);
-        expect(portrait.height, 270);
+        // The expanded Android rail reserves its own width until it collapses.
+        final width = platform == 'android' ? 480.0 - 72 : 480.0;
+        expect(portrait.width, width);
+        expect(portrait.height, width * 9 / 16);
         expect(portrait.top, greaterThan(120));
 
         // A change without input must not synthesize any transport packet.

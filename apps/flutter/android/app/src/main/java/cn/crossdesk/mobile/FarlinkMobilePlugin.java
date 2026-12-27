@@ -63,6 +63,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     private MobileUpdater updater;
     private SecretStore secrets;
     private NativeSession signaling;
+    private AndroidHost receiver;
     private Viewer viewer;
     private Probe probe;
     private long lastProbeAttempt;
@@ -75,13 +76,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
         activity = binding.getActivity();
         files.attach(binding);
+        receiver.attach(binding);
     }
     @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) { onAttachedToActivity(binding); }
     @Override public void onDetachedFromActivityForConfigChanges() { onDetachedFromActivity(); }
-    @Override public void onDetachedFromActivity() { activity = null; files.attach(null); }
+    @Override public void onDetachedFromActivity() { activity = null; files.attach(null); receiver.attach(null); }
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
+        receiver = new AndroidHost(context, binding.getBinaryMessenger(),
+                () -> started && viewer == null && probe == null);
         textures = binding.getTextureRegistry();
         binding.getPlatformViewRegistry().registerViewFactory("cn.farlink.app/hdr",
                 new PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -104,6 +108,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
         stop();
+        receiver.dispose();
         updater.close();
         channel.setMethodCallHandler(null);
         channel = null;
@@ -477,6 +482,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     private Map<String, Object> mobileLocalState() {
         Map<String, Object> settings = mobileSettings();
         Map<String, Object> state = previewState(settings);
+        state.put("app_version", BuildConfig.RELEASE_VERSION);
         state.put("qualityPreset", settings.get("qualityPreset"));
         state.put("targetFps", settings.get("targetFps"));
         state.put("uiPreferencesDirectory", context.getNoBackupFilesDir().getAbsolutePath());
@@ -560,6 +566,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
     public void setForeground(boolean value) {
         foreground = value;
+        if (receiver != null) receiver.foreground(value);
         if (viewer == null) return;
         if (!value) viewer.releaseInput();
         viewer.updateClipboardMonitor();
@@ -587,10 +594,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     private void publishSignal(String status, String id) {
         signalStatus = status;
         deviceId = id.split("@", 2)[0];
+        receiver.signalState(signaling, deviceId, status.equals("connected"));
         emit("mobileSignal", mapOf("status", status, "deviceId", deviceId, "trustedCertFingerprint", trustedCertFingerprint));
     }
 
     private void stopSignaling() {
+        receiver.stop("");
         ++signalGeneration;
         if (signaling != null) signaling.close();
         signaling = null;
@@ -639,6 +648,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     }
 
     private void connect(Map<?, ?> args, MethodChannel.Result result) {
+        if (receiver.active()) {
+            result.error("hosting", "请先停止本机被控", null);
+            return;
+        }
         long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
         if (attempt <= lastAttempt) {
             result.error("stale_attempt", "This connection attempt was cancelled or superseded", null);
@@ -679,6 +692,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     }
 
     private void probeConnect(Map<?, ?> args, MethodChannel.Result result) {
+        if (receiver.active()) { result.success(false); return; }
         long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
         if (attempt <= lastProbeAttempt) {
             result.success(false);

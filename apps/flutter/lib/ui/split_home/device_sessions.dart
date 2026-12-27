@@ -111,7 +111,7 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-          if (seconds != null) _Elapsed(seconds, key: ValueKey(name)),
+          if (seconds != null) SessionElapsed(seconds, key: ValueKey(name)),
           const SizedBox(width: 8),
           ShadButton.destructive(
             height: 28,
@@ -245,14 +245,15 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
   }
 }
 
-class _Elapsed extends StatefulWidget {
-  const _Elapsed(this.seconds, {super.key});
+class SessionElapsed extends StatefulWidget {
+  const SessionElapsed(this.seconds, {super.key, this.style});
   final int seconds;
+  final TextStyle? style;
   @override
-  State<_Elapsed> createState() => _ElapsedState();
+  State<SessionElapsed> createState() => _ElapsedState();
 }
 
-class _ElapsedState extends State<_Elapsed> {
+class _ElapsedState extends State<SessionElapsed> {
   final _clock = Stopwatch()..start();
   Timer? _timer;
   @override
@@ -262,7 +263,7 @@ class _ElapsedState extends State<_Elapsed> {
   }
 
   @override
-  void didUpdateWidget(_Elapsed oldWidget) {
+  void didUpdateWidget(SessionElapsed oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.seconds != widget.seconds) _clock.reset();
   }
@@ -287,7 +288,7 @@ class _ElapsedState extends State<_Elapsed> {
         fontSize: 12,
         color: FarlinkTokens.of(context).textSecondary,
         fontFeatures: const [FontFeature.tabularFigures()],
-      ),
+      ).merge(widget.style),
     );
   }
 }

@@ -12,6 +12,7 @@ import '../widgets/home_icon.dart';
 import 'device_sessions.dart';
 import 'android_widgets.dart';
 import 'home_devices_provider.dart';
+import 'partner_target.dart';
 import 'split_home_sidebar.dart';
 import 'windows_home_layout.dart';
 
@@ -25,11 +26,13 @@ class AllDevicesPage extends ConsumerStatefulWidget {
     super.key,
     required this.onShowDeviceInfo,
     required this.onOpenDevice,
+    this.onConnectAndroid,
     this.onEditPreferences,
   });
 
   final void Function(DeviceEntry device, bool isLocal) onShowDeviceInfo;
   final void Function(DeviceEntry device) onOpenDevice;
+  final ValueChanged<DeviceEntry>? onConnectAndroid;
   final void Function(DeviceEntry device)? onEditPreferences;
 
   @override
@@ -40,6 +43,17 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
   bool _computersExpanded = true;
   bool _mobileExpanded = true;
   bool _showGuide = true;
+
+  // Phone rows must not select a computer from homeDeviceListProvider.
+  void _openDevice(DeviceEntry device) {
+    if (device.platform == 'android' && widget.onConnectAndroid != null) {
+      widget.onConnectAndroid!(device);
+    } else if (device.platform == 'ios' || device.platform == 'android') {
+      widget.onShowDeviceInfo(device, false);
+    } else {
+      widget.onOpenDevice(device);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -71,7 +85,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
       presenceKnown: true,
       platform: local.platform,
       deviceInfoJson: local.deviceInfoJson,
-      endpoint: lan != null ? '${lan.$1}:${lan.$2}' : '',
+      endpoint: lan != null ? partnerEndpoint(lan.$1, lan.$2) : '',
     );
 
     final all = ref.watch(allDevicesListProvider);
@@ -118,9 +132,9 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
                               ),
                             )
                           : null,
-                      onTap: () => mobile(d)
-                          ? widget.onShowDeviceInfo(d, identical(d, localEntry))
-                          : widget.onOpenDevice(d),
+                      onTap: () => identical(d, localEntry)
+                          ? widget.onShowDeviceInfo(d, true)
+                          : _openDevice(d),
                       onLongPress: () =>
                           widget.onShowDeviceInfo(d, identical(d, localEntry)),
                     ),
@@ -273,7 +287,7 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
             onEditPreferences: isLocal || widget.onEditPreferences == null
                 ? null
                 : () => widget.onEditPreferences!(device),
-            onOpen: isLocal ? null : () => widget.onOpenDevice(device),
+            onOpen: isLocal ? null : () => _openDevice(device),
           ),
         );
       },

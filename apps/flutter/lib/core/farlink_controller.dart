@@ -571,6 +571,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   FarlinkController({
     bool autoStartCore = true,
     bool persistLocalUiPrefs = true,
+    @visibleForTesting File? localUiPrefsForTesting,
     @visibleForTesting String? mobilePlatformForTesting,
   }) : assert(
          mobilePlatformForTesting == null ||
@@ -578,14 +579,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
              mobilePlatformForTesting == 'ios',
        ),
        _persistLocalUiPrefs = persistLocalUiPrefs,
+       _prefsFileOverride = localUiPrefsForTesting,
        _mobilePlatform =
            mobilePlatformForTesting ??
            (FarlinkNativeBridge.isMobile
                ? (Platform.isAndroid ? 'android' : 'ios')
                : null),
        super(const FarlinkAppState()) {
+    if (autoStartCore || _prefsFileOverride != null) _loadLocalUiPrefs();
     if (autoStartCore) {
-      _loadLocalUiPrefs();
       if (_mobilePlatform != null) {
         FarlinkNativeBridge.setMobileEventHandler(_onMobileEvent);
         unawaited(_startMobile());
@@ -602,6 +604,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   final bool _persistLocalUiPrefs;
+  final File? _prefsFileOverride;
 
   @protected
   void attachSessionWindowHandlers() {
@@ -677,6 +680,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   File? _localUiPrefsFile() {
     if (!_persistLocalUiPrefs) return null;
+    if (_prefsFileOverride != null) return _prefsFileOverride;
     try {
       if (_mobilePlatform == 'android') return _androidPreferences;
       final home = Platform.environment['HOME'] ??
@@ -713,6 +717,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _saveLocalUiPrefs();
   }
 
+  final _windowsTools = <bool, String>{};
+  String? windowsToolOrder(bool online) => _windowsTools[online];
+
+  void saveWindowsToolOrder(bool online, String order) {
+    _windowsTools[online] = order;
+    _saveLocalUiPrefs();
+  }
+
   final _transferWidths = <String, List<double>>{};
   Map<String, List<double>> get transferWidths => Map.unmodifiable(_transferWidths);
 
@@ -728,6 +740,13 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       final raw = jsonDecode(file.readAsStringSync());
       if (raw is! Map) return;
       _routes.load(raw['route_preferences']);
+      if (raw['windows_tools'] case final Map orders) {
+        for (final online in [true, false]) {
+          if (orders[online ? 'online' : 'offline'] case final String order) {
+            _windowsTools[online] = order;
+          }
+        }
+      }
       if (_mobilePlatform == 'android' && raw['android_shortcuts'] is List) {
         _androidShortcuts = List.unmodifiable(
           (raw['android_shortcuts'] as List).whereType<String>(),
@@ -844,6 +863,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
           'window_frames': frames,
           'route_preferences': _routes,
           if (_mobilePlatform == 'android') 'android_shortcuts': _androidShortcuts,
+          if (_windowsTools.isNotEmpty)
+            'windows_tools': {
+              for (final entry in _windowsTools.entries)
+                (entry.key ? 'online' : 'offline'): entry.value,
+            },
           'quick_launch_by_device': quick,
           'mac_modifier_order': state.macModifierOrder,
           'file_transfer_columns': _transferWidths,
@@ -989,6 +1013,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   String _mobileTrustedCertFingerprint = '';
   String _mobileTrustedCertPem = '';
   String _mobileDeviceName = '';
+  String _mobileAppVersion = '';
   bool? _mobileSaveRemotePreviews;
   String? _mobileRemotePreviewSource;
   List<DeviceEntry> _mobileDevices = const [];
@@ -1044,6 +1069,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         _androidPreferences = File('$directory/flutter_ui_prefs.json');
         _loadLocalUiPrefs();
       }
+      _mobileAppVersion = (settings['app_version'] as String? ?? '').trim();
       _mobileHost = settings['host'] as String? ?? '';
       _mobilePort = (settings['port'] as num?)?.toInt() ?? 0;
       _mobileTrustedCertFingerprint =
@@ -1150,6 +1176,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         coreError: error,
         local: LocalDeviceState(
           platform: _mobilePlatform ?? 'ios',
+          version: _mobileAppVersion,
           deviceId: _mobileDeviceId,
           hostName: _mobilePlatform == 'android' ? _mobileDeviceName : '',
           signalStatus: _mobileSignal,
@@ -4075,6 +4102,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       unawaited(
         FarlinkNativeBridge.saveMobileAccountSession(res.data!.toJsonString()),
       );
+      _syncMobileDeviceInfo(res.data!);
       emitToast('已登录账号 ${res.data!.username}');
     } else {
       _mobileAccountState = AccountState(
@@ -4157,6 +4185,27 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     return result.data!;
   }
 
+  void _syncMobileDeviceInfo(MobileAccountSession session, {bool repairHostName = false}) {
+    if (_mobileDeviceId.isEmpty) return;
+    final info = session.versionPatch(_mobileDeviceId, _mobileAppVersion);
+    // Keep the existing repair for legacy 'localhost' names in the same PUT.
+    final repairName = repairHostName &&
+        !isGenericPlaceholderDeviceName(_mobileDeviceName) &&
+        session.devices.any((d) => d.deviceId == _mobileDeviceId &&
+            isGenericPlaceholderDeviceName(d.hostName));
+    if (info == null && !repairName) return;
+    unawaited(
+      MobileAccountClient.updateDevice(
+        session: session,
+        deviceId: _mobileDeviceId,
+        hostName: repairName ? _mobileDeviceName : null,
+        deviceInfoJson: info,
+        trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      ),
+    );
+  }
+
   Future<void> _mobileAccountSync({bool silent = false}) async {
     var session = _mobileAccountSession;
     if (session == null) return;
@@ -4219,25 +4268,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       unawaited(
         FarlinkNativeBridge.saveMobileAccountSession(updated.toJsonString()),
       );
-      // Repair any legacy 'localhost' host_name stored for this mobile device.
-      if (_mobileDeviceId.isNotEmpty &&
-          !isGenericPlaceholderDeviceName(_mobileDeviceName)) {
-        final selfEntry = sync.devices.where(
-          (d) => d.deviceId == _mobileDeviceId,
-        );
-        if (selfEntry.isNotEmpty &&
-            isGenericPlaceholderDeviceName(selfEntry.first.hostName)) {
-          unawaited(
-            MobileAccountClient.updateDevice(
-              session: updated,
-              deviceId: _mobileDeviceId,
-              hostName: _mobileDeviceName,
-              trustedPem: _mobileTrustedCertPem,
-              trustedFingerprint: _mobileTrustedCertFingerprint,
-            ),
-          );
-        }
-      }
+      _syncMobileDeviceInfo(updated, repairHostName: true);
     } else if (!silent || res.tlsError) {
       _mobileAccountState = AccountState(
         error: res.error,
@@ -5900,7 +5931,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
     return [
       '控制端系统: ${local.platform} | 客户端系统: ${s.platform}',
-      '控制端版本: ${local.version} | 客户端版本: ${s.network.remoteVersion ?? '未知'}',
+      '控制端版本: ${local.versionLabel} | 客户端版本: ${s.network.remoteVersion ?? '未知'}',
       '控制端IP: ${s.network.clientIp ?? (local.lanAddress.isNotEmpty ? local.lanAddress : '未知')} | 被控端IP: ${s.network.remoteIp ?? (s.lanAddress.isNotEmpty ? s.lanAddress : '未知')}',
       '实际路由: $channel | 加密: ${sessionEncryptionLabel(s.network.encrypted, audioDataEncrypted)} | 连接时间: ${durationText ?? '—'}',
       if (s.media.turnDetail case final turn?) '单次中转: $turn',

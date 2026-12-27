@@ -580,6 +580,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [self start];
     NSMutableDictionary *initial = [[self previewState] mutableCopy];
     [initial addEntriesFromDictionary:@{@"host": _signalHost, @"port": @(_signalPort),
+        @"app_version": [CrossDeskRTCBridge appVersion],
         @"trustedCertFingerprint": _trustedCertFingerprint ?: @""}];
     result(initial);
   } else if ([call.method isEqualToString:@"getDeviceName"]) {

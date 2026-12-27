@@ -91,7 +91,7 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     remoteIp: session.network.remoteIp,
     remoteVersion: session.network.remoteVersion,
     localPlatform: local.platform,
-    localVersion: local.version,
+    localVersion: local.versionLabel,
     localLanAddress: local.lanAddress,
   );
 }
@@ -367,7 +367,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       ),
     );
 
-    Widget metricRow(String label, String value, {Color? valueColor}) {
+    Widget metricRow(String label, String value, {Color? valueColor, bool wrap = false}) {
       if (isMac) {
         const style = TextStyle(fontSize: 12, height: 20 / 12);
         final name = Text(
@@ -417,8 +417,9 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
             Expanded(
               child: Text(
                 value,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                maxLines: wrap ? null : 1,
+                overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
+                softWrap: wrap,
                 textAlign: TextAlign.end,
                 style: TextStyle(
                   fontSize: fontSize,
@@ -806,8 +807,8 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                           metricRow('被控端 IP', remoteIp),
                           metricRow('控制端系统', s.localPlatform),
                           metricRow('客户端系统', s.platform),
-                          metricRow('控制端版本', s.localVersion),
-                          metricRow('客户端版本', s.remoteVersion ?? '未知'),
+                          metricRow('控制端版本', s.localVersion, wrap: true),
+                          metricRow('客户端版本', s.remoteVersion ?? '未知', wrap: true),
                           if (scrollAll) ...[
                             const SizedBox(height: 6),
                             copyButton(),

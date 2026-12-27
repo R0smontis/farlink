@@ -128,6 +128,7 @@ Future<void> confirmIncomingDisconnect(
   final ok = await showDeviceConfirmation(
     context: context,
     title: '断开远控',
+    confirmLabel: '确认断开',
     message: message,
     fallback: (dialog) => ShadDialog.alert(
       title: Text(message),

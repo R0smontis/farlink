@@ -295,9 +295,13 @@ void main() {
     expect(find.byType(RemoteAssistPage), findsOneWidget);
     expect(label('局域网 / IP 直连'), findsNothing);
     expect(find.byKey(const ValueKey('lan-connect')), findsNothing);
-    await tester.tap(find.text('IP 直连'));
+    expect(find.text('IP 直连'), findsNothing);
+    await tester.enterText(find.byType(EditableText), '192.0.2.5');
+    await tester.pump();
+    await tester.ensureVisible(find.text('连接'));
+    await tester.tap(find.text('连接'));
     await tester.pumpAndSettle();
-    expect(find.text('局域网 / IP 直连'), findsOneWidget);
+    expect(find.text('连接到 192.0.2.5:52888'), findsOneWidget);
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
     expect(find.text('局域网 / IP 直连'), findsNothing);

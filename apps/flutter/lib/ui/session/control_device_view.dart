@@ -21,7 +21,7 @@ import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/device_confirmation.dart';
 import '../widgets/farlink_toast.dart';
-import '../widgets/macos_control_cursor.dart';
+import '../widgets/desktop_control_cursor.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'mcp_access.dart';
@@ -56,6 +56,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _zoomPercent = ValueNotifier(100);
   double _mobileZoomScale = 1.0;
   Offset _mobilePanOffset = Offset.zero;
+  final _androidOcclusion = ValueNotifier<EdgeInsets>(EdgeInsets.zero);
+  // Normalized picture position under the viewport center, independent of size.
+  Offset _androidFocus = const Offset(.5, .5);
   bool _mobileTrackpadMode = false;
   bool _mobileVirtualMouseVisible = false;
   Offset _mobileVirtualCursor = const Offset(0.5, 0.5);
@@ -1081,6 +1084,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     setState(() {
       _mobileZoomScale = 1.0;
       _mobilePanOffset = Offset.zero;
+      _androidFocus = const Offset(.5, .5);
     });
     _setZoom(1.0);
   }
@@ -1249,6 +1253,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       final confirmed = await showDeviceConfirmation(
         context: context,
         title: '断开远程连接',
+        confirmLabel: '断开',
         message: '确认退出当前远程控制会话并返回设备列表？',
         onSuppress: (value) => dontAskAgain = value,
         fallback: (dialog) => StatefulBuilder(
@@ -1277,7 +1282,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ),
       );
       if (confirmed && mounted) {
-        if (defaultTargetPlatform == TargetPlatform.macOS) {
+        if (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows) {
           final active = ref.read(farlinkControllerProvider).activeSession;
           if (active == null ||
               !active.isConnected ||
@@ -1300,6 +1306,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   @override
   void dispose() {
+    _androidOcclusion.dispose();
     _syncTrackpad(null);
     _exitMobileImmersiveLandscape();
     if (_listeningWindowManager) {
@@ -1506,6 +1513,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           context: context,
           builder: (_) => ConnectPasswordDialog(
             targetLabel: session.displayName,
+            isLan: true,
             initialViewOnly: session.watchOnly,
             viewOnlyLocked: session.viewOnlyLocked,
           ),
@@ -1535,6 +1543,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           activeTextureId: value.activeTextureId,
           fullscreen: value.fullscreen,
           mobileViewer: value.mobileViewer,
+          androidViewer: value.snapshot.local.platform == 'android',
           smallWindowMode: value.smallWindowMode,
           smallWindowOpacity: value.smallWindowOpacity,
           showStatsOverlay: value.showStatsOverlay,
@@ -1834,8 +1843,20 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final videoTop = state.mobileViewer || hasNativeNotchBar ||
         (state.fullscreen && !isMacFullscreen)
         ? 0.0 : barHeight;
-    final viewportStack = LayoutBuilder(
-      builder: (context, constraints) => Stack(
+    final androidControl = state.androidViewer && !session.watchOnly;
+    Widget buildViewport(BuildContext context, BoxConstraints constraints) {
+      final android = androidControl
+          ? _AndroidPicture(
+              viewport: constraints.biggest,
+              source: Size(session.width.toDouble(), session.height.toDouble()),
+              padding: MediaQuery.paddingOf(context),
+              ime: MediaQuery.viewInsetsOf(context).bottom,
+              controls: _androidOcclusion.value,
+              scale: _mobileZoomScale,
+              focus: _androidFocus,
+            )
+          : null;
+      return Stack(
         key: _surfaceKey,
         fit: StackFit.expand,
         children: [
@@ -1864,6 +1885,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 annotations: _annotations,
                 smallWindowMode: state.smallWindowMode,
                 mobileInsets: mobileInsets,
+                android: android,
                 mobileZoomScale: _mobileZoomScale,
                 mobilePanOffset: _mobilePanOffset,
                 mobileTrackpadMode: _mobileTrackpadMode,
@@ -1873,7 +1895,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 onMobileTransformChanged: (scale, pan) {
                   setState(() {
                     _mobileZoomScale = scale;
-                    _mobilePanOffset = pan;
+                    if (android == null) {
+                      _mobilePanOffset = pan;
+                    } else {
+                      _androidFocus = android.focusFor(pan, scale);
+                    }
                   });
                 },
                 onMobileVirtualCursorChanged: (norm) {
@@ -1953,7 +1979,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     }
                   }
                   if ((flag == 1 || flag == 3 || flag == 5) && _canFocusViewport) {
-                    if (!_focusNode.hasPrimaryFocus) {
+                    // Do not take focus from the Android IME when selecting
+                    // a remote field with the keyboard already open.
+                    if (!_focusNode.hasPrimaryFocus &&
+                        !(androidControl && _androidOcclusion.value.bottom > 0)) {
                       _focusNode.requestFocus();
                     }
                     if (_autoLockEscaped) {
@@ -2015,6 +2044,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           if (state.mobileViewer)
             MobileRemoteControlOverlay(
               key: _mobileControls,
+              pictureRect: texture != null && session.isConnected &&
+                      session.width > 0 && session.height > 0
+                  ? android?.picture
+                  : null,
+              availableRect: android?.available,
+              onOcclusionChanged: androidControl
+                  ? (insets) {
+                      if (mounted) _androidOcclusion.value = insets;
+                    }
+                  : null,
               duration: _elapsed,
               zoomScale: session.watchOnly ? _zoomScale : _mobileZoomScale,
               touchTrackpadMode: _mobileTrackpadMode,
@@ -2355,9 +2394,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
               ),
             ),
         ],
-      ),
-    );
+      );
+    }
 
+    // Measuring the keyboard and side panel must not rebuild the session root.
+    final viewportStack = androidControl
+        ? ListenableBuilder(
+            listenable: _androidOcclusion,
+            builder: (_, _) => LayoutBuilder(builder: buildViewport),
+          )
+        : LayoutBuilder(builder: buildViewport);
     final focusRoot = Focus(
       focusNode: _focusNode,
       autofocus: true,
@@ -2558,6 +2604,7 @@ class _VideoViewport extends StatelessWidget {
     required this.annotations,
     required this.smallWindowMode,
     required this.mobileInsets,
+    required this.android,
     required this.mobileZoomScale,
     required this.mobilePanOffset,
     required this.mobileTrackpadMode,
@@ -2604,6 +2651,7 @@ class _VideoViewport extends StatelessWidget {
   final ViewAnnotations annotations;
   final bool smallWindowMode;
   final EdgeInsets? mobileInsets;
+  final _AndroidPicture? android;
   final double mobileZoomScale;
   final Offset mobilePanOffset;
   final bool mobileTrackpadMode;
@@ -2736,10 +2784,11 @@ class _VideoViewport extends StatelessWidget {
               textureId: textureId!,
               hdr: mobileHdr,
               viewportSize: constraints.biggest,
-              fittedSize: fitted,
+              fittedSize: android?.fitted ?? fitted,
+              android: android,
               insets: insets,
               zoomScale: mobileZoomScale,
-              panOffset: mobilePanOffset,
+              panOffset: android?.picture.topLeft ?? mobilePanOffset,
               trackpadMode: mobileTrackpadMode,
               showVirtualCursor: mobileShowVirtualCursor,
               virtualCursorNorm: mobileVirtualCursor,
@@ -2842,12 +2891,75 @@ class _VideoViewport extends StatelessWidget {
   }
 }
 
+// Both the video and the floating controls are laid out in this Stack's local
+// logical pixels. Horizontal cutouts have already been consumed by SafeArea.
+class _AndroidPicture {
+  _AndroidPicture({
+    required Size viewport,
+    required Size source,
+    required EdgeInsets padding,
+    required double ime,
+    required EdgeInsets controls,
+    required double scale,
+    required Offset focus,
+  }) {
+    final width = math.max(0.0, viewport.width - controls.right);
+    final top = math.min(viewport.height, padding.top);
+    final inset = math.max(padding.bottom, ime + controls.bottom);
+    final bottom = math.max(top, viewport.height - inset);
+    // Keep the pinch anchor stable as the reset button appears and disappears.
+    _center = Offset(width / 2, (top + bottom) / 2);
+    available = Rect.fromLTRB(
+      0, math.min(top + controls.top, bottom), width, bottom,
+    );
+    // Opening the IME or switching quick-key tabs should reveal more pan
+    // range, without shrinking the desktop to the remaining strip of screen.
+    panAtFit = ime > 0 || controls.bottom > 0;
+    final fitArea = Size(
+      width > 0 ? width : viewport.width,
+      math.max(0.0, viewport.height - top - padding.bottom),
+    );
+    fitted = applyBoxFit(BoxFit.contain, source, fitArea).destination;
+    final size = fitted * scale;
+    final center = scale == 1 && !panAtFit ? const Offset(.5, .5) : focus;
+    final origin = _center - Offset(size.width * center.dx, size.height * center.dy);
+    picture = clampPan(origin, scale) & size;
+  }
+
+  late final Offset _center;
+  late final Rect available;
+  late final Size fitted;
+  late final Rect picture;
+  late final bool panAtFit;
+
+  Offset focusFor(Offset origin, double scale) {
+    if (fitted.isEmpty || (scale == 1 && !panAtFit)) return const Offset(.5, .5);
+    final delta = _center - origin;
+    return Offset(
+      delta.dx / (fitted.width * scale),
+      delta.dy / (fitted.height * scale),
+    );
+  }
+
+  // On each axis either edge can be brought flush with the clear area. A
+  // smaller picture stays inside it, a larger one covers it without gaps.
+  Offset clampPan(Offset origin, double scale) {
+    double limit(double value, double start, double end) =>
+        value.clamp(math.min(start, end), math.max(start, end));
+    final size = fitted * scale;
+    return Offset(
+      limit(origin.dx, available.left, available.right - size.width),
+      limit(origin.dy, available.top, available.bottom - size.height),
+    );
+  }
+}
+
 enum _MobileTwoFingerGesture { undecided, scrollWheel, pinchZoom }
 
 /// Mobile interactive viewport supporting:
 /// - Direct touch or virtual cursor trackpad single-finger control
 /// - Two-finger vertical & horizontal swipe -> remote vertical/horizontal wheel
-/// - Two-finger pinch -> smooth zoom (1.0x–4.0x) and focal-anchored pan
+/// - Two-finger pinch -> focal-anchored zoom (0.5x–4x on Android, 1x–4x on iOS)
 /// - Two-finger tap -> remote right-click
 class _MobileZoomPointerViewport extends StatefulWidget {
   const _MobileZoomPointerViewport({
@@ -2856,6 +2968,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
     required this.hdr,
     required this.viewportSize,
     required this.fittedSize,
+    required this.android,
     required this.insets,
     required this.zoomScale,
     required this.panOffset,
@@ -2871,6 +2984,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
   final bool hdr;
   final Size viewportSize;
   final Size fittedSize;
+  final _AndroidPicture? android;
   final EdgeInsets insets;
   final double zoomScale;
   final Offset panOffset;
@@ -2897,6 +3011,10 @@ class _MobileZoomPointerViewportState
   bool _primaryIsTouch = true;
   bool _useCurrentTransform = false;
   bool _trackpadMoved = false;
+  Offset? _pendingTrackpadCursor;
+  // Lock the gesture's meaning at Down. A panel closing during a pan must
+  // never turn its remaining movement into a remote mouse down.
+  bool _panGesture = false;
   bool _singleFingerPanning = false;
   bool _zoomedLongPressDragging = false;
   Timer? _zoomedLongPressTimer;
@@ -2939,12 +3057,28 @@ class _MobileZoomPointerViewportState
   @override
   void didUpdateWidget(covariant _MobileZoomPointerViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (_primaryPointer != null &&
-        (widget.viewportSize != oldWidget.viewportSize ||
-            widget.fittedSize != oldWidget.fittedSize ||
-            widget.insets != oldWidget.insets)) {
+    _pendingTrackpadCursor = null;
+    if (widget.viewportSize == oldWidget.viewportSize &&
+        widget.fittedSize == oldWidget.fittedSize &&
+        widget.insets == oldWidget.insets &&
+        widget.android?.available == oldWidget.android?.available) {
+      return;
+    }
+    if (_primaryPointer != null) {
       _flushPendingTouchDown();
       _useCurrentTransform = true;
+      if (_panGesture) {
+        _singleFingerPanStartPos = _lastPrimaryPos;
+        _singleFingerPanStartOffset = widget.panOffset;
+      }
+    }
+    if (widget.android != null && _twoFingerActive && _touchPoints.length == 2) {
+      _useCurrentTransform = true;
+      _twoFingerStartMid = _twoFingerLastMid = _midpoint();
+      _twoFingerStartDist = math.max(1.0, _pairDistance());
+      _pinchStartScale = widget.zoomScale;
+      _pinchStartPan = widget.panOffset;
+      _touchStartPoints.addAll(_touchPoints);
     }
   }
 
@@ -2970,8 +3104,59 @@ class _MobileZoomPointerViewportState
     }
   }
 
+  // The overlay clamps its arrow to the visible picture. Start each input
+  // there, even when a layout change moved the old cursor behind the IME.
+  // Multiple moves can arrive between two paints.
+  Offset _trackpadTarget([Offset delta = Offset.zero]) {
+    final android = widget.android;
+    final picture = _pictureRect;
+    var cursor = widget.virtualCursorNorm;
+    if (android != null) {
+      final visible = android.available.intersect(picture);
+      if (visible.isEmpty) return cursor;
+      cursor = _pendingTrackpadCursor ?? Offset(
+        cursor.dx.clamp(
+          (visible.left - picture.left) / picture.width,
+          (visible.right - picture.left) / picture.width,
+        ),
+        cursor.dy.clamp(
+          (visible.top - picture.top) / picture.height,
+          (visible.bottom - picture.top) / picture.height,
+        ),
+      );
+    }
+    final next = Offset(
+      (cursor.dx + delta.dx / picture.width).clamp(0.0, 1.0),
+      (cursor.dy + delta.dy / picture.height).clamp(0.0, 1.0),
+    );
+    if (android != null) {
+      _pendingTrackpadCursor = next;
+      if (delta != Offset.zero) {
+        // Continue moving across a zoomed desktop by scrolling the picture
+        // under the pointer when it reaches a clear edge.
+        final area = android.available;
+        final point = picture.topLeft +
+            Offset(next.dx * picture.width, next.dy * picture.height);
+        final edge = Offset(
+          point.dx.clamp(area.left, area.right),
+          point.dy.clamp(area.top, area.bottom),
+        );
+        if (point != edge) {
+          final pan = android.clampPan(picture.topLeft + (edge - point), widget.zoomScale);
+          widget.onTransformChanged(widget.zoomScale, pan);
+        }
+      }
+    }
+    if (delta != Offset.zero || next != widget.virtualCursorNorm) {
+      widget.onVirtualCursorChanged(next);
+    }
+    return next;
+  }
+
   void _emitTwoFingerScroll(Offset step) {
-    final norm = _lastValidNorm ?? widget.virtualCursorNorm;
+    final norm = widget.trackpadMode && widget.android != null
+        ? _trackpadTarget()
+        : _lastValidNorm ?? widget.virtualCursorNorm;
     final scaledDx = step.dx * _kMobileWheelGain;
     final scaledDy = step.dy * _kMobileWheelGain;
     final ax = scaledDx.abs();
@@ -2986,12 +3171,12 @@ class _MobileZoomPointerViewportState
     }
   }
 
-  Offset get _pictureOrigin => Offset(
+  Offset get _pictureOrigin => widget.android != null ? Offset.zero : Offset(
     (widget.viewportSize.width - widget.fittedSize.width) / 2,
     (widget.viewportSize.height - widget.fittedSize.height) / 2,
   );
 
-  Rect get _pictureRect => Rect.fromLTWH(
+  Rect get _pictureRect => widget.android?.picture ?? Rect.fromLTWH(
     _pictureOrigin.dx + widget.panOffset.dx,
     _pictureOrigin.dy + widget.panOffset.dy,
     widget.fittedSize.width * widget.zoomScale,
@@ -3022,16 +3207,17 @@ class _MobileZoomPointerViewportState
   }
 
   Offset _viewportToNorm(Offset vp) {
-    final pic = (vp - _pictureOrigin - widget.panOffset) / widget.zoomScale;
+    final picture = _pictureRect;
     final norm = Offset(
-      (pic.dx / widget.fittedSize.width).clamp(0.0, 1.0),
-      (pic.dy / widget.fittedSize.height).clamp(0.0, 1.0),
+      ((vp.dx - picture.left) / picture.width).clamp(0.0, 1.0),
+      ((vp.dy - picture.top) / picture.height).clamp(0.0, 1.0),
     );
     _lastValidNorm = norm;
     return norm;
   }
 
   Offset _clampPan(Offset pan, double scale) {
+    if (widget.android case final android?) return android.clampPan(pan, scale);
     if (scale <= 1.01) return Offset.zero;
     final scaledW = widget.fittedSize.width * scale;
     final scaledH = widget.fittedSize.height * scale;
@@ -3085,9 +3271,12 @@ class _MobileZoomPointerViewportState
     return (a - b).distance;
   }
 
+  bool _available(Offset position) =>
+      widget.android?.available.contains(position) ?? true;
+
   void _onPointerDown(PointerDownEvent event) {
     final pos = _resolveLocalPosition(event);
-    if (pos == null) return;
+    if (pos == null || !_available(pos)) return;
     if (event.kind == PointerDeviceKind.touch) {
       if (_touchPoints.isEmpty &&
           !widget.trackpadMode &&
@@ -3144,13 +3333,15 @@ class _MobileZoomPointerViewportState
     _singleFingerPanStartPos = pos;
     _singleFingerPanStartOffset = widget.panOffset;
 
-    if (_primaryIsTouch && widget.trackpadMode) {
-      return;
-    }
-    // When zoomed in (>1x), immediate single-finger drag pans the viewport;
-    // holding still for ~300ms enters remote left-button hold & drag; a short
-    // tap sends a remote left-click on PointerUp.
-    if (_primaryIsTouch && widget.zoomScale > 1.01) {
+    // A shrunken desktop or a keyboard at 1x also needs single-finger pan.
+    // A hold still starts a remote drag, and a short tap still clicks.
+    final android = widget.android;
+    _panGesture = _primaryIsTouch && !widget.trackpadMode &&
+        (android == null
+            ? widget.zoomScale > 1.01
+            : widget.zoomScale != 1 || android.panAtFit);
+    if (_primaryIsTouch && widget.trackpadMode) return;
+    if (_panGesture) {
       _cancelZoomedLongPress();
       final holdPointer = event.pointer;
       final holdPos = pos;
@@ -3244,25 +3435,22 @@ class _MobileZoomPointerViewportState
             // the cursor stationary for all subsequent wheel ticks.
             final startMid = _twoFingerStartMid ?? mid;
             final midNorm = widget.trackpadMode
-                ? widget.virtualCursorNorm
+                ? _trackpadTarget()
                 : _viewportToNorm(startMid);
             _sendNorm(0, midNorm);
           }
         }
 
         if (_twoFingerGesture == _MobileTwoFingerGesture.pinchZoom) {
-          final nextScale =
-              (_pinchStartScale * (curDist / _twoFingerStartDist))
-                  .clamp(1.0, 4.0);
+          final rawScale = (_pinchStartScale * (curDist / _twoFingerStartDist))
+              .clamp(widget.android == null ? 1.0 : 0.5, 4.0);
+          final nextScale = (rawScale - 1).abs() <= .01 ? 1.0 : rawScale;
           final startMid = _twoFingerStartMid ?? mid;
           final anchorPic =
               (startMid - _pictureOrigin - _pinchStartPan) / _pinchStartScale;
           final rawPan = mid - _pictureOrigin - anchorPic * nextScale;
           final clampedPan = _clampPan(rawPan, nextScale);
-          widget.onTransformChanged(
-            nextScale <= 1.01 ? 1.0 : nextScale,
-            nextScale <= 1.01 ? Offset.zero : clampedPan,
-          );
+          widget.onTransformChanged(nextScale, clampedPan);
         } else if (_twoFingerGesture == _MobileTwoFingerGesture.scrollWheel) {
           _emitTwoFingerScroll(justLockedScroll ? totalMidVec : midStep);
         }
@@ -3281,23 +3469,14 @@ class _MobileZoomPointerViewportState
         _trackpadMoved = true;
       }
       if (_trackpadMoved) {
-        final nextCursor = Offset(
-          (widget.virtualCursorNorm.dx +
-                  delta.dx / (widget.fittedSize.width * widget.zoomScale))
-              .clamp(0.0, 1.0),
-          (widget.virtualCursorNorm.dy +
-                  delta.dy / (widget.fittedSize.height * widget.zoomScale))
-              .clamp(0.0, 1.0),
-        );
-        widget.onVirtualCursorChanged(nextCursor);
-        _sendNorm(0, nextCursor);
+        _sendNorm(0, _trackpadTarget(delta));
       }
       return;
     }
 
-    // Zoomed-in single-finger: long-press-drag moves remote mouse with left
-    // button held; immediate drag pans the viewport without moving remote mouse.
-    if (_primaryIsTouch && widget.zoomScale > 1.01) {
+    // Long-press-drag moves the remote mouse with the left button held.
+    // Immediate drag pans without moving the remote mouse.
+    if (_panGesture) {
       if (_zoomedLongPressDragging) {
         final norm = _viewportToNorm(pos);
         _sendNorm(0, norm);
@@ -3355,7 +3534,7 @@ class _MobileZoomPointerViewportState
             final mid = _twoFingerLastMid ?? _twoFingerStartMid;
             if (mid != null) {
               final norm = widget.trackpadMode
-                  ? widget.virtualCursorNorm
+                  ? _trackpadTarget()
                   : _viewportToNorm(mid);
               _sendNorm(0, norm);
               _sendNorm(3, norm);
@@ -3384,11 +3563,12 @@ class _MobileZoomPointerViewportState
     if (mounted) {
       if (_primaryIsTouch && widget.trackpadMode) {
         if (!_trackpadMoved && event is PointerUpEvent) {
-          _sendNorm(0, widget.virtualCursorNorm);
-          _sendNorm(1, widget.virtualCursorNorm);
-          _sendNorm(2, widget.virtualCursorNorm);
+          final cursor = _trackpadTarget();
+          _sendNorm(0, cursor);
+          _sendNorm(1, cursor);
+          _sendNorm(2, cursor);
         }
-      } else if (_primaryIsTouch && widget.zoomScale > 1.01) {
+      } else if (_panGesture) {
         final wasDragging = _zoomedLongPressDragging;
         _cancelZoomedLongPress();
         if (wasDragging) {
@@ -3456,7 +3636,9 @@ class _MobileZoomPointerViewportState
       behavior: HitTestBehavior.opaque,
       onPointerHover: (event) {
         final pos = event.localPosition;
-        if (!pos.isFinite || !_pictureRect.contains(pos)) return;
+        if (!pos.isFinite || !_available(pos) || !_pictureRect.contains(pos)) {
+          return;
+        }
         _sendNorm(0, _viewportToNorm(pos));
       },
       onPointerDown: _onPointerDown,
@@ -3464,18 +3646,23 @@ class _MobileZoomPointerViewportState
       onPointerUp: _onPointerEnd,
       onPointerCancel: _onPointerEnd,
       onPointerSignal: (event) {
-        if (event is PointerScrollEvent && _pictureRect.contains(event.localPosition)) {
+        if (event is PointerScrollEvent &&
+            _available(event.localPosition) &&
+            _pictureRect.contains(event.localPosition)) {
           final norm = _viewportToNorm(event.localPosition);
-      if (event.scrollDelta.dy != 0) {
-        _sendNorm(7, norm, -event.scrollDelta.dy * 1.4);
-      }
-      if (event.scrollDelta.dx != 0) {
-        _sendNorm(8, norm, -event.scrollDelta.dx * 1.4);
-      }
+          if (event.scrollDelta.dy != 0) {
+            _sendNorm(7, norm, -event.scrollDelta.dy * 1.4);
+          }
+          if (event.scrollDelta.dx != 0) {
+            _sendNorm(8, norm, -event.scrollDelta.dx * 1.4);
+          }
         }
       },
       onPointerPanZoomUpdate: (event) {
-        if (!_pictureRect.contains(event.localPosition)) return;
+        if (!_available(event.localPosition) ||
+            !_pictureRect.contains(event.localPosition)) {
+          return;
+        }
         if ((event.scale - 1.0).abs() >= 0.01) return;
         final norm = _viewportToNorm(event.localPosition);
         if (event.localPanDelta.dy != 0) {
@@ -3502,7 +3689,10 @@ class _MobileZoomPointerViewportState
                       _AndroidHdrSurface(widget.textureId)
                     else
                       Texture(textureId: widget.textureId, filterQuality: FilterQuality.medium),
-                    if (widget.showVirtualCursor)
+                    // AndroidVirtualMouse paints the arrow in overlay space.
+                    // Keep sending cursor updates, but never scale a second
+                    // cursor with the video.
+                    if (widget.android == null && widget.showVirtualCursor)
                       Positioned(
                         left:
                             widget.virtualCursorNorm.dx *

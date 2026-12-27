@@ -139,6 +139,51 @@ void main() {
   });
 
   testWidgets(
+    'Windows preview uses local demo files and isolated session settings',
+    (tester) async {
+      final ctrl = PreviewController(windows: true);
+      final provider = ProviderContainer(
+        overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+      );
+      addTearDown(provider.dispose);
+      FarlinkAppState read() => provider.read(farlinkControllerProvider);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: provider,
+          child: const FarlinkApp(popOutSessions: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(ctrl.hasLiveCore, isFalse);
+      expect(read().snapshot.local.platform, 'windows');
+      ctrl.toggleDemoViewer();
+      await tester.pump();
+      expect(find.text('本机被控中'), findsOneWidget);
+      final viewer = read().snapshot.incomingSessions.single;
+      expect(
+        ctrl.disconnectIncoming(viewer.remoteId, viewer.ticket + 1),
+        isFalse,
+      );
+      expect(ctrl.disconnectIncoming(viewer.remoteId, viewer.ticket), isTrue);
+      expect(ctrl.setOpenAtLogin(false), isTrue);
+      expect(read().snapshot.local.preferences.openAtLogin, isFalse);
+      expect(
+        ctrl.fileTransferClient('120010001').localStart,
+        r'C:\Users\Demo\Downloads',
+      );
+
+      await tester.pumpAndSettle();
+      expect(find.text('本机被控中'), findsNothing);
+      final remote = ctrl.fileTransferClient('120010002');
+      expect(remote.remoteStart, '/Users/Demo/Desktop');
+      expect(ctrl.setRemotePreviewSource('screenshot'), isTrue);
+      expect(read().configuredRemotePreviewSource, 'screenshot');
+      await tester.pump(const Duration(seconds: 4));
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
     'Home, control, and transfer reuse the real views independently',
     (tester) async {
       tester.view.physicalSize = const Size(1120, 700);

@@ -1,6 +1,7 @@
 // Reuse the production iOS native archive, trust store, wire and TLS configuration.
 FARLINK_SOURCE_ROOT = $(PROJECT_DIR)/../../..
 FARLINK_NATIVE_IOS = $(PROJECT_DIR)/../../ios
+FARLINK_RELEASE_VERSION = $(ASSET_VERSION)
 ARCHS = arm64
 IPHONEOS_DEPLOYMENT_TARGET = 16.0
 CLANG_CXX_LANGUAGE_STANDARD = c++17

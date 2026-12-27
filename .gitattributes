@@ -2,3 +2,4 @@
 *.cpp linguist-language=C++
 *.lua linguist-language=Xmake
 scripts/mouse-probe/Start.cmd text eol=crlf
+apps/flutter/tool/preview/windows/Start.cmd text eol=crlf

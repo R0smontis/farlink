@@ -45,6 +45,17 @@ class AppDelegate: FlutterAppDelegate {
     NSApp.activate(ignoringOtherApps: true)
   }
 
+  @IBAction func showSettings(_ sender: NSMenuItem) {
+    showMainWindow()
+    guard let controller = mainFlutterWindow?.contentViewController as? FlutterViewController else {
+      return
+    }
+    FlutterMethodChannel(
+      name: "cn.farlink.app/main_menu",
+      binaryMessenger: controller.engine.binaryMessenger
+    ).invokeMethod("openSettings", arguments: nil)
+  }
+
   private func installStatusItem() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let image = NSImage(named: "StatusMark")

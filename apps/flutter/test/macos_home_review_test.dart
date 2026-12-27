@@ -86,6 +86,7 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
+  const desktops = TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows});
 
   testWidgets(
     'Assist routes default ports, full-width punctuation and device IDs through authentication',
@@ -112,7 +113,9 @@ void main() {
         await _tap(tester, find.text('取消'));
       }
     },
-    variant: mac,
+    variant: const TargetPlatformVariant({
+      TargetPlatform.windows, TargetPlatform.macOS, TargetPlatform.linux,
+    }),
   );
 
   testWidgets('Tool order is staged until done, and updates the Mac toolbar', (
@@ -172,7 +175,7 @@ void main() {
   }
 
   testWidgets(
-    'Mac zooms and blurs only the wallpaper, moving label and arrow apart and back',
+    'Desktop zooms and blurs only the wallpaper, moving label and arrow apart and back',
     (tester) async {
       await _open(tester);
       final label = find.text('进入桌面');
@@ -198,6 +201,8 @@ void main() {
       }
 
       await move(tester.getCenter(preview));
+      expect(tester.binding.mouseTracker.debugDeviceActiveCursor(mouse.device),
+          SystemMouseCursors.basic);
       await tester.pump(const Duration(milliseconds: 70));
       expect(
         tester.getCenter(label).dy,
@@ -220,7 +225,7 @@ void main() {
       expect(tester.widget<ImageFiltered>(blur).enabled, false);
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
 
   testWidgets('desktop preview and toolbar share a centered card', (
@@ -238,7 +243,7 @@ void main() {
     );
   }, variant: mac);
 
-  testWidgets('Mac toolbar tracks hover, press, exit and cancel on the first frame', (tester) async {
+  testWidgets('Desktop toolbar tracks hover, press, exit and cancel on the first frame', (tester) async {
     addTearDown(tester.view.reset);
     tester.view.devicePixelRatio = 2;
     tester.view.physicalSize = const Size(1840, 1360);
@@ -263,14 +268,16 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final files = find.byKey(const ValueKey('mac-tool-fileTransfer'));
-    final disabled = find.byKey(const ValueKey('mac-tool-shutdown'));
+    final win = defaultTargetPlatform == TargetPlatform.windows;
+    final prefix = win ? 'windows' : 'mac';
+    final files = find.byKey(ValueKey('$prefix-tool-fileTransfer'));
+    final disabled = find.byKey(ValueKey('$prefix-tool-shutdown'));
     final center = tester.getCenter(files);
     final text = find.descendant(of: files, matching: find.text('文件传输'));
     final icon = find.descendant(of: files, matching: find.byType(HomeIcon));
     expect(tester.getCenter(icon).dy, tester.getCenter(text).dy);
     expect(tester.getRect(text).left - tester.getRect(icon).right, 8);
-    expect(tester.widget<Text>(text).style?.fontSize, 15);
+    expect(tester.widget<Text>(text).style?.fontSize, win ? 14 : 15);
     Color? face(Finder button) {
       final decoration = tester.widget<Container>(button).decoration as BoxDecoration;
       return (decoration.gradient as LinearGradient?)?.colors.first;
@@ -307,7 +314,7 @@ void main() {
     expect(face(files), isNot(pressed));
     expect(opens, 1);
     await tester.pumpWidget(const SizedBox());
-  }, variant: mac);
+  }, variant: desktops);
 
   testWidgets('five launch tiles span the row at regular and uneven widths', (
     tester,
@@ -341,7 +348,7 @@ void main() {
   }, variant: mac);
 
   testWidgets(
-    'Mac launch icons and captions zoom together without moving the grid',
+    'Desktop launch icons and captions zoom together without moving the grid',
     (tester) async {
       await _open(tester);
       final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
@@ -391,11 +398,11 @@ void main() {
       expect(icons(HomeGlyph.removeApp), findsNWidgets(5));
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
 
   testWidgets(
-    'Mac launch tiles stay still when the system disables animations',
+    'Desktop launch tiles stay still when the system disables animations',
     (tester) async {
       final dispatcher = tester.binding.platformDispatcher;
       dispatcher.accessibilityFeaturesTestValue =
@@ -413,7 +420,7 @@ void main() {
       }
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
 
   testWidgets('All Devices groups collapse and reopen independently', (

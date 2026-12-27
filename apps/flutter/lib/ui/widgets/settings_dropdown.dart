@@ -12,11 +12,13 @@ class SettingsDropdown extends StatefulWidget {
     required this.selectedIndex,
     required this.onSelected,
     this.width,
+    this.compact = false,
     this.useHomeIcons = true,
   }) : assert(items.length > 0);
 
   final List<String> items;
   final double? width;
+  final bool compact;
   final bool useHomeIcons;
   final int selectedIndex;
   final ValueChanged<int> onSelected;
@@ -200,10 +202,10 @@ class _SettingsDropdownState extends State<SettingsDropdown> {
               onTap: _toggle,
               child: Container(
                 width: widget.width ?? 160,
-                height: 32,
+                height: widget.compact ? 24 : 32,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: BoxDecoration(
-                  color: tokens.workspaceBg,
+                  color: widget.compact ? tokens.cardBg : tokens.workspaceBg,
                   borderRadius: farlinkFieldRadius,
                   border: Border.all(
                     color: _focus.hasFocus ? tokens.brandBlue : tokens.border,
@@ -217,13 +219,13 @@ class _SettingsDropdownState extends State<SettingsDropdown> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: widget.compact ? 12 : 13,
                           color: tokens.textPrimary,
                         ),
                       ),
                     ),
                     if (widget.useHomeIcons)
-                      HomeIcon(HomeGlyph.down, size: 16, color: tokens.textPrimary)
+                      HomeIcon(HomeGlyph.down, size: widget.compact ? 12 : 16, color: tokens.textPrimary)
                     else
                       Icon(LucideIcons.chevronDown, size: 14, color: tokens.textSecondary),
                   ],

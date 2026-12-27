@@ -230,7 +230,6 @@ void main() {
         RemoteAssistPage(
           onConnectPartner: (_) {},
           onOpenSecuritySettings: () {},
-          onOpenLanConnect: () {},
         ),
       );
       expect(find.text('访问密码'), findsOneWidget);

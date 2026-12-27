@@ -151,7 +151,7 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await _show(tester, ctrl, RemoteAssistPage(onConnectPartner: (_) => ++connections,
-        onOpenSecuritySettings: () {}, onOpenLanConnect: () {}));
+        onOpenSecuritySettings: () {}));
     expect(reads, 0);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     ctrl.setClipboardAssistDetect(true);

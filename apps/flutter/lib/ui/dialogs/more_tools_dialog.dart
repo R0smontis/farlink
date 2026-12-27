@@ -8,6 +8,7 @@ import '../../theme/farlink_theme.dart';
 import '../split_home/device_tools.dart';
 import '../widgets/macos_dialog_button.dart';
 import '../widgets/home_icon.dart';
+import 'windows_tool_panel.dart';
 
 /// Device tools available for the selected device.
 class MoreToolsDialog extends StatelessWidget {
@@ -51,24 +52,29 @@ class MoreToolsDialog extends StatelessWidget {
         device.connected ||
         (device.lan && !device.presenceKnown);
 
-    if (isMacOS) {
+    if (isMacOS || defaultTargetPlatform == TargetPlatform.windows) {
       final active = online ?? isOnline;
-      return _MacToolPanel(
-        order: order ?? DeviceTool.defaults(active),
+      final tools = order ?? DeviceTool.defaults(active);
+      final actions = DeviceTool.actions(
+        device: device,
+        online: active,
+        powerSupported: powerSupported,
+        canWake: canWake,
+        onShutdown: onShutdown,
+        onReboot: onReboot,
+        onWatch: onWatchMode,
+        onFiles: onFileTransfer,
+        onPorts: onPortForward,
+        onWake: onWake,
+        onCopy: onCopyEndpoint,
+      );
+      if (isMacOS) {
+        return _MacToolPanel(order: tools, actions: actions, onSave: onSaveOrder);
+      }
+      return WindowsToolPanel(
+        order: tools,
+        actions: actions,
         onSave: onSaveOrder,
-        actions: DeviceTool.actions(
-          device: device,
-          online: active,
-          powerSupported: powerSupported,
-          canWake: canWake,
-          onShutdown: onShutdown,
-          onReboot: onReboot,
-          onWatch: onWatchMode,
-          onFiles: onFileTransfer,
-          onPorts: onPortForward,
-          onWake: onWake,
-          onCopy: onCopyEndpoint,
-        ),
       );
     }
     return ShadDialog(

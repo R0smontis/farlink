@@ -13,6 +13,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart'
     show CaptureSleepProtection, LocalDeviceState;
 import '../../core/local_preferences.dart';
+import '../../core/mcp/desktop_setup.dart';
 import '../../core/session_media.dart';
 import '../../core/server_certificate.dart';
 import '../../core/signaling_binding.dart';
@@ -24,7 +25,9 @@ import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/settings_dropdown.dart';
+import 'mcp_settings.dart';
 import 'receive_directory_setting.dart';
+import 'windows_home_layout.dart';
 
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
 /// `14-win-settings-security.png` + `04-settings-keyboard.png` / `05-settings-network.png`).
@@ -239,14 +242,156 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final isMobile = state.mobileViewer;
-    final visibleTabs = isMobile
-        ? const [(0, '常规'), (1, '安全'), (3, '网络')]
-        : const [(0, '常规'), (1, '安全'), (2, '键盘'), (3, '网络')];
-    final rawTab = state.settingsTab.clamp(0, 3);
-    final tab = visibleTabs.any((t) => t.$1 == rawTab)
-        ? rawTab
-        : visibleTabs.first.$1;
+    final windows = WindowsHome.enabled && !isMobile;
+    final visibleTabs = [
+      (0, '常规'),
+      (1, '安全'),
+      if (!isMobile) (2, '键盘'),
+      (3, '网络'),
+      if (!isMobile && McpDesktopSetup.supported) (4, 'MCP'),
+    ];
+    final tab = visibleTabs.any((t) => t.$1 == state.settingsTab)
+        ? state.settingsTab
+        : 0;
 
+    final tabs = Wrap(
+      spacing: windows ? 32 : 26,
+      runSpacing: 8,
+      children: [
+        for (final (index, label) in visibleTabs)
+          Semantics(
+            selected: tab == index,
+            button: true,
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  setState(() => _error = null);
+                  ctrl.setSettingsTab(index);
+                  if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
+                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: windows ? 14 : 13.5,
+                        height: windows ? 20 / 14 : null,
+                        fontWeight: tab == index ? FontWeight.w600 : FontWeight.w400,
+                        color: tab == index ? tokens.textPrimary : tokens.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    AnimatedContainer(
+                      duration: farlinkButtonFeedback,
+                      width: windows ? 16 : 20,
+                      height: windows ? 3 : 2.5,
+                      decoration: BoxDecoration(
+                        color: tokens.brandBlue.withValues(alpha: tab == index ? 1 : 0),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+    final heading = Text(
+      '设置',
+      style: TextStyle(
+        fontSize: windows ? 24 : 22,
+        fontWeight: FontWeight.w700,
+        color: tokens.textPrimary,
+      ),
+    );
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_error case final error?)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 8,
+              ),
+              decoration: BoxDecoration(
+                color: tokens.danger.withValues(alpha: 0.1),
+                borderRadius: farlinkFieldRadius,
+                border: Border.all(
+                  color: tokens.danger.withValues(alpha: 0.35),
+                ),
+              ),
+              child: Text(
+                error,
+                style: TextStyle(fontSize: 12.5, color: tokens.danger),
+              ),
+            ),
+          ),
+        AnimatedSwitcher(
+          duration: farlinkButtonFeedback,
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: KeyedSubtree(
+            key: ValueKey(tab),
+            child: switch (tab) {
+              1 => _buildSecurityTab(tokens, state, ctrl, isDark),
+              2 => const KeyboardShortcutSettings(useHomeIcons: true),
+              3 => _buildNetworkTab(tokens, state, ctrl, isDark),
+              4 => const McpSettings(),
+              _ => _buildGeneralTab(tokens, state, ctrl, isDark),
+            },
+          ),
+        ),
+      ],
+    );
+
+    if (windows) {
+      return LayoutBuilder(
+        builder: (_, box) {
+          final gutter = WindowsHome.gutter(box.maxWidth);
+          return ColoredBox(
+            color: WindowsHome.workspace(tokens),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: EdgeInsets.symmetric(horizontal: gutter),
+                  child: SizedBox(
+                    height: WindowsHome.heading,
+                    child: Align(alignment: Alignment.centerLeft, child: heading),
+                  ),
+                ),
+                Padding(
+                  padding: EdgeInsets.fromLTRB(gutter, 7, gutter, 16),
+                  child: tabs,
+                ),
+                Expanded(
+                  child: RawScrollbar(
+                    controller: _scrollCtrl,
+                    thumbVisibility: true,
+                    interactive: true,
+                    thickness: 3,
+                    radius: const Radius.circular(2),
+                    crossAxisMargin: 4,
+                    thumbColor: tokens.textSecondary.withValues(alpha: .55),
+                    child: SingleChildScrollView(
+                      controller: _scrollCtrl,
+                      padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 24),
+                      child: body,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    }
     return ColoredBox(
       color: isDark ? tokens.workspaceBg : const Color(0xFFF5F6F8),
       child: Align(
@@ -261,103 +406,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (!isMobile) ...[
-                  Text(
-                    '设置',
-                    style: TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                      color: tokens.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                ],
-                Row(
-                  children: [
-                    for (final (tabIndex, label) in visibleTabs)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 26),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              setState(() => _error = null);
-                              ctrl.setSettingsTab(tabIndex);
-                              if (_scrollCtrl.hasClients) {
-                                _scrollCtrl.jumpTo(0);
-                              }
-                            },
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  label,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: tab == tabIndex
-                                        ? FontWeight.w600
-                                        : FontWeight.w400,
-                                    color: tab == tabIndex
-                                        ? tokens.textPrimary
-                                        : tokens.textSecondary,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                AnimatedContainer(
-                                  duration: farlinkButtonFeedback,
-                                  width: 20,
-                                  height: 2.5,
-                                  decoration: BoxDecoration(
-                                    color: tab == tabIndex
-                                        ? tokens.brandBlue
-                                        : tokens.brandBlue.withValues(alpha: 0),
-                                    borderRadius: BorderRadius.circular(2),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+                if (!isMobile) ...[heading, const SizedBox(height: 16)],
+                tabs,
                 const SizedBox(height: 14),
-                if (_error case final error?)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: tokens.danger.withValues(alpha: 0.1),
-                        borderRadius: farlinkFieldRadius,
-                        border: Border.all(
-                          color: tokens.danger.withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Text(
-                        error,
-                        style: TextStyle(fontSize: 12.5, color: tokens.danger),
-                      ),
-                    ),
-                  ),
-                AnimatedSwitcher(
-                  duration: farlinkButtonFeedback,
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  child: KeyedSubtree(
-                    key: ValueKey(tab),
-                    child: switch (tab) {
-                      0 => _buildGeneralTab(tokens, state, ctrl, isDark),
-                      1 => _buildSecurityTab(tokens, state, ctrl, isDark),
-                      2 => const KeyboardShortcutSettings(useHomeIcons: true),
-                      _ => _buildNetworkTab(tokens, state, ctrl, isDark),
-                    },
-                  ),
-                ),
+                body,
               ],
             ),
           ),
@@ -365,6 +417,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       ),
     );
   }
+
+  Widget get _cardGap => SizedBox(height: WindowsHome.enabled ? WindowsHome.rowGap : 10);
 
   Widget _buildGeneralTab(
     FarlinkTokens tokens,
@@ -408,7 +462,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       isDark: isDark,
       children: [
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          padding: WindowsHome.enabled ? const EdgeInsets.fromLTRB(19, 13, 15, 13)
+              : const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
           child: isMobile
               ? Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -443,10 +498,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   children: [
                     HomeIcon(
                       HomeGlyph.palette,
-                      size: 18,
+                      size: WindowsHome.enabled ? 22 : 18,
                       color: tokens.textPrimary,
                     ),
-                    const SizedBox(width: 14),
+                    SizedBox(width: WindowsHome.enabled ? 18 : 14),
                     Expanded(
                       child: Text(
                         '外观模式',
@@ -468,7 +523,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         Padding(
           padding: isMobile
               ? const EdgeInsets.fromLTRB(16, 12, 16, 14)
-              : const EdgeInsets.fromLTRB(48, 13, 16, 13),
+              : EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 13, 16, 13),
           child: isMobile
               ? Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -550,7 +605,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         if (!isMobile &&
             (preferences.themeMode == null || preferences.accentColor == null))
           Padding(
-            padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
+            padding: EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 12, 16, 12),
             child: Text('当前客户端的外观更改仅本次有效。',
                 style: TextStyle(fontSize: 12, color: tokens.textMuted)),
           ),
@@ -572,7 +627,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         if (savePreviews == true && previewSource != null)
           Padding(
-            padding: EdgeInsets.fromLTRB(isMobile ? 16 : 48, 10, 16, 12),
+            padding: EdgeInsets.fromLTRB(isMobile ? 16 : WindowsHome.enabled ? 59 : 48, 10, 16, 12),
             child: Row(
               children: [
                 Expanded(
@@ -771,11 +826,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         isReady ||
         (dlStatus == 'failed' && (preferences.updateError ?? '').isNotEmpty);
 
+    final windows = WindowsHome.enabled;
+    final about = _SettingsLinkRow(
+      icon: HomeGlyph.about,
+      title: '关于 Farlink',
+      detail: '版本 ${local.version}',
+      onPressed: () => showFarlinkAboutDialog(context, local),
+    );
+    final confirmClose = _WinSwitchRow(
+      icon: windows ? HomeGlyph.logout : null,
+      indentWithoutIcon: true,
+      title: '关闭远控窗口弹窗确认',
+      value: !state.skipCloseSessionConfirm,
+      onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        appearanceCard,
-        const SizedBox(height: 10),
+        if (!windows) ...[appearanceCard, _cardGap],
         _WinCard(
           isDark: isDark,
           children: [
@@ -791,7 +859,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               enabled: preferences.loginItemStatus != 'unavailable',
               onChanged: ctrl.setOpenAtLogin,
             ),
-            if (local.platform == 'macos')
+            if (!windows && local.platform == 'macos')
               _WinSwitchRow(
                 indentWithoutIcon: true,
                 title: '关闭主窗口时隐藏到菜单栏托盘',
@@ -799,12 +867,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 value: state.closeToTray,
                 onChanged: ctrl.setCloseToTray,
               ),
-            _WinSwitchRow(
-              indentWithoutIcon: true,
-              title: '关闭远控窗口弹窗确认',
-              value: !state.skipCloseSessionConfirm,
-              onChanged: (v) => ctrl.setSkipCloseSessionConfirm(!v),
-            ),
+            if (!windows) confirmClose,
             _WinSwitchRow(
               indentWithoutIcon: true,
               title: '向直连设备提供本机唤醒地址',
@@ -823,7 +886,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -831,7 +894,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               icon: HomeGlyph.display,
               title: '防止被控端休眠',
               subtitle: switch (local.captureSleepProtection) {
-                CaptureSleepProtection.notRequested || CaptureSleepProtection.requestAccepted => null,
+                CaptureSleepProtection.notRequested || CaptureSleepProtection.requestAccepted =>
+                  windows ? '被控期间保持电脑唤醒，避免休眠中断连接。' : null,
                 CaptureSleepProtection.requestUnconfirmed => '无法确认系统已接受休眠保护请求。',
                 CaptureSleepProtection.unsupported => '当前客户端无法报告休眠保护请求状态。',
               },
@@ -840,7 +904,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -865,7 +929,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
             if (updateStatus != null && showUpdateDetails)
               Padding(
-                padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
+                padding: EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 12, 16, 12),
                 child: Builder(
                   builder: (_) {
                     final dlBytes = preferences.updateDownloadedBytes ?? 0;
@@ -968,15 +1032,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   },
                 ),
               ),
-            _SettingsLinkRow(
-              icon: HomeGlyph.about,
-              title: '关于 Farlink',
-              detail: '版本 ${local.version}',
-              onPressed: () => showFarlinkAboutDialog(context, local),
-            ),
+            if (!windows) about,
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -991,7 +1050,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -1006,13 +1065,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
-        previewCard,
-        const SizedBox(height: 10),
+        _cardGap,
+        if (!windows) ...[previewCard, _cardGap],
         _WinCard(
           isDark: isDark,
           children: const [ReceiveDirectorySetting()],
         ),
+        if (windows) ...[
+          _cardGap,
+          previewCard,
+          _cardGap,
+          _WinCard(isDark: isDark, children: [confirmClose]),
+          _cardGap,
+          appearanceCard,
+          _cardGap,
+          _WinCard(isDark: isDark, children: [about]),
+        ],
       ],
     );
   }
@@ -1078,7 +1146,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -1093,7 +1161,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -1107,15 +1175,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               onChanged: ctrl.setConfirmIncomingConnections,
             ),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              padding: WindowsHome.enabled ? const EdgeInsets.fromLTRB(19, 14, 15, 14)
+                  : const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
               child: Row(
                 children: [
                   HomeIcon(
                     HomeGlyph.lock,
-                    size: 18,
+                    size: WindowsHome.enabled ? 22 : 18,
                     color: tokens.textPrimary,
                   ),
-                  const SizedBox(width: 14),
+                  SizedBox(width: WindowsHome.enabled ? 18 : 14),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1123,7 +1192,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         Text(
                           '远程协助验证',
                           style: TextStyle(
-                            fontSize: 13.5,
+                            fontSize: WindowsHome.enabled ? 14 : 13.5,
                             fontWeight: FontWeight.w500,
                             color: tokens.textPrimary,
                           ),
@@ -1144,7 +1213,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -1161,7 +1230,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ],
         ),
         if (microphonePlayback != null) ...[
-          const SizedBox(height: 10),
+          _cardGap,
           _WinCard(
             isDark: isDark,
             children: [
@@ -1178,7 +1247,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ],
           ),
         ],
-        const SizedBox(height: 10),
+        _cardGap,
         _WinCard(
           isDark: isDark,
           children: [
@@ -1194,7 +1263,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ],
         ),
         if (!state.mobileViewer) ...[
-          const SizedBox(height: 10),
+          _cardGap,
           _WinCard(
             isDark: isDark,
             children: [
@@ -1210,7 +1279,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
               if (appLock?.enabled == true)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(48, 12, 16, 12),
+                  padding: EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 12, 16, 12),
                   child: Wrap(
                     spacing: 8,
                     runSpacing: 8,
@@ -1285,6 +1354,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       _ => '适用于信令连接和更新检查。',
     };
     final isMobile = state.mobileViewer;
+    final windows = WindowsHome.enabled && !isMobile;
+    final showProxyStatus = !windows || savedProxy == null ||
+        mode != NetworkProxyMode.direct || preferences.signalProxyStatus != 'direct';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1293,7 +1365,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              padding: windows ? const EdgeInsets.fromLTRB(19, 15, 15, 15)
+                  : const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1301,15 +1374,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     children: [
                       HomeIcon(
                         HomeGlyph.network,
-                        size: 18,
+                        size: windows ? 22 : 18,
                         color: tokens.textPrimary,
                       ),
-                      const SizedBox(width: 14),
+                      SizedBox(width: windows ? 18 : 14),
                       Expanded(
                         child: Text(
                           '代理设置',
                           style: TextStyle(
-                            fontSize: 13.5,
+                            fontSize: windows ? 14 : 13.5,
                             fontWeight: FontWeight.w500,
                             color: tokens.textPrimary,
                           ),
@@ -1318,20 +1391,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       if (savedProxy != null)
                         SettingsDropdown(
                           items: proxyModes,
+                          width: windows ? 120 : null,
+                          compact: windows,
                           selectedIndex: mode.needsEndpoint ? 2 : mode.index,
                           onSelected: (i) => _editProxy(i == 2 && savedProxy.mode.needsEndpoint
                               ? savedProxy.mode : NetworkProxyMode.values[i]),
                         ),
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 32),
-                    child: Text(
-                      savedProxy == null ? '当前客户端不提供代理设置。' : proxyDetail,
-                      style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                  if (showProxyStatus) ...[
+                    const SizedBox(height: 8),
+                    Padding(
+                      padding: EdgeInsets.only(left: windows ? 40 : 32),
+                      child: Text(
+                        savedProxy == null ? '当前客户端不提供代理设置。' : proxyDetail,
+                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                      ),
                     ),
-                  ),
+                  ],
                   if (savedProxy != null)
                     AnimatedSize(
                       duration: MediaQuery.disableAnimationsOf(context)
@@ -1363,7 +1440,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             )),
                           ])
                             Padding(
-                              padding: const EdgeInsets.only(left: 32, top: 12),
+                              padding: EdgeInsets.only(left: windows ? 40 : 32, top: 12),
                               child: Row(children: [
                                 SizedBox(width: 64, child: Text(label)),
                                 Expanded(child: field),
@@ -1403,7 +1480,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
+        _cardGap,
         ],
         _WinCard(
           isDark: isDark,
@@ -1419,7 +1496,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(48, 4, 16, 10),
+                  padding: EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 4, 16, 10),
                   child: ShadButton.outline(
                     size: ShadButtonSize.sm,
                     onPressed: () => _importBinding(ctrl),
@@ -1431,7 +1508,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(48, 4, 16, 10),
+                  padding: EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 4, 16, 10),
                   child: ShadButton(
                     size: ShadButtonSize.sm,
                     onPressed: () => _saveSelfHosted(ctrl),
@@ -1443,7 +1520,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               Padding(
                 padding: isMobile
                     ? const EdgeInsets.fromLTRB(16, 10, 16, 14)
-                    : const EdgeInsets.fromLTRB(48, 12, 16, 14),
+                    : EdgeInsets.fromLTRB(WindowsHome.enabled ? 59 : 48, 12, 16, 14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -1775,19 +1852,20 @@ class _SettingsLinkRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final windows = WindowsHome.enabled;
     return ShadButton.ghost(
       expands: true,
-      height: 48,
-      padding: const EdgeInsets.symmetric(horizontal: 16),
+      height: windows ? 56 : 48,
+      padding: windows ? const EdgeInsets.only(left: 19, right: 15) : const EdgeInsets.symmetric(horizontal: 16),
       onPressed: onPressed,
       child: Row(
         children: [
-          HomeIcon(icon, size: 18, color: tokens.textPrimary),
-          const SizedBox(width: 14),
+          HomeIcon(icon, size: windows ? 22 : 18, color: tokens.textPrimary),
+          SizedBox(width: windows ? 18 : 14),
           Text(
             title,
             style: TextStyle(
-              fontSize: 13.5,
+              fontSize: windows ? 14 : 13.5,
               fontWeight: FontWeight.w500,
               color: tokens.textPrimary,
             ),
@@ -1826,7 +1904,7 @@ class _WinCard extends StatelessWidget {
     return Container(
       decoration: BoxDecoration(
         color: isDark ? tokens.cardBg : const Color(0xFFFFFFFF),
-        borderRadius: farlinkPanelRadius,
+        borderRadius: WindowsHome.enabled ? WindowsHome.cardRadius : farlinkPanelRadius,
         border: Border.all(color: tokens.border),
       ),
       child: Column(
@@ -1875,24 +1953,29 @@ class _WinSwitchRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    return Padding(
-      padding: EdgeInsets.symmetric(horizontal: 16, vertical: subtitle == null ? 11 : 14),
+    final windows = WindowsHome.enabled;
+    return Container(
+      constraints: windows ? const BoxConstraints(minHeight: 70) : null,
+      padding: windows
+          ? const EdgeInsets.fromLTRB(19, 10, 15, 10)
+          : EdgeInsets.symmetric(horizontal: 16, vertical: subtitle == null ? 11 : 14),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           if (icon case final glyph?) ...[
-            HomeIcon(glyph, size: 18, color: tokens.textPrimary),
-            const SizedBox(width: 14),
+            HomeIcon(glyph, size: windows ? 22 : 18, color: tokens.textPrimary),
+            SizedBox(width: windows ? 18 : 14),
           ] else if (indentWithoutIcon)
-            const SizedBox(width: 32),
+            SizedBox(width: windows ? 40 : 32),
           Expanded(
             child: Column(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   title,
                   style: TextStyle(
-                    fontSize: 13.5,
+                    fontSize: windows ? 14 : 13.5,
                     fontWeight: FontWeight.w500,
                     color: tokens.textPrimary,
                   ),
@@ -1904,7 +1987,7 @@ class _WinSwitchRow extends StatelessWidget {
                     children: [
                       Text(
                         subtitle!,
-                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
+                        style: TextStyle(fontSize: 12, color: windows ? tokens.textSecondary : tokens.textMuted),
                       ),
                       if (linkLabel != null && onLinkTap != null) ...[
                         const SizedBox(width: 6),
@@ -1934,9 +2017,25 @@ class _WinSwitchRow extends StatelessWidget {
           ],
           if (value case final saved?) ...[
             const SizedBox(width: 12),
+            if (windows) ...[
+              ExcludeSemantics(
+                child: Text(saved ? '开' : '关',
+                    style: TextStyle(fontSize: 14, color: enabled ? tokens.textPrimary : tokens.textMuted)),
+              ),
+              const SizedBox(width: 12),
+            ],
             Semantics(
               label: title,
-              child: ShadSwitch(value: saved, enabled: enabled, onChanged: onChanged),
+              child: ShadSwitch(
+                value: saved,
+                enabled: enabled,
+                onChanged: onChanged,
+                width: windows ? 40 : null,
+                height: windows ? 20 : null,
+                margin: windows ? 4 : null,
+                thumbColor: windows && !saved ? tokens.textSecondary : null,
+                uncheckedTrackColor: windows ? tokens.border : null,
+              ),
             ),
           ],
         ],

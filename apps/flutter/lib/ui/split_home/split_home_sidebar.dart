@@ -89,10 +89,12 @@ class SplitHomeSidebar extends ConsumerWidget {
     super.key,
     required this.onOpenSettings,
     required this.onOpenDevice,
+    this.incomingBanner,
   });
 
   final VoidCallback onOpenSettings;
   final ValueChanged<DeviceEntry> onOpenDevice;
+  final Widget? incomingBanner;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -221,7 +223,8 @@ class SplitHomeSidebar extends ConsumerWidget {
                     ),
                   ),
                 ),
-          if (!state.mobileViewer) const IncomingSessionsButton(),
+          if (!state.mobileViewer)
+            incomingBanner ?? const IncomingSessionsButton(),
           Expanded(
             child: ListView.builder(
               padding: _windows
@@ -406,7 +409,9 @@ class _SidebarDeviceRowState extends State<_SidebarDeviceRow> {
   bool _hovered = false;
 
   Widget _deviceGesture(Widget child) {
-    if (!_isMacOS) return GestureDetector(onTap: widget.onTap, child: child);
+    if (!_isMacOS && !_windows) {
+      return GestureDetector(onTap: widget.onTap, child: child);
+    }
     // A competing double-tap recognizer would delay every single selection.
     // Count completed primary clicks on this device's keyed row instead.
     return Semantics(

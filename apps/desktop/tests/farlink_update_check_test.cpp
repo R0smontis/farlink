@@ -1,4 +1,4 @@
-#include "release_check.h"
+#include "github_release_client.h"
 #include "update_session_recovery.h"
 
 #include <chrono>
@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -44,6 +45,18 @@ void CheckSelection() {
   Require(DefaultUpdateChannel("v1.7.7-beta.6+local.012") == UpdateChannel::beta &&
               DefaultUpdateChannel("1.7.7-rc.1") == UpdateChannel::beta,
           "Every valid prerelease version must default to the beta channel");
+
+  const auto previews = json::array({Release("v1.8.1-pre.9.11", true),
+      Release("v1.8.1-pre.10.1", true), Release("v1.8.1-pre.10.2", true)}).dump();
+  Require(SelectRelease("1.8.1-pre.9.99+local", previews).tag == "v1.8.1-pre.10.2" &&
+              SelectRelease("1.8.1-pre.10.1", previews).tag == "v1.8.1-pre.10.2" &&
+              SelectRelease("1.8.1-pre.10.2+build", previews).tag.empty() &&
+              SelectRelease("1.8.1-pre.9", previews, UpdateChannel::stable).tag.empty(),
+          "Compare pre numbers and attempts numerically, ignoring build metadata and honoring stable");
+  Require(SelectRelease("1.8.0-beta.8.pre.9.1", json::array({
+              Release("v1.8.0-beta.8.pre.10.1", true)}).dump()).tag ==
+              "v1.8.0-beta.8.pre.10.1",
+          "An existing beta prefix must not hide a newer pre number");
 
   const auto betas = json::array({Release("v1.7.7-beta.9", true),
       Release("v1.7.7-beta.10", true), Release("v1.7.7-beta.6", true),
@@ -322,6 +335,176 @@ void CheckAssetSelectionAndSecurity() {
   }
 }
 
+using namespace crossdesk::updates::detail;
+using Kind = ReleaseDocumentKind;
+const std::string kList = "/R0smontis/farlink/releases";
+const std::string kAssets = kList + "/expanded_assets/";
+const std::string kApi = "/repos/R0smontis/farlink/releases?per_page=100";
+const ReleasePlatform kMac{ReleasePlatform::Os::macos, "arm64", false};
+
+std::string Section(const std::string& tag, const std::string& badge = "") {
+  return "<section data-release-anchor='release-" + tag + "'><a href='" + kList +
+         "/tag/" + tag + "'>Farlink</a><span class='Label'> " + badge +
+         " </span><div class='markdown-body'><span>Pre-release</span></div>"
+         "<include-fragment loading='lazy' src='https://github.com" +
+         kAssets + tag + "'></include-fragment></section>";
+}
+
+std::string AssetLink(const std::string& tag, const std::string& name) {
+  return "<a href='" + kList + "/download/" + tag + "/" + name + "'>download</a>";
+}
+
+struct Response {
+  Kind kind;
+  std::string path;
+  int status;
+  std::string body;
+  std::string location = {};
+  CheckError error = CheckError::none;
+};
+
+crossdesk::updates::CheckResult Replay(
+    std::string_view current, UpdateChannel channel, const ReleasePlatform& platform,
+    const std::vector<Response>& responses,
+    Deadline deadline = std::chrono::steady_clock::now() + crossdesk::updates::kCheckDeadline) {
+  size_t index = 0;
+  auto result = CheckGitHubReleases(current, channel, platform, deadline,
+      [&](Kind kind, const std::string& path, Deadline until) {
+        Require(index < responses.size(), "Unexpected request after replay ended");
+        const auto& expected = responses[index++];
+        Require(kind == expected.kind && path == expected.path, "Wrong endpoint or request order");
+        Require(until <= deadline && until <= std::chrono::steady_clock::now() + std::chrono::seconds(2),
+                "Each endpoint must respect both the check deadline and its request budget");
+        ReleaseDocument doc;
+        doc.result.error = expected.error;
+        doc.result.http_status = expected.status;
+        doc.body = expected.body;
+        doc.location = expected.location;
+        return doc;
+      });
+  Require(index == responses.size(), "Expected more requests during replay");
+  return result;
+}
+
+void CheckWebReleases() {
+  const auto beta = UpdateChannel::beta;
+  const auto stable = UpdateChannel::stable;
+  const std::string next = "<a rel='next' href='" + kList + "?page=2'>Next</a>";
+  const std::string tag = "v1.8.1-pre.10";
+  const std::string name = "farlink-macos-arm64-1.8.1-pre.10.dmg";
+  const auto mac = AssetLink(tag, name) + AssetLink(tag, "SHA256SUMS") +
+                   AssetLink(tag, "SHA256SUMS.macos.txt");
+  const auto page = Section("v1.8.1-pre.9") + next;
+  const auto update = Replay("1.8.1-pre.9", beta, kMac, {
+      {Kind::releases, kList, 200, page},
+      {Kind::releases, kList + "?page=2", 200, Section(tag) + Section("v9.0.0", "Draft")},
+      {Kind::assets, kAssets + tag, 200, mac}});
+  Require(update.HasVerifiedAsset() && update.tag == tag && update.asset.name == name &&
+              update.checksums_name == "SHA256SUMS.macos.txt" &&
+              update.asset.download_url == std::string(kDownloadBase) + tag + "/" + name,
+          "The second page can contain a higher pre number, with no API request");
+  const auto partial = Replay("1.8.1-pre.9", beta, kMac, {
+      {Kind::releases, kList, 200, Section(tag) + next},
+      {Kind::releases, kList + "?page=2", 502, Section("v9.0.0")},
+      {Kind::assets, kAssets + tag, 200, mac}});
+  Require(partial.tag == tag && partial.HasVerifiedAsset(),
+          "Failure on a later page must not discard an earlier valid release");
+  std::vector<Response> limited;
+  for (int page_number = 1; page_number <= 4; ++page_number) {
+    const auto path = page_number == 1 ? kList : kList + "?page=" + std::to_string(page_number);
+    limited.push_back({Kind::releases, path, 200,
+        Section("v1.8." + std::to_string(page_number)) + Section("v1.7.9") +
+        "<a rel='next' href='" + kList + "?page=" + std::to_string(page_number + 1) + "'>Next</a>"});
+  }
+  for (int number = 4; number > 0; --number) {
+    const std::string version = "v1.8." + std::to_string(number);
+    limited.push_back({Kind::assets, kAssets + version, 200,
+                       AssetLink(version, "farlink-macos-arm64-" + version + ".dmg")});
+  }
+  limited.push_back({Kind::api, kApi, 503, ""});
+  const auto manual = Replay("1.7.8", stable, kMac, limited);
+  Require(manual.tag == "v1.8.4" && !manual.HasVerifiedAsset() && manual.checksums_url.empty(),
+          "Bound pagination and keep only the manual link if all packages lack checksums");
+  const auto filtered = Section(tag) + Section("v1.8.2", "Pre-release") +
+      "<!--" + Section("v5.0.0") + "--><script>" + Section("v6.0.0") + "</script>" +
+      "<a rel='next' href='https://evil.example" + kList + "?page=2'>Next</a>";
+  const auto current = Replay("1.8.1-pre.9", stable, kMac, {{Kind::releases, kList, 200, filtered}});
+  Require(current.error == CheckError::none && current.tag.empty(),
+          "Stable must skip GitHub flags and prerelease tags, and reject external pagination");
+  const auto flagged = Replay("1.8.1-pre.9", stable, kMac, {
+      {Kind::releases, kList, 200, filtered + next},
+      {Kind::releases, kList + "?page=2", 200, Section("v1.8.1")},
+      {Kind::assets, kAssets + "v1.8.1", 200, AssetLink("v1.8.1", "SHA256SUMS") +
+          AssetLink("v1.8.1", "farlink-macos-arm64-v1.8.1.dmg")}});
+  Require(flagged.tag == "v1.8.1" && flagged.HasVerifiedAsset(),
+          "Explicit stable on pre must find the real stable release past prereleases");
+
+  const auto setup = AssetLink(tag, "farlink-windows-x64-1.8.1-pre.10-setup.exe");
+  const auto portable = AssetLink(tag, "farlink-windows-x64-1.8.1-pre.10-portable.zip");
+  for (bool is_portable : {false, true}) {
+    const auto windows = Replay("1.8.1-pre.9", beta,
+        {ReleasePlatform::Os::windows, "x64", is_portable}, {
+        {Kind::releases, kList, 200, Section("v1.8.2") + Section(tag)},
+        {Kind::assets, kAssets + "v1.8.2", 200, AssetLink("v1.8.2", "SHA256SUMS") +
+            AssetLink("v1.8.2", "farlink-windows-arm64-1.8.2-setup.exe")},
+        {Kind::assets, kAssets + tag, 200, setup + portable + AssetLink(tag, "SHA256SUMS")}});
+    Require(windows.tag == tag && windows.HasVerifiedAsset() &&
+                windows.asset.kind == (is_portable ? UpdateAssetKind::windows_portable_zip
+                                                   : UpdateAssetKind::windows_setup_exe),
+            "A newer release for a different architecture must not hide a usable Windows package");
+  }
+  const auto unsafe = Replay("1.8.1-pre.9", beta, kMac, {
+      {Kind::releases, kList, 200, Section(tag)},
+      {Kind::assets, kAssets + tag, 200, "<!--" + mac + "--><script>" + mac + "</script>" +
+          AssetLink("v1.8.1-pre.11", name) + AssetLink(tag, name + "?spoof") +
+          "<a href='https://evil.example" + kList + "/download/" + tag + "/" + name +
+          "'></a>" + AssetLink(tag, "SHA256SUMS")},
+      {Kind::api, kApi, 0, "", "", CheckError::timeout}});
+  Require(unsafe.tag == tag && !unsafe.HasVerifiedAsset() && unsafe.asset.download_url.empty(),
+          "Spoofed links must only leave a manual release page when the API times out");
+
+  const auto atom = Replay("1.8.1-pre.9", beta, kMac, {
+      {Kind::releases, kList, 503, Section("v9.0.0")},
+      {Kind::atom, kList + ".atom", 200, "<feed xmlns='http://www.w3.org/2005/Atom'>"
+          "<entry><link rel='alternate' href='" + std::string(kReleasePage) + tag + "'/></entry></feed>"},
+      {Kind::assets, kAssets + tag, 200, mac}});
+  Require(atom.tag == tag && atom.HasVerifiedAsset(), "A non-200 list must fall back to Atom on beta");
+  const auto latest = Replay("1.8.0", stable, kMac, {
+      {Kind::releases, kList, 200, "<html>Sign in</html>"},
+      {Kind::latest, kList + "/latest", 302, "", kList + "/tag/v1.8.1"},
+      {Kind::assets, kAssets + "v1.8.1", 200, AssetLink("v1.8.1", "SHA256SUMS") +
+          AssetLink("v1.8.1", "farlink-macos-arm64-1.8.1.dmg")}});
+  Require(latest.tag == "v1.8.1" && latest.HasVerifiedAsset(),
+          "Stable can use a validated latest redirect when the releases page is malformed");
+
+  auto good = Release(tag, true);
+  for (const auto& file : {name, std::string("SHA256SUMS")}) {
+    good["assets"].push_back({{"name", file},
+        {"browser_download_url", std::string(kDownloadBase) + tag + "/" + file}});
+  }
+  auto wrong = Release("v1.8.2");
+  for (const auto& file : {name, std::string("SHA256SUMS")}) {
+    wrong["assets"].push_back({{"name", file},
+        {"browser_download_url", std::string(kDownloadBase) + "v1.8.2/" + file}});
+  }
+  const auto api = Replay("1.8.1-pre.9", beta, kMac, {
+      {Kind::releases, kList, 200, Section(tag)},
+      {Kind::assets, kAssets + tag, 404, mac},
+      {Kind::api, kApi, 200, json::array({wrong, good}).dump()}});
+  Require(api.tag == tag && api.HasVerifiedAsset(),
+          "Ignore non-200 assets and prefer a verified API package matching its release tag");
+  const auto failed = Replay("1.8.0", stable, kMac, {
+      {Kind::releases, kList, 0, "", "", CheckError::timeout},
+      {Kind::latest, kList + "/latest", 302, "", "https://evil.example" + kList + "/tag/v5.0.0"},
+      {Kind::api, kApi, 429, "[]"}});
+  Require(failed.error == CheckError::rate_limited && failed.http_status == 429,
+          "An unsafe redirect and failed API must not report up to date");
+  Require(Replay("bad", stable, kMac, {}).error == CheckError::invalid_version &&
+              Replay("1.8.0", stable, kMac, {}, std::chrono::steady_clock::now()).error ==
+                  CheckError::timeout,
+          "Invalid versions and expired checks must not make requests");
+}
+
 void CheckSessionRecoveryAndHostReconnect() {
   using namespace crossdesk::updates;
   const auto manifest_dir =
@@ -390,9 +573,11 @@ int main(int argc, char** argv) {
     }
     if (result.tag.empty()) std::cout << "Up to date\n";
     else std::cout << result.tag << '\n' << result.release_url << '\n';
+    if (result.HasVerifiedAsset()) std::cout << result.asset.name << ' ' << result.checksums_name << '\n';
     return 0;
   }
   CheckSelection();
+  CheckWebReleases();
   CheckAssetSelectionAndSecurity();
   CheckSessionRecoveryAndHostReconnect();
   return 0;

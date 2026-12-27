@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart' show Clipboard, HardwareKeyboard, LogicalKeyboardKey;
 import 'package:flutter/gestures.dart'
@@ -18,6 +19,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/mobile_page_route.dart';
 import 'macos_transfer_window.dart';
+import 'windows_transfer_window.dart';
 
 part 'mobile_file_transfer.dart';
 
@@ -143,6 +145,13 @@ class _QuickAccessItem {
   final IconData icon;
 }
 
+Widget _transferFrame(String name, Widget body, {Widget? tools}) =>
+    switch (defaultTargetPlatform) {
+      TargetPlatform.windows => WindowsTransferWindow(peerName: name, tools: tools, child: body),
+      TargetPlatform.macOS => MacTransferWindow(peerName: name, tools: tools, child: body),
+      _ => body,
+    };
+
 /// Standalone native window host for File Transfer that runs completely
 /// independently of whether a Remote Control session window is open.
 class StandaloneFileTransferHost extends ConsumerWidget {
@@ -164,7 +173,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
           ),
         ),
       );
-      return _finderStyle ? MacTransferWindow(peerName: '', child: empty) : empty;
+      return _transferFrame('', empty);
     }
     RemoteSessionState? session;
     for (final s in state.snapshot.sessions) {
@@ -218,7 +227,7 @@ class StandaloneFileTransferHost extends ConsumerWidget {
           ),
         ),
       );
-      return _finderStyle ? MacTransferWindow(peerName: peerName, child: status) : status;
+      return _transferFrame(peerName, status);
     }
 
     final localName = ctrl.localHostName.trim();
@@ -296,6 +305,8 @@ class FileTransferDialog extends StatefulWidget {
 
 class _FileTransferDialogState extends State<FileTransferDialog> {
   bool get _macWindow => widget.standaloneWindow && _finderStyle;
+  bool get _windowsWindow => widget.standaloneWindow && defaultTargetPlatform == TargetPlatform.windows;
+  bool get _desktopWindow => _macWindow || _windowsWindow;
 
   final _local = _DirectoryPane(isLocal: true);
   final _remote = _DirectoryPane(isLocal: false);
@@ -1310,13 +1321,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ],
         ),
       );
-      return _macWindow ? MacTransferWindow(peerName: widget.peerName, child: status) : status;
+      return _desktopWindow ? _transferFrame(widget.peerName, status) : status;
     }
 
     final size = MediaQuery.sizeOf(context);
     final compact = size.width < 780;
     final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
-    final inlineTools = _macWindow && size.width >= MacTransferWindow.inlineWidth;
+    // Windows reserves the rightmost 138 logical pixels for the caption.
+    // A custom quick directory adds a second action and a longer label.
+    final inlineTools = _macWindow && size.width >= MacTransferWindow.inlineWidth ||
+        _windowsWindow && textScale <= 1.1 &&
+            size.width >= (_defaultQuickDir.isEmpty ? 850 : 1040);
     final contentHeight = compact || textScale > 1.3
         ? math.max(compact ? 820.0 : 620.0, 660.0 * textScale)
         : math.max(420.0, math.min(680.0, size.height - 140.0));
@@ -1372,7 +1387,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         ),
         if (feedback != null) feedback,
         const SizedBox(height: 10),
-        if (_macWindow) queue(threeRows: true) else Expanded(flex: 2, child: queue()),
+        if (_desktopWindow) queue(threeRows: true) else Expanded(flex: 2, child: queue()),
       ],
     );
 
@@ -1415,12 +1430,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           );
         },
       );
-      return _macWindow
-          ? MacTransferWindow(
-              peerName: widget.peerName,
-              tools: inlineTools ? _buildToolbarStrip(tokens) : null,
-              child: body,
-            )
+      return _desktopWindow
+          ? _transferFrame(widget.peerName, body,
+              tools: inlineTools ? _buildToolbarStrip(tokens) : null)
           : ColoredBox(color: tokens.workspaceBg, child: body);
     }
 
@@ -1449,12 +1461,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   Widget _buildToolbarStrip(FarlinkTokens tokens) {
     Widget viewBtn(String mode, IconData icon, String label) {
       final active = _viewMode == mode;
+      void select() {
+        if (_viewMode == mode) return;
+        setState(() => _viewMode = mode);
+        widget.onViewModeChanged?.call(mode);
+      }
+      if (_windowsWindow) {
+        return WindowsViewButton(
+          selected: active, label: label, icon: icon, onPressed: select,
+        );
+      }
       return GestureDetector(
-        onTap: () {
-          if (_viewMode == mode) return;
-          setState(() => _viewMode = mode);
-          widget.onViewModeChanged?.call(mode);
-        },
+        onTap: select,
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           child: Container(
@@ -1488,14 +1506,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     }
 
     return Wrap(
-      alignment: _macWindow ? WrapAlignment.end : WrapAlignment.start,
+      alignment: _desktopWindow ? WrapAlignment.end : WrapAlignment.start,
       runSpacing: 6,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         Container(
           padding: const EdgeInsets.all(2),
           decoration: BoxDecoration(
-            color: tokens.cardBg,
+            color: _windowsWindow ? tokens.softButtonBg : tokens.cardBg,
             borderRadius: farlinkButtonRadius,
             border: Border.all(color: tokens.border),
           ),
@@ -1509,7 +1527,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           ),
         ),
         const SizedBox(width: 10),
-        Row(mainAxisSize: MainAxisSize.min, children: [
+        if (_windowsWindow)
+          fluent.Checkbox(
+            key: const ValueKey('ft-remember'),
+            checked: _rememberPaths,
+            content: const Text('记住传输路径', style: TextStyle(fontSize: 12)),
+            onChanged: (_) => _toggleMemory(),
+          )
+        else Row(mainAxisSize: MainAxisSize.min, children: [
           _FileCheck(
             key: const ValueKey('ft-remember'),
             label: '记住传输路径',
@@ -1526,7 +1551,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         ]),
         const SizedBox(width: 12),
         _fileAction(tokens,
-          outlined: _macWindow,
+          outlined: _desktopWindow, windows: _windowsWindow,
           height: 28,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           onPressed: _promptDefaultQuickDir,
@@ -1551,7 +1576,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         if (_defaultQuickDir.isNotEmpty) ...[
           const SizedBox(width: 6),
           _fileAction(tokens,
-            outlined: _macWindow,
+            outlined: _desktopWindow, windows: _windowsWindow,
             height: 28,
             padding: const EdgeInsets.symmetric(horizontal: 8),
             onPressed: _ready && !_local.loading && _local.path != _defaultQuickDir
@@ -1786,27 +1811,27 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final localSelected = _local.selected.length;
     final remoteSelected = _remote.selected.length;
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final macHeader = _macWindow && !tabbed;
+    final desktopHeader = _desktopWindow && !tabbed;
 
     Widget pillBadge(String text, {bool green = false}) {
-      final lightMac = macHeader && !isDark;
+      final lightHeader = desktopHeader && !isDark;
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
         decoration: BoxDecoration(
-          color: lightMac
+          color: lightHeader
               ? (green ? const Color(0xFFBDE8D1) : const Color(0xFFD6D6D6))
               : green
                   ? (isDark ? const Color(0xFF174D2E) : const Color(0xFF22A06B))
                   : tokens.softButtonBg,
-          borderRadius: BorderRadius.circular(macHeader ? 4 : 5),
+          borderRadius: BorderRadius.circular(desktopHeader ? 4 : 5),
         ),
         child: Text(
           text,
           style: TextStyle(
-            fontSize: macHeader ? 11.5 : 11,
+            fontSize: desktopHeader ? 11.5 : 11,
             fontWeight: FontWeight.w500,
             color: green
-                ? (lightMac ? const Color(0xFF34594A) : const Color(0xFFFFFFFF))
+                ? (lightHeader ? const Color(0xFF34594A) : const Color(0xFFFFFFFF))
                 : tokens.textSecondary,
           ),
         ),
@@ -1820,7 +1845,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontSize: macHeader ? 20 : 14,
+            fontSize: desktopHeader ? 20 : 14,
             fontWeight: FontWeight.w600,
             color: tokens.textPrimary,
           ),
@@ -1845,7 +1870,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             const SizedBox(width: 8),
             _fileAction(tokens,
               key: const ValueKey('ft-send-local'),
-              outlined: macHeader,
+              outlined: desktopHeader, windows: _windowsWindow,
               height: 28,
               padding: const EdgeInsets.symmetric(horizontal: 10),
               onPressed: _canCopy(download: false)
@@ -1870,7 +1895,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           children: [
             _fileAction(tokens,
               key: const ValueKey('ft-send-remote'),
-              outlined: macHeader,
+              outlined: desktopHeader, windows: _windowsWindow,
               height: 28,
               padding: const EdgeInsets.symmetric(horizontal: 10),
               onPressed: _canCopy(download: true)
@@ -1998,8 +2023,8 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       decoration: BoxDecoration(
         color: tokens.workspaceBg,
         border: Border.all(color: tokens.border),
-        borderRadius: _macWindow ? farlinkFieldRadius : farlinkPanelRadius,
-        boxShadow: _macWindow ? null : const [
+        borderRadius: _desktopWindow ? farlinkFieldRadius : farlinkPanelRadius,
+        boxShadow: _desktopWindow ? null : const [
           BoxShadow(
             color: Color(0x0A000000),
             blurRadius: 8,
@@ -2011,7 +2036,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: _macWindow ? const EdgeInsets.symmetric(horizontal: 8, vertical: 5)
+            padding: _desktopWindow ? const EdgeInsets.symmetric(horizontal: 8, vertical: 5)
                 : const EdgeInsets.fromLTRB(8, 8, 8, 6),
             child: Row(
               children: [
@@ -2120,9 +2145,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                 ),
               ),
             ),
-          Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
+          Container(height: 1, color: _desktopWindow ? tokens.border : tokens.separator),
           _buildPaneTableHeader(pane, tokens),
-          Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
+          Container(height: 1, color: _desktopWindow ? tokens.border : tokens.separator),
           Expanded(
             child: _selectionArea(
               pane.selectionFocus,
@@ -2191,7 +2216,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
             ? null
             : BoxDecoration(
                 border: Border.all(color: tokens.textPrimary, width: 2),
-                borderRadius: _macWindow ? farlinkFieldRadius : farlinkPanelRadius,
+                borderRadius: _desktopWindow ? farlinkFieldRadius : farlinkPanelRadius,
               ),
         child: panel,
       ),
@@ -2336,7 +2361,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                       child: Icon(
                         LucideIcons.chevronsUpDown,
                         size: 13,
-                        color: _macWindow && _ready ? tokens.brandBlue : tokens.textMuted,
+                        color: _desktopWindow && _ready ? tokens.brandBlue : tokens.textMuted,
                         semanticLabel: '${local ? '本机' : '远端'}快速访问',
                       ),
                     ),
@@ -2366,7 +2391,13 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     Iterable<String> Function(int)? samples,
   }) {
     final queue = scope == 'queue';
-    final defaults = queue ? <double>[205, 170, 90, 168, 168] : <double>[185, 115, 72, 72];
+    // Leave room for the unit in a three-digit size (e.g. 512.00 MB)
+    // with Windows UI fonts. A user's saved column split takes precedence.
+    final defaults = queue
+        ? const <double>[205, 170, 90, 168, 168]
+        : _windowsWindow
+        ? const <double>[160, 115, 72, 97]
+        : const <double>[185, 115, 72, 72];
     final minima = queue ? <double>[96, 132, 60, 78, 78] : <double>[90, 64, 45, 46];
     final n = cells.length;
     return Expanded(child: LayoutBuilder(builder: (context, box) {
@@ -2464,7 +2495,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                      color: active || _macWindow ? tokens.textPrimary : tokens.textMuted,
+                      color: active || _desktopWindow ? tokens.textPrimary : tokens.textMuted,
                     ),
                   ),
                 ),
@@ -2488,7 +2519,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     return Container(
       height: 28,
       padding: const EdgeInsets.symmetric(horizontal: 10),
-      color: _macWindow ? tokens.workspaceBg : tokens.cardBg,
+      color: _desktopWindow ? tokens.workspaceBg : tokens.cardBg,
       child: Row(
         children: [
           _FileCheck(
@@ -2654,14 +2685,28 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final enabled = tasks.any((t) => _canManage(t, action));
     final single = batchLabel == null;
     // ShadButton dims disabled content by 50%. Keep its ink neutral on both themes.
-    final batchInk = _macWindow && !single && action != _TaskAction.cancel
+    final batchInk = _desktopWindow && !single && action != _TaskAction.cancel
         ? tokens.textPrimary : ink;
     final color = enabled ? batchInk : tokens.textSecondary;
     Color feedback(double amount) =>
         enabled ? Color.lerp(color, tokens.textPrimary, amount)! : color;
     const transparent = Color(0x00000000);
+    final key = ValueKey('task-${action.name}-${single ? tasks.first.id : 'batch'}');
+    if (_windowsWindow && !single) {
+      return windowsTransferButton(
+        key: key, height: 27, onPressed: enabled ? () => _manageTasks(tasks, action) : null,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 14, color: color, semanticLabel: iconsOnly ? batchLabel : null),
+          if (!iconsOnly) ...[
+            const SizedBox(width: 4),
+            Text(batchLabel, style: TextStyle(fontSize: 12, color: color)),
+          ],
+        ]),
+      );
+    }
     final button = ShadButton.ghost(
-      key: ValueKey('task-${action.name}-${single ? tasks.first.id : 'batch'}'),
+      key: key,
       width: single ? 26 : null, height: 26,
       size: ShadButtonSize.sm,
       padding: single ? EdgeInsets.zero : const EdgeInsets.symmetric(horizontal: 8),
@@ -2707,7 +2752,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     const rowHeight = 40.0;
     const divider = 1.0;
     // Let the toolbar and column headings take their natural height. Cap only
-    // the scroll viewport in the shared Mac browser, not the task-only tab.
+    // the scroll viewport in the split desktop browser, not the task-only tab.
     Widget viewport({required Widget child}) => threeRows
         ? SizedBox(height: 3 * rowHeight + 2 * divider, child: child)
         : Expanded(child: child);
@@ -2719,9 +2764,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
     final hasSelection = _selectedTasks.isNotEmpty;
     final allSelected = hasSelection && _selectedTasks.length == tasks.length;
     final targets = hasSelection ? tasks.where((t) => _selectedTasks.contains(t.id)).toList() : tasks;
-    final resume = !_macWindow && targets.any((t) => t.paused) && !targets.any((t) => t.canCancel && !t.paused);
+    final resume = !_desktopWindow && targets.any((t) => t.paused) && !targets.any((t) => t.canCancel && !t.paused);
     final pauseLabel = resume ? '继续' : '暂停';
-    final headerColor = _macWindow ? tokens.textPrimary : tokens.textMuted;
+    final headerColor = _desktopWindow ? tokens.textPrimary : tokens.textMuted;
 
     Widget cell(String text, {bool title = false, bool name = false}) =>
         Text(text, maxLines: 1, overflow: TextOverflow.ellipsis,
@@ -2746,17 +2791,17 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
       decoration: BoxDecoration(
         color: tokens.workspaceBg,
         border: Border.all(color: tokens.border),
-        borderRadius: _macWindow ? farlinkFieldRadius : farlinkPanelRadius,
+        borderRadius: _desktopWindow ? farlinkFieldRadius : farlinkPanelRadius,
       ),
       child: LayoutBuilder(builder: (context, constraints) {
-        final compact = constraints.maxWidth < (_macWindow ? 740 : 670);
-        final macIconsOnly = _macWindow && (constraints.maxWidth < 420 ||
+        final compact = constraints.maxWidth < (_desktopWindow ? 740 : 670);
+        final batchIconsOnly = _desktopWindow && (constraints.maxWidth < 420 ||
             MediaQuery.textScalerOf(context).scale(12) > 15);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: _macWindow && !compact ? const EdgeInsets.fromLTRB(15, 9, 10, 9)
+              padding: _desktopWindow && !compact ? const EdgeInsets.fromLTRB(15, 9, 10, 9)
                   : const EdgeInsets.fromLTRB(12, 8, 10, 8),
               child: Row(children: [
                 if (!compact) ...[
@@ -2768,25 +2813,25 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     style: TextStyle(fontSize: 12, color: tokens.textMuted))),
                 _invertButton(tokens, 'tasks', tasks.isEmpty ? null : () => _selectTasks(tasks, _Selection.invert)),
                 const SizedBox(width: 6),
-                if (_macWindow) ...[
-                  _taskButton(tokens, targets, _TaskAction.resume, iconsOnly: macIconsOnly,
+                if (_desktopWindow) ...[
+                  _taskButton(tokens, targets, _TaskAction.resume, iconsOnly: batchIconsOnly,
                       batchLabel: compact ? '开始' : hasSelection ? '开始所选' : '全部开始'),
                   const SizedBox(width: 6),
                 ],
                 _taskButton(tokens, targets, resume ? _TaskAction.resume : _TaskAction.pause,
-                    iconsOnly: macIconsOnly, batchLabel: compact ? pauseLabel : hasSelection ? '$pauseLabel所选' : '全部$pauseLabel'),
+                    iconsOnly: batchIconsOnly, batchLabel: compact ? pauseLabel : hasSelection ? '$pauseLabel所选' : '全部$pauseLabel'),
                 const SizedBox(width: 6),
-                _taskButton(tokens, targets, _TaskAction.cancel, iconsOnly: macIconsOnly, batchLabel: compact ? '取消' : hasSelection ? '取消所选' : '全部取消'),
+                _taskButton(tokens, targets, _TaskAction.cancel, iconsOnly: batchIconsOnly, batchLabel: compact ? '取消' : hasSelection ? '取消所选' : '全部取消'),
                 const SizedBox(width: 6),
                 _taskButton(tokens, targets, _TaskAction.delete,
-                    iconsOnly: macIconsOnly, batchLabel: compact ? '删除' : hasSelection ? '删除所选' : '删除已结束'),
+                    iconsOnly: batchIconsOnly, batchLabel: compact ? '删除' : hasSelection ? '删除所选' : '删除已结束'),
               ]),
             ),
-            Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
+            Container(height: 1, color: _desktopWindow ? tokens.border : tokens.separator),
             Container(
               height: 28,
               padding: const EdgeInsets.symmetric(horizontal: 10),
-              color: _macWindow ? tokens.workspaceBg : tokens.cardBg,
+              color: _desktopWindow ? tokens.workspaceBg : tokens.cardBg,
               child: Row(children: [
                 _FileCheck(
                   key: const ValueKey('select-all-tasks'), label: '全选任务',
@@ -2814,7 +2859,7 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
                     style: TextStyle(fontSize: 11.5, color: headerColor))),
               ]),
             ),
-            Container(height: 1, color: _macWindow ? tokens.border : tokens.separator),
+            Container(height: 1, color: _desktopWindow ? tokens.border : tokens.separator),
             viewport(
               child: tasks.isEmpty
                   ? Center(child: Text(_operationPending ? '等待对方准备文件…' : '暂无传输任务',
@@ -2944,10 +2989,11 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 }
 
-ShadButton _fileAction(
+Widget _fileAction(
   FarlinkTokens tokens, {
   Key? key,
   bool outlined = false,
+  bool windows = false,
   required VoidCallback? onPressed,
   required Widget child,
   double? width,
@@ -2955,6 +3001,11 @@ ShadButton _fileAction(
   EdgeInsets? padding,
 }) {
   final enabled = onPressed != null;
+  if (windows) {
+    return windowsTransferButton(
+      key: key, height: height, padding: padding, onPressed: onPressed, child: child,
+    );
+  }
   if (outlined) {
     return ShadButton.outline(
       key: key, size: ShadButtonSize.sm, width: width, height: height, padding: padding,
@@ -2990,6 +3041,15 @@ class _FileCheck extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    if (fluent.FluentTheme.maybeOf(context) != null) {
+      return SizedBox.square(
+        dimension: 26,
+        child: Center(child: fluent.Checkbox(
+          checked: value, semanticLabel: label,
+          onChanged: onTap == null ? null : (_) => onTap!(),
+        )),
+      );
+    }
     final marked = value != false;
     final enabled = onTap != null;
     final color = enabled ? tokens.brandBlue : tokens.textMuted;
@@ -3138,6 +3198,19 @@ class _NavIconGroup extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     Widget btn(IconData? icon, String label, bool enabled, VoidCallback onTap) {
+      if (fluent.FluentTheme.maybeOf(context) != null) {
+        return SizedBox.square(
+          dimension: 28,
+          child: fluent.IconButton(
+            onPressed: enabled ? onTap : null,
+            style: const fluent.ButtonStyle(padding: WidgetStatePropertyAll(EdgeInsets.zero)),
+            icon: icon == null
+                ? Semantics(label: label, child: _folderImage(path, size: 19,
+                    create: true, enabled: enabled, accent: tokens.brandBlue))
+                : Icon(icon, size: 16, semanticLabel: label),
+          ),
+        );
+      }
       final button = ShadButton.ghost(
         width: macWindow ? 29 : 27, height: 28, padding: EdgeInsets.zero,
         enabled: enabled, onPressed: enabled ? onTap : null,

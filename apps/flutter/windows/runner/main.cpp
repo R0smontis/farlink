@@ -76,7 +76,7 @@ int RunHeadlessUnattendedHost(const std::wstring& executable,
 
   int exit_code = EXIT_FAILURE;
   if (create_fn && start_fn && tick_fn && destroy_fn) {
-    if (FarlinkCoreOpaque* core = create_fn("unattended")) {
+    if (FarlinkCoreOpaque* core = create_fn(nullptr)) {
       if (start_fn(core) == 0) {
         exit_code = EXIT_SUCCESS;
         HANDLE wait_handles[2] = {stop_event, lifetime_mutex};

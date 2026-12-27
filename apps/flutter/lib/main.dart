@@ -15,7 +15,7 @@ import 'core/farlink_models.dart';
 import 'theme/farlink_theme.dart';
 import 'ui/app_lock_host.dart';
 import 'ui/widgets/farlink_toast.dart';
-import 'ui/widgets/macos_control_cursor.dart';
+import 'ui/widgets/desktop_control_cursor.dart';
 import 'ui/dialogs/file_transfer_dialog.dart';
 import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
@@ -121,8 +121,9 @@ Widget _buildThemedShadApp(
               fontFamily: farlinkDefaultFontFamily(),
               fontFamilyFallback: farlinkFontFamilyFallback(),
             ),
-            child: defaultTargetPlatform == TargetPlatform.macOS
-                ? MacControlCursor(child: app)
+            child: defaultTargetPlatform == TargetPlatform.macOS ||
+                    defaultTargetPlatform == TargetPlatform.windows
+                ? DesktopControlCursor(child: app)
                 : app,
           ),
         );
@@ -239,16 +240,26 @@ class FarlinkMultiViewRoot extends ConsumerStatefulWidget {
 
 class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     with WidgetsBindingObserver {
+  static const _mainMenu = MethodChannel('cn.farlink.app/main_menu');
   int? _mainViewId;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isMacOS) {
+      _mainMenu.setMethodCallHandler((call) async {
+        if (call.method != 'openSettings') throw MissingPluginException();
+        if (mounted && !ref.read(farlinkControllerProvider).appLocked) {
+          ref.read(farlinkControllerProvider.notifier).openSettings();
+        }
+      });
+    }
   }
 
   @override
   void dispose() {
+    if (Platform.isMacOS) _mainMenu.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

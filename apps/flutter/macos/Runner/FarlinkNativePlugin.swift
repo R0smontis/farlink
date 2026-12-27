@@ -1024,6 +1024,23 @@ private final class FarlinkGlassFactory: NSObject, FlutterPlatformViewFactory {
 private final class DeviceActionMenu: NSObject {
   private var selection: String?
 
+  // NSMenu overrides SF Symbol point sizes. A template keeps the larger
+  // glyph in the existing 14 pt column and still follows AppKit highlighting.
+  private static func icon(_ symbol: String) -> NSImage? {
+    guard let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else {
+      return nil
+    }
+    let style = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+    let icon = glyph.withSymbolConfiguration(style) ?? glyph
+    let image = NSImage(size: NSSize(width: 14, height: 14), flipped: false) { rect in
+      let origin = NSPoint(x: rect.midX - icon.size.width / 2, y: rect.midY - icon.size.height / 2)
+      icon.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+      return true
+    }
+    image.isTemplate = true
+    return image
+  }
+
   @objc private func choose(_ item: NSMenuItem) {
     selection = item.representedObject as? String
   }
@@ -1034,6 +1051,9 @@ private final class DeviceActionMenu: NSObject {
     menu.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     menu.minimumWidth = 140
     menu.autoenablesItems = false
+    // macOS 27 can hide item.image by default. Release builds use the 26.x
+    // SDK, so look up the public setter on the running OS in both builds.
+    let visibilitySetter = NSSelectorFromString("setPreferredImageVisibility:")
     for entry in items {
       guard let id = entry["id"], let label = entry["label"],
             let symbol = entry["symbol"] else { continue }
@@ -1041,10 +1061,11 @@ private final class DeviceActionMenu: NSObject {
       let item = menu.addItem(withTitle: label, action: #selector(choose(_:)), keyEquivalent: "")
       item.target = self
       item.representedObject = id
-      item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-      #if compiler(>=6.4)
-      if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
-      #endif
+      item.image = Self.icon(symbol)
+      if #available(macOS 27.0, *), item.responds(to: visibilitySetter) {
+        // NSMenuItemImageVisibilityVisible = 1 in the macOS 27 SDK.
+        item.setValue(1, forKey: "preferredImageVisibility")
+      }
     }
     // AppKit includes a five-point inset in its popup positioning rect.
     // Leave the visible top edge flush with the bottom of the tap target.
@@ -1311,6 +1332,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
+    case "isMainWindowKey":
+      result(window?.isKeyWindow == true)
     case "showDeviceConfirmation":
       showDeviceConfirmation(args, result: result)
     case "showDeviceActionMenu":

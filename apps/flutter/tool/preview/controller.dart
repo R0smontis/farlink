@@ -4,9 +4,13 @@ import 'dart:io';
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/foreground_shortcuts.dart';
+import 'package:farlink_app/core/incoming_session.dart';
+import 'package:farlink_app/core/local_preferences.dart';
 import 'package:farlink_app/core/native_bridge.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/core/session_displays.dart';
+import 'package:farlink_app/ui/split_home/partner_target.dart';
 import 'package:flutter/widgets.dart';
 
 import 'displays.dart';
@@ -43,7 +47,7 @@ List<QuickLaunchItem> _apps() => [
 ];
 
 class PreviewController extends FarlinkController {
-  PreviewController()
+  PreviewController({this.windows = false})
     : super(autoStartCore: false, persistLocalUiPrefs: false) {
     attachSessionWindowHandlers();
     state = FarlinkAppState(
@@ -56,6 +60,7 @@ class PreviewController extends FarlinkController {
     );
   }
 
+  final bool windows;
   final apps = _apps();
   final app = ValueNotifier('');
   final _files = <String, PreviewFiles>{};
@@ -104,6 +109,119 @@ class PreviewController extends FarlinkController {
   int _attempt = 0;
 
   bool _allowAssist = true;
+  bool _sameAccount = true, _confirm = true, _filesAllowed = true, _wake = true;
+  String _receivePath = '';
+  bool _savePreviews = true;
+  String _previewSource = 'wallpaper';
+  ForegroundShortcuts _shortcuts = ForegroundShortcuts.defaults;
+  IncomingSession? _incoming;
+  int _nextTicket = 0;
+  final _preferences = <String, Object?>{
+    'open_at_login': true,
+    'capture_prevent_sleep': true,
+    'automatic_update_checks': true,
+    'update_check_status': 'current',
+    'drag_drop_prompt': true,
+    'clipboard_assist_detect': false,
+    'proxy': const NetworkProxy(NetworkProxyMode.direct).toJson(),
+    'signal_proxy_status': 'direct',
+  };
+
+  // All settings below belong to the preview, never the host OS.
+  int _changed() {
+    _publish();
+    return 0;
+  }
+
+  @override
+  int sendLocalPreference(Map<String, Object?> patch) {
+    final values = Map.of(patch);
+    if (values.remove('network_proxy') case final Map proxy) {
+      _preferences['proxy'] = proxy;
+      _preferences['signal_proxy_status'] = NetworkProxy.fromCore(
+        proxy,
+      )?.mode.name;
+    }
+    _preferences.addAll(values);
+    return _changed();
+  }
+
+  @override
+  int sendRemotePreviewSourceRequest(String source) {
+    _previewSource = source;
+    return _changed();
+  }
+
+  @override
+  int sendSaveRemotePreviewsRequest(bool enabled) {
+    _savePreviews = enabled;
+    return _changed();
+  }
+
+  @override
+  int sendSameAccountControlRequest(bool enabled) {
+    _sameAccount = enabled;
+    return _changed();
+  }
+
+  @override
+  int sendHostFileTransferRequest(bool allowed) {
+    _filesAllowed = allowed;
+    return _changed();
+  }
+
+  @override
+  int sendConfirmIncomingConnectionsRequest(bool enabled) {
+    _confirm = enabled;
+    return _changed();
+  }
+
+  @override
+  int sendReceiveDirectoryRequest(String path) {
+    _receivePath = path;
+    return _changed();
+  }
+
+  @override
+  Future<bool> setShareLanWakeMac(bool enabled) async {
+    _wake = enabled;
+    _publish();
+    return true;
+  }
+
+  @override
+  bool setForegroundShortcuts(
+    ForegroundShortcuts shortcuts, {
+    required ForegroundShortcuts expected,
+  }) {
+    if (expected != _shortcuts) return false;
+    _shortcuts = shortcuts;
+    _publish();
+    return true;
+  }
+
+  void toggleDemoViewer() {
+    _incoming = _incoming == null
+        ? IncomingSession(
+            remoteId: '120010002',
+            ticket: ++_nextTicket,
+            displayName: 'Mac mini',
+            startedAt: DateTime.now(),
+            elapsed: Duration.zero,
+            canDisconnect: true,
+          )
+        : null;
+    _publish();
+  }
+
+  @override
+  bool disconnectIncoming(String id, int ticket) {
+    if (_incoming?.remoteId != id || _incoming?.ticket != ticket) return false;
+    _incoming = null;
+    _publish();
+    return true;
+  }
+
   String _accessCode = 'DEMO42';
   String _lanCode = 'DEMO88';
   int _codeSequence = 100;
@@ -139,9 +257,9 @@ class PreviewController extends FarlinkController {
     coreLoaded: true,
     local: LocalDeviceState(
       deviceId: '100200300',
-      hostName: 'MacBook Pro',
+      hostName: windows ? 'DESKTOP-DEMO' : 'MacBook Pro',
       password: _accessCode,
-      platform: 'macos',
+      platform: windows ? 'windows' : 'macos',
       version: '1.8.1',
       signalConnected: true,
       signalStatus: 'connected',
@@ -149,16 +267,43 @@ class PreviewController extends FarlinkController {
       lanListening: true,
       lanAddress: '192.0.2.7',
       lanPassword: _lanCode,
-      fileTransferSavePath: '',
-      allowSameAccountControl: true,
+      fileTransferSavePath: _receivePath,
+      sameAccountControlEffective: _sameAccount,
+      allowSameAccountControl: _sameAccount,
       allowRemoteAssist: _allowAssist,
-      hostFileTransferAllowed: true,
+      hostFileTransferAllowed: _filesAllowed,
+      foregroundShortcuts: _shortcuts,
+      confirmIncomingConnections: _confirm,
+      incomingConfirmationUi: true,
+      saveRemotePreviews: _savePreviews,
+      reportedRemotePreviewSource: _previewSource,
+      captureSleepProtection: CaptureSleepProtection.requestAccepted,
+      shareLanWakeMac: _wake,
+      preferences: LocalPreferences.fromCore(_preferences),
     ),
-    permissions: const PermissionState(
-      platform: 'macos',
+    permissions: PermissionState(
+      platform: windows ? 'windows' : 'macos',
       screenRecording: true,
       accessibility: true,
     ),
+    account: windows
+        ? AccountState(
+            signedIn: true,
+            username: 'Demo',
+            devices: [
+              for (final id in _devices.keys)
+                AccountDeviceEntry(
+                  deviceId: id,
+                  name: _name(id),
+                  platform: _platform(id),
+                  publicKey: 'preview',
+                  online: _devices[id]?['online'] == true,
+                  lastSeen: 0,
+                ),
+            ],
+          )
+        : const AccountState(),
+    incomingSessions: [if (_incoming case final session?) session],
     devices: [
       for (final item in _devices.entries)
         DeviceEntry.fromJson({
@@ -202,7 +347,7 @@ class PreviewController extends FarlinkController {
     String savedDeviceId = '',
     bool viewOnly = false,
   }) => connectById(
-    remoteId: savedDeviceId.isEmpty ? '$address:$port' : savedDeviceId,
+    remoteId: savedDeviceId.isEmpty ? partnerEndpoint(address, port) : savedDeviceId,
     password: '',
     viewOnly: viewOnly,
   );
@@ -327,6 +472,7 @@ class PreviewController extends FarlinkController {
     remoteId,
     () => PreviewFiles(
       windows: _platform(remoteId) == 'windows',
+      localWindows: windows,
       thumbnail: apps[2].iconBase64,
     ),
   );

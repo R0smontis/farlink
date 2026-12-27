@@ -119,8 +119,9 @@ std::optional<std::string> ComputeFileSha256(const std::filesystem::path& path);
 // reports the invalid version to the caller.
 UpdateChannel DefaultUpdateChannel(std::string_view current_version);
 
-// Selects the highest eligible release from the public GitHub response. A
-// successful result with an empty tag means no newer release on this channel.
+// Prefer the highest newer release with a platform package and checksum.
+// Otherwise keep the highest eligible manual release page. A successful
+// result with an empty tag means no newer release on this channel.
 CheckResult SelectRelease(std::string_view current_version,
                           std::string_view json);
 CheckResult SelectRelease(std::string_view current_version,

@@ -4,14 +4,16 @@
 
 ## 首次使用
 
-1. 安装包含 MCP 接口的 Farlink 桌面版和 Node.js 22 或更高版本。将本目录的 `server.mjs` 放在主控电脑的固定目录。它没有第三方依赖。
-2. 在支持 stdio 的 MCP 客户端添加名为 `farlink` 的服务器。启动命令为 `node`，唯一参数为脚本的绝对路径。也可以在仓库根目录通过 Codex CLI 注册。
+1. 在主控电脑上安装 Farlink 桌面版和 Node.js 22 或更高版本。打开 **设置 → MCP**，选择 **Codex CLI** 或 **通用 JSON**。应用会根据当前位置生成配置，移动应用后需重新配置。
+2. 在终端或 PowerShell 运行复制的命令，再在 Codex 中新建对话。其他支持 stdio 的客户端可将 JSON 中的 `farlink` 条目合并到已有的 `mcpServers`。注册只需一次，每次远控授权仍由你确认。
+
+   开发时也可以在仓库根目录注册源码中的服务脚本。
 
 ```sh
 codex mcp add farlink -- node "$PWD/apps/mcp/server.mjs"
 ```
 
-Windows 便携版已在 `data\mcp` 中附带脚本和文档。在解压目录下打开 PowerShell 可直接注册。
+macOS 应用内的脚本位于 `Contents/Resources/mcp/server.mjs`。Windows 便携版在 `data\mcp` 中附带脚本和文档。在解压目录下打开 PowerShell 可直接注册。
 
 ```powershell
 codex mcp add farlink -- node (Resolve-Path .\data\mcp\server.mjs).Path

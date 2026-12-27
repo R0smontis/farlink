@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/mobile_account_client.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/account_trusted_settings_dialogs.dart';
 import 'package:flutter/widgets.dart';
@@ -55,6 +56,28 @@ Future<_Controller> _mount(WidgetTester tester, CoreSnapshot snapshot) async {
 }
 
 void main() {
+  test('mobile version sync preserves device metadata and skips unchanged builds', () {
+    MobileAccountSession session(String raw) => MobileAccountSession(
+      host: 'test',
+      port: 9099,
+      username: 'test',
+      accessToken: '',
+      refreshToken: '',
+      devices: [
+        AccountDeviceEntry.fromJson({'device_id': 'self', 'device_info_json': raw}),
+      ],
+    );
+    const version = '1.8.1-pre.108.10';
+    final current = session('{"app_version":"1.8.1-pre.108.9","os_version":"iOS"}');
+    final patch = current.versionPatch('self', version)!;
+    expect(jsonDecode(patch), {'app_version': version, 'os_version': 'iOS'});
+    expect(session(patch).versionPatch('self', version), isNull);
+    expect(current.versionPatch('missing', version), isNull);
+    expect(current.versionPatch('self', ''), isNull);
+    expect(session('bad json').versionPatch('self', version), isNull);
+    expect(session('').versionPatch('self', version), '{"app_version":"$version"}');
+  });
+
   test(
     'account error is optional and malformed values preserve the device row',
     () {

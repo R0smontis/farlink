@@ -113,7 +113,6 @@ Widget _wrap(_AndroidController ctrl, {bool session = false}) {
               onConnectDevice: (device, {bool viewOnly = false}) async =>
                   ctrl.connected.add(device.id),
               onConnectPartner: ctrl.connected.add,
-              onOpenLanConnect: () {},
               onOpenAccount: () {},
               onFileTransfer: (_) {},
               onPortForward: (_) {},

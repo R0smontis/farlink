@@ -111,9 +111,12 @@ Future<void> _click(
 }
 
 void main() {
-  const mac = TargetPlatformVariant({TargetPlatform.macOS});
+  const desktops = TargetPlatformVariant({
+    TargetPlatform.macOS,
+    TargetPlatform.windows,
+  });
   testWidgets(
-    'Mac selects on the first click and connects just once on a double click',
+    'Desktop selects on the first click and connects just once on a double click',
     (tester) async {
       final ctrl = await _open(tester);
       await _click(tester, 'Laptop');
@@ -131,7 +134,7 @@ void main() {
       await tester.pump(kDoubleTapMinTime);
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
   testWidgets(
     'A different row, a pause or secondary clicks cannot start a session',
@@ -151,7 +154,7 @@ void main() {
       expect(ctrl.connections, isEmpty);
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
   testWidgets(
     'Device double click uses the existing session or password prompt',
@@ -170,6 +173,6 @@ void main() {
       expect(find.text('连接到 101001003'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
-    variant: mac,
+    variant: desktops,
   );
 }

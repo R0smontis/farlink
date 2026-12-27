@@ -39,8 +39,8 @@ Both contain the same complete application, replace each other and preserve user
 
 ### Connect from another computer by device ID
 
-1. **Prepare the host.** Install and run CrossDesk on the computer to control and select ID mode. Wait for the bottom status bar to show that the server is connected. Share the **Local ID** and **Password** shown under **Local Desktop** with the controller.
-2. **Enter the remote ID.** On the controlling computer, enter the host's **9-digit ID** in **Remote Desktop → Remote ID**, then click **Connect**.
+1. **Prepare the host.** Open **Remote Assistance → Start Assistance** on the host. Wait for the signalling server to connect and locate the device ID and access password.
+2. **Enter the remote ID.** On the controller, open **Start Assistance**. Enter the host's **9-digit ID** in the **Device ID or IP address** field and click **Connect**. Spaces between groups of digits are optional.
 3. **Verify the password.** Enter the host's current connection password when prompted and confirm. Select **Remember password** if you want to save it.
 4. **Reconnect later.** Previously connected devices appear under **Recent Connections**. Reconnect from a card, open its top-right **…** menu to rename it, edit its groups, or remove its record, and use the bottom-right button to connect / disconnect. Use the group filter beside the heading to narrow the list.
 
@@ -54,14 +54,11 @@ An ID password changes after the signaling server confirms it. Stock CrossDesk S
 
 ### Connect directly over LAN
 
-The regular Windows, macOS, and Linux desktop clients can initiate and accept direct IP sessions. Android, iOS, and HarmonyOS phones and tablets can initiate them. The controller and desktop host need mutually reachable IPv4 or IPv6 addresses. A signaling server connection is optional.
+The regular Windows, macOS, and Linux desktop clients can initiate and accept direct IP sessions. Android phones and tablets can also accept a connection after the user starts a sharing session. Android, iOS, and HarmonyOS devices can initiate connections. The controller and desktop host need mutually reachable IPv4 or IPv6 addresses. A signaling server connection is optional.
 
-**From a phone or tablet.** Enable direct IP on the computer and copy its displayed address. Paste it into **Device ID or IP address** on the mobile home screen, tap **Connect**, and enter the computer’s **Direct IP password**. On iOS, allow Local Network access when prompted.
-
-1. **Enable and switch.** On each desktop client, select **Enable direct IP** under **Settings → General → Network** and save (enabled by default). In the sidebar, choose **Remote Assistance → Start Assistance**, then click **Direct IP**.
-2. **Get the host address.** Read **Local IP / Port** on the host. The copy button copies the full `IP:port`. If several addresses are available, choose one reachable from the controller.
-3. **Connect and verify.** Enter an address such as `192.168.1.20:52888` or `[2001:db8::20]:52888` under **Remote IP / Port**, click **Connect**, and enter the host’s direct IP password. Omitting the port uses **52888**. Use a numeric IPv4 or IPv6 address.
-4. **Save and reconnect.** Select **Remember password** in the password dialog if needed. Desktop clients show separate recent connections for ID and IP modes. Device records are kept even without a saved password; you will be prompted next time. Cards let you reconnect, rename devices, or remove records.
+1. **Get the host address.** On the host, open **Remote Assistance → Start Assistance**. Check that the LAN status shows **Listening** and click the address to copy the full `IP:port`.
+2. **Enter the address.** Open **Start Assistance** on desktop or **Remote Assistance** on Android or iOS. Paste the address into **Device ID or IP address**. Examples include `192.168.1.20:52888` and `[2001:db8::20]:52888`. The default port is **52888**.
+3. **Verify the connection.** Select **Connect** on desktop or **Start control** on mobile. Enter the LAN password when prompted. You can choose to remember it or use view-only mode. On iOS, allow Local Network access when prompted.
 
 A recent card shows **Online** only after a fresh response from the peer. IP cards use the saved endpoint and verify the host certificate. Reconnect once to verify an older record without a certificate. In ID mode, a server's login status alone does not confirm that the peer is responding. Unconfirmed cards remain clickable.
 
@@ -77,7 +74,7 @@ A recent card shows **Online** only after a fresh response from the peer. IP car
 
 **Passwords.** Direct IP uses its own password of **6–64 printable ASCII characters** with the same character rules as ID mode. Automatic passwords are six characters. Use **Copy password** in the IP panel to copy the current password. A successful change takes effect immediately and works without a signaling server. Controllers that saved the old password need to enter the new one. Update both clients before using a longer password.
 
-**Mode and availability:** the selected mode is remembered at the next launch. Switching back to ID mode changes the connection controls and recent list while IP listeners keep running. To stop direct IP, clear **Enable direct IP** in Settings and save. This disconnects IP sessions, releases listening ports, returns to ID mode, and hides the mode button. Existing ID sessions continue; IP passwords, ports, and recent records are retained for re-enabling.
+**Automatic detection.** The same field accepts device IDs and IP addresses. IDs use the signalling server. IP addresses connect directly to the host. Your input does not change local listening settings.
 
 ### Connect from a browser
 
@@ -222,7 +219,7 @@ Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save**
 | Language | Follow the system by default, or select Simplified / Traditional Chinese, English, Russian, Japanese, Korean, German, French, Spanish, or Brazilian Portuguese; see [localization](../localization/README.md) (Chinese) |
 | Capture Method (Windows) | Auto / DXGI / WGC / GDI; choose Auto for automatic headless adaptation |
 | Video Encode Format | H.264 / AV1; H.264 automatically prefers hardware codecs, with software fallback when unavailable or initialization fails; desktop AV1 uses software codecs |
-| Enable direct IP | Enabled by default; saving starts or stops direct IP immediately. Disabling disconnects IP sessions, stops listeners, and hides the mode button; the choice persists across restarts |
+| Enable direct IP | Controls IP listeners on the host. Disabling them disconnects IP sessions and leaves device ID connections available. |
 | Device ID connections (Advanced) | Auto prefers a direct connection and permits TURN fallback. Other choices are Direct only, Force UDP relay and Force TCP relay. Choose Direct only on both devices to keep media off your relay |
 | Compare paths on reconnect | Compare the saved address and a verified physical LAN candidate when reconnecting to a saved device. Turn this off to use the saved address |
 | Network overlay | Choose whether new sessions show the overlay and save up to eight named layouts. You can still toggle its visibility within a session |
@@ -321,16 +318,25 @@ Pinch to zoom and use two fingers to pan the enlarged view. Native and browser c
 
 <a id="android"></a>
 
-## Native Android controller
+## Android phones and tablets
 
-The Android client supports Android 8.0+ arm64 phones and tablets. Install the signed APK from the [website](https://www.crossdesk.cn/) or [GitHub Releases](https://github.com/kunkundi/crossdesk/releases). See the [Android build guide](../apps/android/README.md) (Chinese) to build it yourself.
+The [Farlink APK](https://github.com/R0smontis/farlink/releases) supports arm64 devices running Android 8.0 or later.
 
-1. Run CrossDesk on the computer. Enter its device ID on the phone, connect, and enter its password.
-2. Choose relative mouse (trackpad) or absolute positioning in Settings. Use long-press for right-click, two fingers to scroll, and pinch to zoom. External keyboards and mice are supported.
-3. Open the floating menu to switch displays, adjust video quality and frame rate, use the virtual mouse, send and receive files, inspect network statistics, and send clipboard text. Use the save action to export received files.
-4. When switching apps, an active session uses system Picture in Picture when available, with a foreground service and notification as a fallback. Closing the Picture in Picture window or failing to start background session support ends the session.
+### Share the Android screen
 
-Android supports H.264 / AV1; performance depends on the device. It cannot act as a remote host. Use **Privacy screen** in the floating menu to toggle the computer’s local cover and block its local keyboard and mouse when supported. The button shows the state confirmed by the computer.
+1. Open **Remote assistance → Host this device**. For remote gestures, first enable Farlink in Android Accessibility settings. Viewing alone does not require accessibility permission.
+2. Start a session and keep Farlink in the foreground. The invitation expires after ten minutes. Share the device ID or direct IP address and the corresponding password only with someone you trust. ID and LAN passwords differ. Each invitation generates a new LAN password.
+3. Verify the requester. Viewing is the default. Allow control only if needed. Follow Android's prompts to enable the sharing notification and share the entire screen. Close sensitive content before sharing, including private notifications.
+4. Switch to the app you want to share. Left-click or drag for touch gestures, scroll to swipe, right-click to go back, and press Home to return to the home screen. Remote gestures are disabled on Farlink itself and protected system screens. This mode shares video and optional gestures. It does not provide remote text entry, file access or power controls.
+5. Tap **Stop sharing** or the ongoing notification. Locking the screen, revoking capture or disconnecting also ends sharing. A new session requires fresh approval.
+
+### Control another device
+
+Enter its ID or direct IP address under **Remote assistance**. Open **Actions** and enable the virtual mouse in touch mode. Drag the floating icon to reposition it. Tap it for mouse buttons, a wheel and a movement area. Pointer mode has a separate option for displaying mouse buttons.
+
+Open **Actions** to check the network status or change the stream quality and frame rate. On supported computer hosts you can also switch displays, transfer files, send clipboard text and toggle the privacy screen.
+
+Tap **Keyboard** to open Android’s input method. Committed text goes directly to the remote device. Unicode requires host support. Switch to shortcuts or a desktop keyboard along the bottom. In touch mode, pan the picture to reach the edges behind a keyboard panel.
 
 <a id="harmonyos"></a>
 

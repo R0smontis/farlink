@@ -99,7 +99,6 @@ void main() {
           RemoteAssistPage(
             onConnectPartner: (_) {},
             onOpenSecuritySettings: () {},
-            onOpenLanConnect: () {},
             onOpenNetworkSettings: () => openedNetworkSettings++,
           ),
         ),
@@ -159,7 +158,6 @@ void main() {
           RemoteAssistPage(
             onConnectPartner: (_) {},
             onOpenSecuritySettings: () {},
-            onOpenLanConnect: () {},
           ),
         ),
       );

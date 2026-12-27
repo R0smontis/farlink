@@ -5,6 +5,7 @@ import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/file_transfer_dialog.dart';
 import 'package:farlink_app/ui/dialogs/more_tools_dialog.dart';
 import 'package:farlink_app/ui/split_home/remote_assist_page.dart';
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -78,7 +79,7 @@ void main() {
     TargetPlatform.android,
   });
   testWidgets(
-    'The Mac transfer title never covers tools on resize or with a long device name',
+    'Desktop transfer title never covers tools on resize or with a long device name',
     (tester) async {
       const name = '长设备名称 — Office Workstation in Studio 2 / 2026';
       await _pump(
@@ -104,7 +105,13 @@ void main() {
         expect(tester.takeException(), isNull, reason: '$size');
         final title = find.text('文件传输 · $name');
         final bounds = tester.getRect(title);
-        expect(bounds.left, greaterThanOrEqualTo(75));
+        if (defaultTargetPlatform == TargetPlatform.macOS) {
+          expect(bounds.left, greaterThanOrEqualTo(75));
+        } else {
+          final close = find.byKey(const ValueKey('ft-window-close'));
+          expect(close.hitTestable(), findsOneWidget);
+          expect(bounds.right, lessThan(tester.getRect(close).left));
+        }
         expect(tester.widget<Text>(title).overflow, TextOverflow.ellipsis);
         expect(tester.getRect(find.text('列表')).overlaps(bounds), isFalse);
         expect(find.text('网格').hitTestable(), findsOneWidget);
@@ -112,7 +119,7 @@ void main() {
       }
       await tester.pumpWidget(const SizedBox());
     },
-    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    variant: desktop,
   );
 
   for (final brightness in Brightness.values) {
@@ -123,7 +130,7 @@ void main() {
     );
 
     testWidgets(
-      'Only Mac puts the file window title beside the toolbar ($brightness)',
+      'Both desktop windows put the title next to their platform toolbar ($brightness)',
       (tester) async {
         final mac = defaultTargetPlatform == TargetPlatform.macOS;
         String? mode;
@@ -142,40 +149,33 @@ void main() {
           ),
         );
         final title = find.text('文件传输 · Peer');
-        expect(title, mac ? findsOneWidget : findsNothing);
-        if (mac) {
-          expect(tester.getRect(title).left, greaterThan(75));
-          expect(
-            tester.getRect(title).right,
-            lessThan(tester.getRect(find.text('列表')).left),
-          );
-          expect(
-            tester.getCenter(title).dy,
-            closeTo(tester.getCenter(find.text('列表')).dy, 1),
-          );
-        }
+        expect(title, findsOneWidget);
+        final bounds = tester.getRect(title);
+        expect(bounds.left, mac ? greaterThan(75) : lessThan(24));
+        expect(bounds.right, lessThan(tester.getRect(find.text('列表')).left));
+        expect(bounds.center.dy, closeTo(tester.getCenter(find.text('列表')).dy, 1));
         final quickDir = find.ancestor(
           of: find.text('设置默认快捷目录'),
-          matching: find.byType(ShadButton),
+          matching: find.byType(mac ? ShadButton : fluent.Button),
         );
-        final button = tester.widget<ShadButton>(quickDir);
-        expect(
-          button.variant,
-          mac ? ShadButtonVariant.outline : ShadButtonVariant.primary,
-        );
-        expect(
-          button.backgroundColor,
-          mac ? tokens.workspaceBg : tokens.brandBlue,
-        );
+        if (mac) {
+          final button = tester.widget<ShadButton>(quickDir);
+          expect(button.variant, ShadButtonVariant.outline);
+          expect(button.backgroundColor, tokens.workspaceBg);
+        } else {
+          expect(find.byType(fluent.TitleBar), findsOneWidget);
+          final minimize = find.byKey(const ValueKey('ft-window-minimize'));
+          expect(tester.getRect(quickDir).right, lessThan(tester.getRect(minimize).left));
+          expect(find.byKey(const ValueKey('ft-window-close')).hitTestable(), findsOneWidget);
+        }
         final leading = tester.getRect(find.text('列表')).left;
-        final trailing =
-            tester.getRect(find.byType(FileTransferDialog)).right -
+        final trailing = tester.getRect(find.byType(FileTransferDialog)).right -
             tester.getRect(quickDir).right;
-        expect(leading, mac ? greaterThan(trailing) : lessThan(trailing));
+        expect(leading, greaterThan(trailing));
 
         tester.view.physicalSize = const Size(464, 278);
         await tester.pump();
-        expect(title, mac ? findsOneWidget : findsNothing);
+        expect(title, findsOneWidget);
         await tester.tap(find.text('网格'));
         await tester.tap(find.text('记住传输路径'));
         await tester.pump();
@@ -184,6 +184,7 @@ void main() {
         await tester.ensureVisible(quickDir);
         await tester.pump();
         expect(quickDir.hitTestable(), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 110));
         await tester.pumpWidget(const SizedBox());
       },
       variant: desktop,
@@ -272,7 +273,6 @@ void main() {
             child: RemoteAssistPage(
               onConnectPartner: (id) => partner = id,
               onOpenSecuritySettings: () {},
-              onOpenLanConnect: () {},
             ),
           ),
         );
@@ -285,7 +285,8 @@ void main() {
         final connect = find.text('连接');
         if (!mobile) {
           expect(tester.getSize(input).width, 260);
-          expect(find.text('IP 直连'), mac ? findsNothing : findsOneWidget);
+          expect(find.text('IP 直连'), findsNothing);
+          expect(find.text('伙伴的设备 ID 或 IP 地址'), findsOneWidget);
         }
         if (mac) {
           final id = find.text('本设备 ID');

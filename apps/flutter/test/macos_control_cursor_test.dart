@@ -1,4 +1,4 @@
-import 'package:farlink_app/ui/widgets/macos_control_cursor.dart';
+import 'package:farlink_app/ui/widgets/desktop_control_cursor.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,7 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 void main() {
   testWidgets(
-    'Mac controls keep their hover and click actions without a pointing hand',
+    'Desktop controls keep their hover and click actions without a pointing hand',
     (tester) async {
       var taps = 0;
       var enters = 0;
@@ -19,7 +19,7 @@ void main() {
       );
       await tester.pumpWidget(
         ShadApp(
-          home: MacControlCursor(
+          home: DesktopControlCursor(
             child: Center(
               child: Column(
                 children: [
@@ -72,6 +72,9 @@ void main() {
       await check(find.text('Remote'), SystemMouseCursors.click);
       await tester.pumpWidget(const SizedBox());
     },
-    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+    variant: const TargetPlatformVariant({
+      TargetPlatform.macOS,
+      TargetPlatform.windows,
+    }),
   );
 }

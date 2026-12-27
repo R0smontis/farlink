@@ -1,4 +1,4 @@
-#include "release_check.h"
+#include "github_release_client.h"
 
 #include <array>
 
@@ -147,11 +147,11 @@ bool IsReleaseDownloadUrl(std::string_view url, std::string_view tag,
   return url == asset_name;
 }
 
-bool StartsWithIgnoreCase(std::string_view value, std::string_view prefix) {
-  if (value.size() < prefix.size()) return false;
-  for (size_t i = 0; i < prefix.size(); ++i) {
+bool EqualsIgnoreCase(std::string_view value, std::string_view expected) {
+  if (value.size() != expected.size()) return false;
+  for (size_t i = 0; i < expected.size(); ++i) {
     char a = value[i];
-    char b = prefix[i];
+    char b = expected[i];
     if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
     if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
     if (a != b) return false;
@@ -159,29 +159,14 @@ bool StartsWithIgnoreCase(std::string_view value, std::string_view prefix) {
   return true;
 }
 
-bool EndsWithIgnoreCase(std::string_view value, std::string_view suffix) {
-  if (value.size() < suffix.size()) return false;
-  return StartsWithIgnoreCase(value.substr(value.size() - suffix.size()), suffix);
-}
-
 void ExtractPlatformAssets(const nlohmann::json& release, std::string_view tag,
-                           const ReleasePlatform& platform,
-                           CheckResult& out) {
+                           const ReleasePlatform& platform, CheckResult& out) {
   const auto assets_it = release.find("assets");
   if (assets_it == release.end() || !assets_it->is_array()) return;
+  const auto expected = detail::ExpectedAssets(platform, tag);
+  if (expected.kind == UpdateAssetKind::none) return;
 
-  std::string expected_checksums;
-  if (platform.os == ReleasePlatform::Os::macos) {
-    expected_checksums = "SHA256SUMS.macos.txt";
-  } else if (platform.os == ReleasePlatform::Os::windows) {
-    expected_checksums = "SHA256SUMS.windows.txt";
-  } else {
-    return;
-  }
-
-  UpdateAsset macos_dmg;
-  UpdateAsset win_setup;
-  UpdateAsset win_portable;
+  UpdateAsset asset;
   std::string checksums_url;
   std::string checksums_name;
 
@@ -202,7 +187,7 @@ void ExtractPlatformAssets(const nlohmann::json& release, std::string_view tag,
       size = size_it->get<uint64_t>();
     }
 
-    if (name == expected_checksums) {
+    if (name == expected.checksums) {
       checksums_name = name;
       checksums_url = url;
       continue;
@@ -213,42 +198,62 @@ void ExtractPlatformAssets(const nlohmann::json& release, std::string_view tag,
       continue;
     }
 
-    if (platform.os == ReleasePlatform::Os::macos) {
-      const std::string arch_prefix =
-          "farlink-macos-" + (platform.arch.empty() ? std::string("arm64") : platform.arch) + "-";
-      if (StartsWithIgnoreCase(name, arch_prefix) && EndsWithIgnoreCase(name, ".dmg")) {
-        macos_dmg = {UpdateAssetKind::macos_dmg, name, url, size};
-      }
-    } else if (platform.os == ReleasePlatform::Os::windows) {
-      const std::string arch_prefix =
-          "farlink-windows-" + (platform.arch.empty() ? std::string("x64") : platform.arch) + "-";
-      if (StartsWithIgnoreCase(name, arch_prefix)) {
-        if (EndsWithIgnoreCase(name, "-setup.exe")) {
-          win_setup = {UpdateAssetKind::windows_setup_exe, name, url, size};
-        } else if (EndsWithIgnoreCase(name, "-portable.zip")) {
-          win_portable = {UpdateAssetKind::windows_portable_zip, name, url, size};
-        }
-      }
+    if (EqualsIgnoreCase(name, expected.filename) || EqualsIgnoreCase(name, expected.alternate)) {
+      asset = {expected.kind, name, url, size};
     }
   }
 
-  if (checksums_url.empty()) return;
-  if (platform.os == ReleasePlatform::Os::macos &&
-      macos_dmg.kind != UpdateAssetKind::none) {
-    out.asset = std::move(macos_dmg);
-    out.checksums_name = std::move(checksums_name);
-    out.checksums_url = std::move(checksums_url);
-  } else if (platform.os == ReleasePlatform::Os::windows) {
-    UpdateAsset chosen = platform.portable ? win_portable : win_setup;
-    if (chosen.kind != UpdateAssetKind::none) {
-      out.asset = std::move(chosen);
-      out.checksums_name = std::move(checksums_name);
-      out.checksums_url = std::move(checksums_url);
-    }
-  }
+  if (checksums_url.empty() || asset.kind == UpdateAssetKind::none) return;
+  out.asset = std::move(asset);
+  out.checksums_name = std::move(checksums_name);
+  out.checksums_url = std::move(checksums_url);
 }
 
 }  // namespace
+
+namespace detail {
+
+PlatformAssets ExpectedAssets(const ReleasePlatform& platform, std::string_view tag) {
+  PlatformAssets expected;
+  std::string prefix;
+  std::string suffix;
+  if (platform.os == ReleasePlatform::Os::macos) {
+    prefix = "farlink-macos-" + (platform.arch.empty() ? std::string("arm64") : platform.arch) + "-";
+    suffix = ".dmg";
+    expected.kind = UpdateAssetKind::macos_dmg;
+    expected.checksums = "SHA256SUMS.macos.txt";
+  } else if (platform.os == ReleasePlatform::Os::windows) {
+    prefix = "farlink-windows-" + (platform.arch.empty() ? std::string("x64") : platform.arch) + "-";
+    suffix = platform.portable ? "-portable.zip" : "-setup.exe";
+    expected.kind = platform.portable ? UpdateAssetKind::windows_portable_zip
+                                      : UpdateAssetKind::windows_setup_exe;
+    expected.checksums = "SHA256SUMS.windows.txt";
+  } else {
+    return expected;
+  }
+  expected.filename = prefix + std::string(tag) + suffix;
+  if (tag.starts_with('v')) expected.alternate = prefix + std::string(tag.substr(1)) + suffix;
+  if (!IsSafeAssetName(expected.filename)) expected.filename.clear();
+  if (!IsSafeAssetName(expected.alternate)) expected.alternate.clear();
+  return expected;
+}
+
+bool IsValidVersion(std::string_view tag) {
+  Version version;
+  return ParseVersion(tag, version);
+}
+
+bool IsNewerVersion(std::string_view tag, std::string_view current) {
+  Version a, b;
+  return ParseVersion(tag, a) && ParseVersion(current, b) && Compare(a, b) > 0;
+}
+
+bool AcceptsRelease(UpdateChannel channel, std::string_view tag, bool prerelease) {
+  return channel == UpdateChannel::beta ||
+         (!prerelease && DefaultUpdateChannel(tag) == UpdateChannel::stable);
+}
+
+}  // namespace detail
 
 bool IsWindowsSetupInstall(const std::filesystem::path& directory,
                            const std::filesystem::path& program_files,
@@ -390,10 +395,7 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
     return result;
   }
 
-  const bool accepts_prereleases = channel == UpdateChannel::beta;
   Version highest = current;
-  const nlohmann::json* best_release = nullptr;
-  std::string_view tag, url;
   for (const auto& release : releases) {
     if (!release.is_object()) continue;
     const auto draft = release.find("draft");
@@ -408,19 +410,22 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
     const auto& candidate = tag_name->get_ref<const std::string&>();
     Version version;
     if (!ParseVersion(candidate, version) ||
-        (!accepts_prereleases && (!version.prerelease.empty() || prerelease->get<bool>())) ||
-        Compare(version, highest) <= 0) continue;
+        !detail::AcceptsRelease(channel, candidate, prerelease->get<bool>()) ||
+        Compare(version, current) <= 0) continue;
     const auto& page = html_url->get_ref<const std::string&>();
     if (!IsReleasePage(page, candidate)) continue;
+
+    CheckResult next;
+    next.tag = candidate;
+    next.release_url = page;
+    ExtractPlatformAssets(release, candidate, platform, next);
+    // A newer release may still be uploading packages for this platform.
+    // Keep a manual release page only if no verified update is available.
+    if (result.HasVerifiedAsset() && !next.HasVerifiedAsset()) continue;
+    if (result.HasVerifiedAsset() == next.HasVerifiedAsset() &&
+        Compare(version, highest) <= 0) continue;
     highest = version;
-    best_release = &release;
-    tag = candidate;
-    url = page;
-  }
-  if (best_release) {
-    result.tag = tag;
-    result.release_url = url;
-    ExtractPlatformAssets(*best_release, tag, platform, result);
+    result = std::move(next);
   }
   return result;
 }

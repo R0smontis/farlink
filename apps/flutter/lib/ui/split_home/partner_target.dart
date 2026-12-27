@@ -1,18 +1,32 @@
 import 'dart:io';
 
+const partnerLabel = '伙伴的设备 ID 或 IP 地址';
+const partnerPlaceholder = '请输入设备 ID 或 IP 地址';
+const partnerHelp = '直连可填 IP:端口，默认端口为 52888。';
+
+/// Grouped IDs can contain spaces. Never join separate parts of a host.
+String normalizePartnerInput(String input) {
+  final text = input.trim().replaceAll('：', ':');
+  return text.contains(RegExp(r'[:.\[\]]'))
+      ? text
+      : text.replaceAll(RegExp(r'\s+'), '');
+}
+
+String partnerEndpoint(String host, int port) =>
+    host.contains(':') ? '[$host]:$port' : '$host:$port';
+
 /// A null port denotes a Farlink ID. An IPv6 literal with a custom port must
 /// use brackets, so that the final group of a bare address is never lost.
 typedef PartnerTarget = ({String address, int? port});
 
 PartnerTarget parsePartnerTarget(String input) {
-  final text = input.trim().replaceAll('：', ':');
+  final text = normalizePartnerInput(input);
   const invalid = FormatException('请输入正确的设备 ID 或 IP 地址');
   if (text.isEmpty) throw invalid;
   if (!text.contains(RegExp(r'[:.\[\]]')) &&
       text.toLowerCase() != 'localhost') {
-    final id = text.replaceAll(RegExp(r'\s+'), '');
-    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(id)) throw invalid;
-    return (address: id, port: null);
+    if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(text)) throw invalid;
+    return (address: text, port: null);
   }
 
   var host = text;
@@ -29,6 +43,10 @@ PartnerTarget parsePartnerTarget(String input) {
     final colon = text.indexOf(':');
     host = text.substring(0, colon).trim();
     rawPort = text.substring(colon + 1).trim();
+  }
+  // Some systems accept arbitrary text after a scoped IPv6 literal.
+  if (host.contains('%') && !RegExp(r'^[^%]+%[^%:\s\[\]]+$').hasMatch(host)) {
+    throw invalid;
   }
   if (InternetAddress.tryParse(host) == null) {
     final label = RegExp(r'^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$');

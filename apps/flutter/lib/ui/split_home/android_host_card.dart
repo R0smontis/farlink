@@ -1,0 +1,314 @@
+part of 'mobile_home_shell.dart';
+
+const _hostChannel = MethodChannel('cn.farlink.app/host');
+
+// AnimatedSwitcher can keep two copies of the page mounted during navigation.
+// Only the first listener installs the handler and the last removes it.
+final StreamController<Map<String, dynamic>> _hostChanges =
+    StreamController.broadcast(
+      sync: true,
+      onListen: () {
+        _hostChannel.setMethodCallHandler((call) async {
+          if (call.method != 'changed') throw MissingPluginException();
+          final data = call.arguments;
+          if (data is Map) _hostChanges.add(Map<String, dynamic>.from(data));
+        });
+      },
+      onCancel: () => _hostChannel.setMethodCallHandler(null),
+    );
+
+class _AndroidHostCard extends ConsumerStatefulWidget {
+  const _AndroidHostCard({required this.active});
+  final bool active;
+
+  @override
+  ConsumerState<_AndroidHostCard> createState() => _AndroidHostCardState();
+}
+
+class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
+    with WidgetsBindingObserver {
+  late final StreamSubscription<Map<String, dynamic>> _changes;
+  Map<String, dynamic>? _status;
+  String? _pending, _failure;
+  int _request = 0;
+  int _reveal = 0;
+  ({bool lan, String password})? _credential;
+  Timer? _hideTimer;
+
+  bool get _enabled => _status?['enabled'] == true;
+  bool get _waiting => _enabled && _status?['phase'] == 'waiting';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _changes = _hostChanges.stream.listen(_update);
+    unawaited(_run('status'));
+  }
+
+  @override
+  void didUpdateWidget(_AndroidHostCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.active) _hide();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (ModalRoute.isCurrentOf(context) == false) _hide();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_run('status'));
+    } else {
+      setState(_hide);
+    }
+  }
+
+  @override
+  void dispose() {
+    _hide();
+    unawaited(_changes.cancel());
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  void _hide() {
+    _reveal++;
+    _hideTimer?.cancel();
+    _credential = null;
+  }
+
+  void _update(Map<String, dynamic> status) {
+    // A native transition supersedes an earlier, still pending status reply.
+    _request++;
+    setState(() {
+      final previous = _status;
+      _status = status;
+      _pending = null;
+      _failure = null;
+      if (!_waiting ||
+          status['deviceId'] != previous?['deviceId'] ||
+          status['lanEndpoint'] != previous?['lanEndpoint']) {
+        _hide();
+      }
+    });
+  }
+
+  Future<void> _run(String method) async {
+    final request = ++_request;
+    if (method != 'status') {
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _hide();
+        _pending = method;
+      });
+    }
+    try {
+      final status = await _hostChannel.invokeMapMethod<String, dynamic>(
+        method,
+      );
+      if (!mounted || request != _request) return;
+      if (status != null) {
+        _update(status);
+        return;
+      }
+    } on MissingPluginException {
+      // Preview builds have no Android host bridge.
+      if (_status == null) return;
+    } on PlatformException {
+      // Keep the stop action available if a call fails during a session.
+    }
+    if (!mounted || request != _request) return;
+    setState(() {
+      _hide();
+      _pending = null;
+      _failure = '本机被控操作失败，请重试';
+    });
+  }
+
+  Future<void> _togglePassword(bool lan) async {
+    if (!_waiting || !widget.active || _pending != null) return;
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+    final showing = _credential?.lan == lan;
+    setState(_hide);
+    if (showing) return;
+
+    final reveal = _reveal;
+    String? password;
+    try {
+      password = await _hostChannel.invokeMethod<String>('credential', {
+        'lan': lan,
+      });
+    } on PlatformException {
+      // Do not echo credential errors or their details.
+    } on MissingPluginException {
+      return;
+    }
+    if (!mounted || reveal != _reveal || !_waiting) return;
+    final value = password;
+    if (value == null || value.isEmpty) {
+      ref.read(farlinkControllerProvider.notifier).emitToast('暂时无法查看密码');
+      return;
+    }
+    setState(() => _credential = (lan: lan, password: value));
+    _hideTimer = Timer(const Duration(seconds: 15), () => setState(_hide));
+  }
+
+  Future<void> _copy(String label, String value) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: value));
+    } on PlatformException {
+      if (mounted) {
+        ref.read(farlinkControllerProvider.notifier).emitToast('复制失败');
+      }
+      return;
+    }
+    if (mounted) {
+      ref.read(farlinkControllerProvider.notifier).emitToast('已复制$label');
+    }
+  }
+
+  Widget _address(AndroidStyle s, {required bool lan}) {
+    final label = lan ? '直连地址' : '设备 ID';
+    final value = _status?[lan ? 'lanEndpoint' : 'deviceId'] as String? ?? '';
+    final passwordLabel = lan ? '直连密码' : ' ID 密码';
+    final shown = _credential?.lan == lan;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 12),
+        Text(
+          lan || _status?['signalConnected'] == true ? label : '$label · 信令未连接',
+          style: s.text(13, color: s.secondary),
+        ),
+        if (value.isEmpty)
+          Text('暂不可用', style: s.text(14, color: s.secondary))
+        else ...[
+          Semantics(
+            button: true,
+            label: '复制$label',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _copy(label, value),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Row(
+                  children: [
+                    Expanded(child: Text(value, style: s.text(16))),
+                    const SizedBox(width: 8),
+                    Icon(LucideIcons.copy, size: 17, color: s.blue),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  shown ? _credential!.password : '••••••••',
+                  style: s.text(15),
+                ),
+              ),
+              _AndroidLink(
+                '${shown ? '隐藏' : '查看'}$passwordLabel',
+                () => _togglePassword(lan),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_status == null && _failure == null) return const SizedBox.shrink();
+    final s = AndroidStyle.of(context);
+    final phase = switch (_status?['phase']) {
+      'waiting' => '等待连接',
+      'prompt' => '等待本机确认',
+      'authorizing' => '等待屏幕共享授权',
+      'viewing' => '对方正在观看',
+      'controlling' => '对方正在控制',
+      _ => _status == null ? '状态未知' : '未开启',
+    };
+    final peer = _status?['peer'] as String? ?? '';
+    final error = _failure ?? _status?['error'] as String? ?? '';
+    final inputAvailable = _status?['inputAvailable'] == true;
+    final hint = s.text(13, color: s.secondary).copyWith(height: 1.42);
+    return Container(
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+      decoration: BoxDecoration(
+        color: s.surface,
+        borderRadius: AndroidStyle.radius,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              Text('本机被控', style: s.text(16)),
+              Text(
+                phase,
+                style: s.text(13, color: _enabled ? s.blue : s.secondary),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (!_enabled || _waiting)
+            Text('仅等待本次连接，需在此设备确认和授权屏幕共享，默认仅观看', style: hint),
+          if (_waiting)
+            Text('等待期间请保持 Farlink 在前台', style: s.text(13, color: s.blue)),
+          if (_enabled && !_waiting && peer.isNotEmpty)
+            Text('连接方  $peer', style: hint),
+          if (error.isNotEmpty)
+            Text(error, style: s.text(13, color: s.tokens.danger)),
+          const SizedBox(height: 14),
+          if (_enabled)
+            ShadButton.destructive(
+              height: 46,
+              enabled: _pending != 'stop',
+              onPressed: () => _run('stop'),
+              child: const Text('停止被控'),
+            )
+          else
+            ShadButton(
+              height: 46,
+              enabled: _pending == null,
+              backgroundColor: s.blue,
+              onPressed: () => _run(_status == null ? 'status' : 'enable'),
+              child: Text(_status == null ? '重试' : '开启本次被控'),
+            ),
+          if (_waiting) ...[_address(s, lan: false), _address(s, lan: true)],
+          if (_status != null &&
+              (!_enabled || _waiting) &&
+              _pending != 'stop') ...[
+            const SizedBox(height: 8),
+            if (inputAvailable)
+              Text('辅助功能已开启，确认连接时可选择允许控制', style: hint)
+            else
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                alignment: WrapAlignment.spaceBetween,
+                children: [
+                  Text('允许对方操作需开启辅助功能', style: hint),
+                  _AndroidLink('设置辅助功能（可选）', () {
+                    if (_pending == null) unawaited(_run('inputSettings'));
+                  }),
+                ],
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}

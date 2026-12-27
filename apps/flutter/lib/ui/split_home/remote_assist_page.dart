@@ -9,25 +9,23 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/form_dialog.dart';
 import '../widgets/home_icon.dart';
+import 'partner_target.dart';
 import 'windows_home_layout.dart';
 
 /// 改版后的 Remote Assist page:
 /// - Upper card `本设备`: toggle + large tabular ID + password reveal/refresh/edit +
 ///   `复制并分享` soft button + live LAN direct host endpoint & password block.
-/// - Lower card `远控伙伴设备`: subtitle + rounded ID input with history chevron +
-///   a unified Mac target field or separate direct-connect action, and recent devices.
+/// - Lower card `远控伙伴设备`: a single ID/IP field and recent devices.
 class RemoteAssistPage extends ConsumerStatefulWidget {
   const RemoteAssistPage({
     super.key,
     required this.onConnectPartner,
     required this.onOpenSecuritySettings,
-    required this.onOpenLanConnect,
     this.onOpenNetworkSettings,
   });
 
-  final void Function(String partnerId) onConnectPartner;
+  final ValueChanged<String> onConnectPartner;
   final VoidCallback onOpenSecuritySettings;
-  final VoidCallback onOpenLanConnect;
   final VoidCallback? onOpenNetworkSettings;
 
   @override
@@ -158,7 +156,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
     }
     if (local.lanAddress.isNotEmpty && local.lanPassword.isNotEmpty) {
       final text =
-          '局域网直连: ${local.lanAddress}:${local.lanPort}\n直连密码: ${local.lanPassword}';
+          '局域网直连: ${partnerEndpoint(local.lanAddress, local.lanPort)}\n直连密码: ${local.lanPassword}';
       Clipboard.setData(ClipboardData(text: text));
       ctrl.emitToast('已复制局域网直连地址与密码');
       return;
@@ -180,18 +178,16 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
     );
     void submit(String input) {
-      final target = defaultTargetPlatform == TargetPlatform.macOS &&
-              input.contains(RegExp(r'[:.：]'))
-          ? input.trim()
-          : input.replaceAll(' ', '').trim();
+      final target = normalizePartnerInput(input);
       if (target.isNotEmpty) widget.onConnectPartner(target);
     }
 
-    final canConnect = _partnerCtrl.text.replaceAll(' ', '').trim().isNotEmpty;
+    final canConnect = _partnerCtrl.text.trim().isNotEmpty;
     final recentIds = state.snapshot.devices
         .where((d) => !d.lan && d.id.isNotEmpty)
         .toList();
     final hasPassword = local.password.isNotEmpty;
+    final endpoint = partnerEndpoint(local.lanAddress, local.lanPort);
     final showLanBlock =
         !state.mobileViewer &&
         (local.lanAvailable ||
@@ -503,8 +499,9 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           alignment: WrapAlignment.spaceBetween,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            _inlineGroup(
-                              mac: mac,
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              runSpacing: 4,
                               children: [
                                 HomeIcon(
                                   HomeGlyph.lan,
@@ -546,17 +543,15 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                                 if (local.lanAddress.isNotEmpty)
                                   GestureDetector(
                                     onTap: () {
-                                      final ep =
-                                          '${local.lanAddress}:${local.lanPort}';
                                       Clipboard.setData(
-                                        ClipboardData(text: ep),
+                                        ClipboardData(text: endpoint),
                                       );
                                       ctrl.emitToast('已复制局域网直连地址');
                                     },
                                     child: MouseRegion(
                                       cursor: SystemMouseCursors.click,
                                       child: Text(
-                                        '${local.lanAddress}:${local.lanPort}',
+                                        endpoint,
                                         style: TextStyle(
                                           fontSize: mac ? 12 : 12.5,
                                           fontFeatures: const [
@@ -681,8 +676,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                     Text('远控伙伴设备', style: titleStyle),
                     SizedBox(height: mac ? 4 : 6),
                     Text(
-                      mac ? '输入设备 ID 或 IP 地址。直连默认使用 52888 端口，也可输入 IP:端口。'
-                          : '通过其他设备的【设备 ID】及【访问密码】启动远程控制',
+                      partnerHelp,
                       style: TextStyle(
                         fontSize: mac ? 12 : 12.5,
                         height: mac ? 1.4 : null,
@@ -699,7 +693,7 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                       color: rule,
                     ),
                     Text(
-                      mac ? '伙伴的设备 ID 或 IP 地址' : '伙伴的设备 ID',
+                      partnerLabel,
                       style: TextStyle(
                         fontSize: mac ? 12 : 12.5,
                         height: mac ? 1.4 : null,
@@ -779,7 +773,10 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                           },
                           child: ShadInput(
                             controller: _partnerCtrl,
-                            placeholder: Text(mac ? '请输入设备 ID 或 IP 地址' : '请输入设备 ID'),
+                            placeholder: const Text(partnerPlaceholder),
+                            keyboardType: TextInputType.url,
+                            autocorrect: false,
+                            enableSuggestions: false,
                             style: mac ? const TextStyle(fontSize: 13) : null,
                             placeholderStyle: mac
                                 ? TextStyle(
@@ -865,11 +862,6 @@ class _RemoteAssistPageState extends ConsumerState<RemoteAssistPage>
                             ),
                           ),
                         ),
-                      ),
-                      direct: _SoftActionButton(
-                        label: 'IP 直连',
-                        mac: mac,
-                        onTap: widget.onOpenLanConnect,
                       ),
                     ),
                     if (_suggestedPartner case final id?)
@@ -1116,7 +1108,6 @@ Widget _partnerControls({
   required bool mac,
   required Widget input,
   required Widget connect,
-  required Widget direct,
 }) {
   if (!mac) {
     return Row(
@@ -1124,8 +1115,6 @@ Widget _partnerControls({
         Flexible(child: input),
         const SizedBox(width: 14),
         connect,
-        const SizedBox(width: 10),
-        direct,
       ],
     );
   }

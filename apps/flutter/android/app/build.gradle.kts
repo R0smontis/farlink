@@ -45,6 +45,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures { buildConfig = true }
+
     defaultConfig {
         applicationId = "cn.farlink.farlink_app"
         // You can update the following values to match your application needs.
@@ -58,6 +60,11 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        // The manifest keeps the store version. RTC and Flutter need the full release tag.
+        val releaseVersion = providers.environmentVariable("ASSET_VERSION").orNull
+            ?.takeIf { it.isNotBlank() } ?: flutter.versionName
+        require(releaseVersion.matches(Regex("[0-9A-Za-z.+-]+")))
+        buildConfigField("String", "RELEASE_VERSION", "\"$releaseVersion\"")
     }
 
     buildTypes {

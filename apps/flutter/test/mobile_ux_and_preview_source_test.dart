@@ -149,7 +149,6 @@ void main() {
               connected.add('${d.id}:$viewOnly');
             },
             onConnectPartner: (_) {},
-            onOpenLanConnect: () {},
             onOpenAccount: () {},
             onFileTransfer: (_) {},
             onPortForward: (_) {},

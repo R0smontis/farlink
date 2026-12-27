@@ -15,6 +15,7 @@
 #include <string>
 #include <stdexcept>
 #include <vector>
+#include "android_host.h"
 #include "controller_protocol.h"
 #include "lan_identity.h"
 #include "mobile_direct_connection.h"
@@ -56,9 +57,12 @@ struct Session {
   mobile_controller::DirectConnection direct;
   mobile_controller::MobileDeviceLogin identity_login_exchange, controller_login_exchange;
   MiniRtcPeerPtr* identity = nullptr;
+  // Published only during a local, explicitly initiated wait.
+  std::shared_ptr<android_host::Gate> incoming;
   MiniRtcPeerPtr* controller = nullptr;
   CallbackContext identity_context{this, false}, controller_context{this, true};
   std::string host, log_path, custom_ca_path, identity_login, controller_login, remote;
+  std::string client_info;
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust;
   int port;
   std::atomic<bool> stopping{false};
@@ -174,9 +178,8 @@ void Signal(MiniRtcSignalStatus status, const char*, size_t, void* user) {
       !ctx->owner->stopping && ctx->owner->identity) {
     // Report after every identity login, including reconnects. The server
     // ignores client_info sent through the temporary C- controller peer.
-    constexpr char info[] =
-        R"({"type":"client_info","version":"android-native","platform":"android"})";
-    MiniRtcSendSignalMessage(ctx->owner->identity, info, sizeof(info) - 1);
+    const auto& info = ctx->owner->client_info;
+    MiniRtcSendSignalMessage(ctx->owner->identity, info.data(), info.size());
   }
   if (!ctx->controller && ctx->owner->signal_status.exchange(status) != status)
     ++ctx->owner->signal_generation;
@@ -204,9 +207,19 @@ void SignalMessage(const char* data, size_t size, void* user) {
     ctx->owner->Event(9, message);
   }
 }
-void Connection(MiniRtcConnectionStatus status, const char*, size_t, void* user) {
+void Connection(MiniRtcConnectionStatus status, const char* id, size_t size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
   if (!ctx || !ctx->owner || ctx->owner->stopping) return;
+  if (!ctx->controller && status == MiniRtcConnectionConnected && id && size && size <= 256) {
+    auto* s = ctx->owner;
+    const std::string remote(id, size);
+    const auto instance = MiniRtcGetConnectedPeerInstance(s->identity, remote.c_str());
+    const auto incoming = std::atomic_load(&s->incoming);
+    if (instance && (!incoming || !incoming->Connect(false, instance, remote))) {
+      // Retire on the serialized RTC executor, never on the ICE callback thread.
+      s->Event(11, {{"id", remote}, {"instance", instance}});
+    }
+  }
   if (ctx->controller && !ctx->owner->direct.Status(status)) ctx->owner->Event(2, {{"status", status}});
 }
 void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
@@ -219,9 +232,17 @@ void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
     ctx->owner->Event(7, android_controller::NetworkReport(*stats, mode));
   }
 }
-void Data(const char* data, size_t size, const char*, size_t,
+void Data(const char* data, size_t size, const char* id, size_t id_size,
           const char* stream, size_t stream_size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (ctx && !ctx->controller && ctx->owner && !ctx->owner->stopping) {
+    const auto incoming = std::atomic_load(&ctx->owner->incoming);
+    if (!incoming || !id || !id_size || id_size > 160 || !stream || !data) return;
+    const auto instance = MiniRtcGetConnectedPeerInstance(ctx->owner->identity,
+                                                         std::string(id, id_size).c_str());
+    if (instance) incoming->Receive(false, instance, {stream, stream_size}, {data, size});
+    return;
+  }
   constexpr size_t kMaxWallpaperControlBytes = 2200 * 1024;
   if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !stream || size > kMaxWallpaperControlBytes) return;
   const std::string name(stream, stream_size);
@@ -400,7 +421,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.enable_srtp = true;
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
   p.video_quality = MiniRtcVideoQualityMedium;
-  p.video_frame_rate = 60;
+  p.video_frame_rate = controller ? 60 : 30;
   p.video_degradation_preference = MiniRtcVideoDegradationPreference::MaintainResolution;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
@@ -500,11 +521,29 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
       return 0;
     }
     s->frame_method = env->GetMethodID(cls, "onNativeVideoFrame", "(JDII)V");
+    if (!s->frame_method || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      env->DeleteLocalRef(cls);
+      return 0;
+    }
+    auto version_field = env->GetFieldID(cls, "appVersion", "Ljava/lang/String;");
+    if (!version_field || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) env->ExceptionClear();
+      env->DeleteLocalRef(cls);
+      return 0;
+    }
     auto ca_field = env->GetFieldID(cls, "customCaPath", "Ljava/lang/String;");
     env->DeleteLocalRef(cls);
-    if (!s->frame_method || !ca_field || env->ExceptionCheck()) {
+    if (!ca_field || env->ExceptionCheck()) {
       if (env->ExceptionCheck()) env->ExceptionClear();
       return 0;
+    }
+    if (!controller_only) {
+      auto version = static_cast<jstring>(env->GetObjectField(owner, version_field));
+      s->client_info = json{{"type", "client_info"}, {"platform", "android"},
+                            {"version", String(env, version)}}.dump();
+      if (version) env->DeleteLocalRef(version);
+      if (env->ExceptionCheck()) return 0;
     }
     auto ca_path = static_cast<jstring>(env->GetObjectField(owner, ca_field));
     s->custom_ca_path = String(env, ca_path);
@@ -530,7 +569,15 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
     if (controller_only) return reinterpret_cast<jlong>(s.release());
     auto params = Parameters(s.get(), false);
     s->identity = MiniRtcCreatePeer(&params);
-    if (!s->identity || MiniRtcInit(s->identity) != 0) return 0;
+    if (!s->identity || MiniRtcRequirePeerAdmission(s->identity, true) != 0 ||
+        MiniRtcAddVideoStream(s->identity, MakeDisplayStreamId(0).c_str()) != 0 ||
+        MiniRtcAddAudioStream(s->identity, kAudioStream) != 0 ||
+        MiniRtcAddDataStream(s->identity, kDataStream, false) != 0) return 0;
+    for (const char* name : {kMouseStream, kKeyboardStream, kControlStream,
+                             kClipboardStream, kFileStream, kFileFeedbackStream,
+                             kClipboardFilesStream, kPortForwardStream, kSettingsSyncStream})
+      if (MiniRtcAddDataStream(s->identity, name, true) != 0) return 0;
+    if (MiniRtcInit(s->identity) != 0) return 0;
     // MiniRTC copies user_id during Init; do not retain the ID@password login
     // in the bridge after the peer has taken ownership of its credentials.
     mobile_controller::DeviceTrustIdentity::ClearSecret(s->identity_login);
@@ -786,4 +833,53 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSetLocalInterfaces)(
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDestroy)(JNIEnv*, jclass, jlong handle) {
   if (handle) delete From(handle);
+}
+
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nRejectHost)(
+    JNIEnv* env, jclass, jlong handle, jstring id, jlong instance) {
+  auto* s = From(handle);
+  if (s && s->identity && instance)
+    MiniRtcDisconnectPeerInstance(s->identity, String(env, id).c_str(), instance);
+}
+
+#define HOST_METHOD(name) Java_cn_crossdesk_mobile_HostTransport_##name
+using AndroidHost = crossdesk::android_host::Host;
+extern "C" JNIEXPORT jlong JNICALL HOST_METHOD(nStart)(
+    JNIEnv* env, jclass, jlong handle, jstring directory, jstring name, jstring version) {
+  try {
+    auto host = std::make_unique<AndroidHost>(String(env, directory), String(env, name),
+                                              String(env, version));
+    if (auto* s = From(handle)) std::atomic_store(&s->incoming, host->gate);
+    return reinterpret_cast<jlong>(host.release());
+  } catch (...) { return 0; }
+}
+extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nTick)(
+    JNIEnv* env, jclass, jlong host, jlong handle, jboolean control) {
+  try {
+    auto* s = From(handle);
+    auto update = reinterpret_cast<AndroidHost*>(host)->Tick(s ? s->identity : nullptr, control);
+    if (update.is_null()) return nullptr;
+    return env->NewStringUTF(update.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace).c_str());
+  } catch (...) { return env->NewStringUTF("{\"end\":\"failed\"}"); }
+}
+extern "C" JNIEXPORT jboolean JNICALL HOST_METHOD(nFrame)(
+    JNIEnv* env, jclass, jlong host, jobject buffer, jint w, jint h, jint stride) {
+  try {
+    return reinterpret_cast<AndroidHost*>(host)->Queue(
+        static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer)),
+        env->GetDirectBufferCapacity(buffer), w, h, stride);
+  } catch (...) { return false; }
+}
+extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nPassword)(
+    JNIEnv* env, jclass, jlong host) {
+  const auto password = reinterpret_cast<AndroidHost*>(host)->Password();
+  return env->NewStringUTF(password.c_str());
+}
+extern "C" JNIEXPORT void JNICALL HOST_METHOD(nStop)(
+    JNIEnv*, jclass, jlong host, jlong handle) {
+  std::unique_ptr<AndroidHost> receiver(reinterpret_cast<AndroidHost*>(host));
+  auto* s = From(handle);
+  if (s && std::atomic_load(&s->incoming) == receiver->gate)
+    std::atomic_store(&s->incoming, std::shared_ptr<crossdesk::android_host::Gate>{});
+  receiver->Stop(s ? s->identity : nullptr);
 }

@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import 'windows_home_layout.dart';
 
 typedef _DirectoryOpener = Future<bool> Function(
   String path,
@@ -135,15 +136,19 @@ class _ReceiveDirectorySettingState
       final path => path,
     };
     final feedback = changed ? '已保存的目录已更新，请取消后重新编辑' : _feedback;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    final windows = WindowsHome.enabled;
+    return Container(
+      constraints: windows ? const BoxConstraints(minHeight: 70) : null,
+      padding: windows
+          ? const EdgeInsets.fromLTRB(19, 14, 15, 14)
+          : const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              const HomeIcon(HomeGlyph.folder, size: 18),
-              const SizedBox(width: 14),
+              HomeIcon(HomeGlyph.folder, size: windows ? 22 : 18),
+              SizedBox(width: windows ? 18 : 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -151,7 +156,7 @@ class _ReceiveDirectorySettingState
                     Text(
                       '传输文件存储路径',
                       style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: windows ? 14 : 13.5,
                         fontWeight: FontWeight.w500,
                         color: tokens.textPrimary,
                       ),

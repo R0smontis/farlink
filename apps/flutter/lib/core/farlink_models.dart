@@ -29,7 +29,7 @@ class LocalDeviceState {
     this.passwordChangePending = false,
     this.passwordChangeError = '',
     this.platform = 'unknown',
-    this.version = '1.8.1',
+    this.version = '',
     this.signalConnected = false,
     this.signalStatus = 'closed',
     this.signalStatusText = '',
@@ -78,6 +78,7 @@ class LocalDeviceState {
   final String passwordChangeError;
   final String platform;
   final String version;
+  String get versionLabel => version.isEmpty ? '未知' : version;
   final String deviceInfoJson;
   final bool signalConnected;
   final String signalStatus;
@@ -135,7 +136,7 @@ class LocalDeviceState {
       passwordChangePending: j['password_change_pending'] as bool? ?? false,
       passwordChangeError: j['password_change_error'] as String? ?? '',
       platform: j['platform'] as String? ?? 'unknown',
-      version: j['version'] as String? ?? '1.8.1',
+      version: (j['version'] as String? ?? '').trim(),
       signalConnected: j['signal_connected'] as bool? ?? false,
       signalStatus: j['signal_status'] as String? ?? 'closed',
       signalStatusText: j['signal_status_text'] as String? ?? '',

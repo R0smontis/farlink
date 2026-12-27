@@ -23,7 +23,7 @@ bool get _compactPreview => _macPreview || WindowsHome.enabled;
 
 /// Device Home page:
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
-/// 2. The toolbar has independent Mac orders and defaults for online and offline:
+/// 2. The desktop toolbar has independent orders for online and offline devices:
 ///    - Online: `关机 | 重启 | 观看模式 | 文件传输 | ⊞`
 ///    - Offline: `远程开机 | 文件传输(禁用) | 观看模式(禁用) | 端口映射(禁用) | ⊞`
 /// 3. `快速启动` section: a grid of application icons ending in the `添加` tile
@@ -267,7 +267,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
         ? File(widget.device.thumbnailPath)
         : null;
     final hasThumb = thumbFile != null && thumbFile.existsSync();
-    final feedback = _macPreview ? Duration.zero : farlinkButtonFeedback;
+    final feedback = _compactPreview ? Duration.zero : farlinkButtonFeedback;
     final launchPreview =
         _compactPreview && widget.isOnline && !widget.connected;
     final image = hasThumb
@@ -306,7 +306,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             )
           else
             AnimatedScale(
-              scale: !_macPreview && _hovered ? 1.015 : 1.0,
+              scale: !_compactPreview && _hovered ? 1.015 : 1.0,
               duration: feedback,
               curve: Curves.easeOutCubic,
               child: Opacity(
@@ -391,14 +391,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
           )
         else if (widget.isOnline)
           Align(
-            alignment: Alignment(
-              0,
-              WindowsHome.enabled
-                  ? 0.70
-                  : _macPreview
-                  ? 0.77
-                  : 0.68,
-            ),
+            alignment: Alignment(0, _compactPreview ? 0.77 : 0.68),
             child: AnimatedOpacity(
               duration: feedback,
               opacity: _compactPreview || _hovered ? 1.0 : 0.94,
@@ -426,24 +419,12 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
                     // Keep the pair centered: 10 pt of extra space moves
                     // the label left and the arrow right by 5 pt each.
                     SizedBox(
-                      width: WindowsHome.enabled
-                          ? 12 + 4 * progress
-                          : _macPreview
-                          ? 12 + 10 * progress
-                          : 8,
+                      width: _compactPreview ? 12 + 10 * progress : 8,
                     ),
                     HomeIcon(
                       HomeGlyph.enterDesktop,
-                      width: WindowsHome.enabled
-                          ? 24
-                          : _macPreview
-                          ? 20
-                          : 26,
-                      size: WindowsHome.enabled
-                          ? 18
-                          : _macPreview
-                          ? 15
-                          : 19.5,
+                      width: _compactPreview ? 20 : 26,
+                      size: _compactPreview ? 15 : 19.5,
                       color: const Color(0xFFFFFFFF),
                     ),
                   ],
@@ -456,13 +437,18 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             child: AnimatedContainer(
               duration: feedback,
               curve: Curves.easeOutCubic,
-              width: 54,
-              height: 54,
+              width: WindowsHome.enabled ? 88 : 54,
+              height: WindowsHome.enabled ? 88 : 54,
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
+                border: WindowsHome.enabled
+                    ? Border.all(color: const Color(0x290C2870), width: 4)
+                    : null,
                 color: _hovered && widget.onWake != null
                     ? const Color(0xFFFFFFFF)
+                    : WindowsHome.enabled
+                    ? const Color(0xFFF5F6FF)
                     : const Color(0xF2FFFFFF),
                 boxShadow: const [
                   BoxShadow(
@@ -484,7 +470,7 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
     );
 
     return MouseRegion(
-      cursor: _macPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      cursor: _compactPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -562,7 +548,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
     final dark = ShadTheme.of(context).brightness == Brightness.dark;
     final pressed = widget.enabled && _pressedPointer != null;
     final hover = widget.enabled && _hovered;
-    final fg = mac && !dark
+    final fg = _compactPreview && !dark
         ? !widget.enabled
               ? const Color(0xFFA6A6A6)
               : pressed
@@ -581,7 +567,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
             : mac
             ? 15
             : 13.5,
-        height: mac ? 1.2 : null,
+        height: _compactPreview ? 1.2 : null,
         fontWeight: FontWeight.w400,
         color: fg,
       ),
@@ -600,7 +586,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
           semanticLabel: widget.label == null ? '更多工具' : null,
         ),
         if (widget.label != null) ...[
-          SizedBox(width: mac ? 8 : 7),
+          SizedBox(width: _compactPreview ? 8 : 7),
           if (_compactPreview) Flexible(child: label) else label,
         ],
       ],
@@ -608,11 +594,12 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
 
     // Track the primary press immediately. Tap recognition can wait for a
     // scroll gesture to lose the arena, which is too late to paint a fast click.
-    final macFace = pressed
+    final activeFace = pressed
         ? const [Color(0xFFE1E0E0), Color(0xFFEAEAEA), Color(0xFFEFEFEF), Color(0xFFEFEFEF)]
         : const [Color(0xFFE9E8E8), Color(0xFFF2F2F2), Color(0xFFF7F7F7), Color(0xFFF7F7F7)];
     final button = MouseRegion(
-      cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
+      cursor: _compactPreview ? SystemMouseCursors.basic
+          : widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() {
         _hovered = false;
@@ -621,10 +608,10 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.enabled ? widget.onTap : null,
-        onTapCancel: mac && widget.enabled ? () {
+        onTapCancel: _compactPreview && widget.enabled ? () {
           if (_pressedPointer != null) setState(() => _pressedPointer = null);
         } : null,
-        child: mac
+        child: _compactPreview
             ? Listener(
                 behavior: HitTestBehavior.opaque,
                 onPointerDown: (event) {
@@ -635,7 +622,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
                 onPointerUp: _release,
                 onPointerCancel: _release,
                 child: Container(
-                  key: ValueKey('mac-tool-${widget.icon.name}'),
+                  key: ValueKey('${mac ? 'mac' : 'windows'}-tool-${widget.icon.name}'),
                   height: double.infinity,
                   decoration: BoxDecoration(
                     color: dark && (pressed || hover)
@@ -646,7 +633,7 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
                             begin: Alignment.topCenter,
                             end: Alignment.bottomCenter,
                             stops: const [0, .52, .84, 1],
-                            colors: macFace,
+                            colors: activeFace,
                           )
                         : null,
                   ),
@@ -684,11 +671,7 @@ double get _quickLaunchTileWidth => WindowsHome.enabled
     : MacQuickLaunchGrid.enabled
     ? MacQuickLaunchGrid.tileWidth
     : 104;
-double get _quickLaunchIconSize => WindowsHome.enabled
-    ? 48
-    : MacQuickLaunchGrid.enabled
-    ? MacQuickLaunchGrid.iconSize
-    : 64;
+const _quickLaunchIconSize = 64.0;
 
 /// The applications added for this device as a grid of icons. The last tile
 /// adds one, and 应用管理 turns each icon into a remove button.
@@ -816,7 +799,6 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
-    final mac = MacQuickLaunchGrid.enabled;
     final item = widget.item;
     final hover = _hovered && !widget.managing;
     final face = Column(
@@ -829,7 +811,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
               child: HomeIcon(
                 HomeGlyph.addApp,
                 size: 48,
-                color: !mac && hover ? tokens.brandBlue : tokens.textPrimary,
+                color: !_compactPreview && hover ? tokens.brandBlue : tokens.textPrimary,
               ),
             ),
           )
@@ -841,7 +823,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
             duration: farlinkButtonFeedback,
             child: _QuickLaunchIcon(iconBase64: item.iconBase64),
           ),
-        SizedBox(height: mac ? 8 : 10),
+        SizedBox(height: _compactPreview ? 8 : 10),
         Text(
           item?.title ?? '添加',
           maxLines: 2,
@@ -849,14 +831,14 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 13,
-            height: mac || item != null ? 1.25 : null,
+            height: _compactPreview || item != null ? 1.25 : null,
             color: tokens.textPrimary,
           ),
         ),
       ],
     );
     return MouseRegion(
-      cursor: mac ? SystemMouseCursors.basic : SystemMouseCursors.click,
+      cursor: _compactPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
@@ -868,16 +850,8 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
             alignment: Alignment.topCenter,
             clipBehavior: Clip.none,
             children: [
-              if (WindowsHome.enabled)
-                AnimatedScale(
-                  scale: hover && !MediaQuery.disableAnimationsOf(context)
-                      ? 1.06
-                      : 1,
-                  duration: farlinkButtonFeedback,
-                  child: face,
-                )
-              else if (mac)
-                MacQuickLaunchHover(hovered: hover, child: face)
+              if (_compactPreview)
+                _QuickLaunchHover(hovered: hover, child: face)
               else
                 face,
               if (widget.managing)
@@ -890,6 +864,32 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Keep hit testing and grid spacing stable while the art and caption zoom
+/// around the gap between them. The add tile shares the same pivot and curve.
+class _QuickLaunchHover extends StatelessWidget {
+  const _QuickLaunchHover({
+    required this.hovered,
+    required this.child,
+  });
+
+  final bool hovered;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    return AnimatedScale(
+      scale: hovered && !reduceMotion ? 1.08 : 1,
+      alignment: const Alignment(0, .25),
+      duration: reduceMotion
+          ? Duration.zero
+          : const Duration(milliseconds: 160),
+      curve: Curves.easeOutCubic,
+      child: child,
     );
   }
 }

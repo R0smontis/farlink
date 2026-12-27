@@ -465,7 +465,8 @@ class _AndroidOperations extends StatelessWidget {
             if (!locked && changeMouse != null)
               _row(
                 LucideIcons.mouse,
-                '虚拟鼠标',
+                trackpad ? '显示鼠标按键' : '虚拟鼠标',
+                onTap: () => changeMouse!(!virtualMouse),
                 toggle: _toggle(virtualMouse, changeMouse),
               ),
           ]),

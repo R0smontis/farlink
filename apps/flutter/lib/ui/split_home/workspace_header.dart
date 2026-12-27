@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
@@ -16,6 +19,7 @@ import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/macos_surface.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/windows_fluent.dart';
 import 'home_devices_provider.dart';
 import 'status_detail_popover.dart';
 import 'windows_home_layout.dart';
@@ -43,10 +47,44 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   ConsumerState<WorkspaceHeader> createState() => _WorkspaceHeaderState();
 }
 
-class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
+class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
+    with WidgetsBindingObserver {
+  static const _native = MethodChannel('cn.farlink.app/native');
   final _statusPopoverCtrl = ShadPopoverController();
   final _deviceMoreCtrl = ShadPopoverController();
   bool _menuTracking = false;
+  bool? _mainIsKey;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_useMacHeader) {
+      WidgetsBinding.instance.addObserver(this);
+      unawaited(_readInitialFocus());
+    }
+  }
+
+  // AppKit may have sent its first key-window notification before this
+  // header mounted. Never replace a newer view event with the initial reply.
+  Future<void> _readInitialFocus() async {
+    try {
+      final focus = await _native.invokeMethod<bool>('isMainWindowKey');
+      if (mounted && _mainIsKey == null && focus != null) {
+        setState(() => _mainIsKey = focus);
+      }
+    } on MissingPluginException {
+      // Older runners still forward view focus events.
+    } on PlatformException {
+      // The main window may already be closing.
+    }
+  }
+
+  @override
+  void didChangeViewFocus(ViewFocusEvent event) {
+    if (!mounted || event.viewId != View.of(context).viewId) return;
+    final focused = event.state == ViewFocusState.focused;
+    if (_mainIsKey != focused) setState(() => _mainIsKey = focused);
+  }
 
   Future<void> _showDeviceMenu(
     BuildContext anchor,
@@ -59,20 +97,18 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     final dark = ShadTheme.of(anchor).brightness == Brightness.dark;
     setState(() => _menuTracking = true);
     try {
-      final result = await const MethodChannel('cn.farlink.app/native')
-          .invokeMethod<String>('showDeviceActionMenu', {
-            'x': point.dx,
-            'y': point.dy,
-            'dark': dark,
-            'items': [
-              for (final action in actions)
-                {
-                  'id': action.id,
-                  'label': action.label,
-                  'symbol': action.symbol,
-                },
-            ],
-          });
+      final result = await _native.invokeMethod<String>(
+        'showDeviceActionMenu',
+        {
+          'x': point.dx,
+          'y': point.dy,
+          'dark': dark,
+          'items': [
+            for (final action in actions)
+              {'id': action.id, 'label': action.label, 'symbol': action.symbol},
+          ],
+        },
+      );
       // A cancelled native menu must never open a second (Flutter) popup.
       if (!mounted ||
           result == null ||
@@ -93,6 +129,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _statusPopoverCtrl.dispose();
     _deviceMoreCtrl.dispose();
     super.dispose();
@@ -121,6 +158,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         ? ref.watch(homeSelectedDeviceProvider)
         : null;
     final isFavorite =
+        !isMac &&
         device != null &&
         ref.watch(
           farlinkControllerProvider.select(
@@ -129,6 +167,12 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         );
 
     final isDark = brightness == Brightness.dark;
+    // The ellipsis and account bitmaps already encode 90% and 60% ink.
+    // Only the fully opaque toolbar glyphs need the extra 60% tint.
+    final ink = isDark ? const Color(0xFFFFFFFF) : const Color(0xFF000000);
+    final strength = (_mainIsKey ?? true) || _menuTracking ? 1.0 : .5;
+    final macInk = isMac ? ink.withValues(alpha: strength) : null;
+    final toolInk = isMac ? ink.withValues(alpha: .6 * strength) : null;
     final actionButtons = <Widget>[
       ShadPopover(
         controller: _statusPopoverCtrl,
@@ -137,6 +181,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
         child: _CapsuleIconButton(
           key: const ValueKey('home-status-button'),
           icon: HomeGlyph.server,
+          color: toolInk,
           dotColor: state.signalConnected
               ? (state.requiresGuide ? tokens.warning : null)
               : (state.signalTlsError ? tokens.warning : tokens.danger),
@@ -145,6 +190,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       ),
       _CapsuleIconButton(
         icon: HomeGlyph.account,
+        color: macInk,
         dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
         onTap: widget.onOpenAccount,
       ),
@@ -154,6 +200,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           button: true,
           child: _CapsuleIconButton(
             icon: HomeGlyph.lock,
+            color: toolInk,
             onTap: () => ctrl.changeAppLock(AppLockAction.lock),
           ),
         ),
@@ -165,6 +212,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
       isFavorite,
       tokens,
       ctrl,
+      macInk,
     );
     if (isWindowsDesktop) {
       return Column(
@@ -331,6 +379,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
     bool isFav,
     FarlinkTokens tokens,
     FarlinkController ctrl,
+    Color? macInk,
   ) {
     final isMac = _useMacHeader;
     final windows = WindowsHome.enabled;
@@ -348,29 +397,34 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
           device.online ||
           device.connected ||
           (device.lan && !device.presenceKnown);
+      final rename = _DeviceAction(
+        'rename',
+        windows ? '重命名' : '修改备注',
+        HomeGlyph.rename,
+        'pencil',
+        () => widget.onRenameDevice(device),
+      );
       final actions = <_DeviceAction>[
-        _DeviceAction(
-          'favorite',
-          isFav ? '取消收藏' : '添加到收藏',
-          HomeGlyph.bookmark,
-          isFav ? 'bookmark.fill' : 'bookmark',
-          () => ctrl.toggleFavorite(device.id),
-        ),
-        if (device.wakeMac.isNotEmpty)
+        if (windows) rename,
+        if (!isMac)
+          _DeviceAction(
+            'favorite',
+            isFav ? '取消收藏' : '添加到收藏',
+            HomeGlyph.bookmark,
+            isFav ? 'bookmark.fill' : 'bookmark',
+            () => ctrl.toggleFavorite(device.id),
+          ),
+        if (!isMac && device.wakeMac.isNotEmpty)
           _DeviceAction(
             'wake',
             '远程开机',
             HomeGlyph.wakeMenu,
             'power',
-            () => ctrl.wakeDevice(device.wakeMac),
+            windows
+                ? () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id)
+                : () => ctrl.wakeDevice(device.wakeMac),
           ),
-        _DeviceAction(
-          'rename',
-          '修改备注',
-          HomeGlyph.rename,
-          'pencil',
-          () => widget.onRenameDevice(device),
-        ),
+        if (!windows) rename,
         if (widget.onEditPreferences case final edit?)
           _DeviceAction(
             'preferences',
@@ -463,26 +517,34 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader> {
             ),
           ),
           const SizedBox(width: 4),
-          ShadPopover(
-            controller: _deviceMoreCtrl,
-            anchor: isMac
-                ? const ShadAnchorAuto(offset: Offset.zero)
-                : const ShadAnchorAuto(offset: Offset(0, 6)),
-            popover: (_) => _DeviceMorePopover(
+          if (windows)
+            _WindowsDeviceMenu(
+              key: ValueKey(device.id),
+              deviceId: device.id,
               actions: actions,
-              onDismiss: _deviceMoreCtrl.hide,
-            ),
-            child: Builder(
-              builder: (anchor) => _IconTapTarget(
-                icon: HomeGlyph.titleMore,
-                color: isMac ? tokens.textMuted : tokens.textPrimary,
-                selected: _menuTracking,
-                onTap: isMac
-                    ? () => unawaited(_showDeviceMenu(anchor, device, actions))
-                    : _deviceMoreCtrl.toggle,
+            )
+          else
+            ShadPopover(
+              controller: _deviceMoreCtrl,
+              anchor: isMac
+                  ? const ShadAnchorAuto(offset: Offset.zero)
+                  : const ShadAnchorAuto(offset: Offset(0, 6)),
+              popover: (_) => _DeviceMorePopover(
+                actions: actions,
+                onDismiss: _deviceMoreCtrl.hide,
+              ),
+              child: Builder(
+                builder: (anchor) => _IconTapTarget(
+                  icon: HomeGlyph.titleMore,
+                  color: macInk ?? tokens.textPrimary,
+                  selected: _menuTracking,
+                  onTap: isMac
+                      ? () =>
+                            unawaited(_showDeviceMenu(anchor, device, actions))
+                      : _deviceMoreCtrl.toggle,
+                ),
               ),
             ),
-          ),
         ],
       );
     }
@@ -514,11 +576,13 @@ class _CapsuleIconButton extends StatefulWidget {
     super.key,
     required this.icon,
     required this.onTap,
+    this.color,
     this.dotColor,
   });
 
   final HomeGlyph icon;
   final VoidCallback onTap;
+  final Color? color;
   final Color? dotColor;
 
   @override
@@ -568,11 +632,13 @@ class _CapsuleIconButtonState extends State<_CapsuleIconButton> {
                 widget.icon,
                 size: widget.icon == HomeGlyph.account ? 22 : 20,
                 width: widget.icon == HomeGlyph.account ? 34 : null,
-                color: _hovered
-                    ? tokens.textPrimary
-                    : widget.icon == HomeGlyph.server
-                    ? tokens.textMuted
-                    : tokens.textSecondary,
+                color:
+                    widget.color ??
+                    (_hovered
+                        ? tokens.textPrimary
+                        : widget.icon == HomeGlyph.server
+                        ? tokens.textMuted
+                        : tokens.textSecondary),
                 semanticLabel: switch (widget.icon) {
                   HomeGlyph.server => '服务状态',
                   HomeGlyph.account => '账号与同步',
@@ -652,9 +718,7 @@ class _IconTapTargetState extends State<_IconTapTarget> {
           child: HomeIcon(
             widget.icon,
             size: 20,
-            color: isMac && (_hovered || widget.selected)
-                ? tokens.textPrimary
-                : widget.color,
+            color: widget.color,
             semanticLabel: '更多设备操作',
           ),
         ),
@@ -760,6 +824,169 @@ class _DeviceAction {
   final HomeGlyph icon;
   final String symbol;
   final VoidCallback invoke;
+}
+
+class _WindowsDeviceMenu extends ConsumerStatefulWidget {
+  const _WindowsDeviceMenu({
+    required super.key,
+    required this.deviceId,
+    required this.actions,
+  });
+
+  final String deviceId;
+  final List<_DeviceAction> actions;
+
+  @override
+  ConsumerState<_WindowsDeviceMenu> createState() => _WindowsDeviceMenuState();
+}
+
+class _WindowsDeviceMenuState extends ConsumerState<_WindowsDeviceMenu> {
+  static const _rowHeight = 32.0;
+  static const _gap = 4.0;
+  final _portal = OverlayPortalController();
+
+  void _close() => setState(_portal.hide);
+
+  void _invoke(_DeviceAction action) {
+    _close();
+    // The selection can change between pointer down and the next frame.
+    final state = ref.read(farlinkControllerProvider);
+    if (state.section != HomeSection.deviceDetail ||
+        ref.read(homeSelectedDeviceProvider)?.id != widget.deviceId) {
+      return;
+    }
+    if (action.id == 'refresh' &&
+        (!state.snapshot.account.signedIn || state.snapshot.account.busy)) {
+      return;
+    }
+    action.invoke();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final account = ref.watch(
+      farlinkControllerProvider.select(
+        (s) => (
+          signedIn: s.snapshot.account.signedIn,
+          busy: s.snapshot.account.busy,
+        ),
+      ),
+    );
+    final actions = [
+      if (account.signedIn)
+        _DeviceAction(
+          'refresh',
+          '刷新',
+          HomeGlyph.refresh,
+          '',
+          ref.read(farlinkControllerProvider.notifier).accountSync,
+        ),
+      ...widget.actions,
+    ];
+    final menu = TapRegion(
+      groupId: _portal,
+      onTapOutside: (_) => _close(),
+      child: CallbackShortcuts(
+        bindings: {const SingleActivator(LogicalKeyboardKey.escape): _close},
+        child: Focus(
+          autofocus: true,
+          child: _panel(tokens, actions, account.busy),
+        ),
+      ),
+    );
+    return OverlayPortal.overlayChildLayoutBuilder(
+      controller: _portal,
+      overlayChildBuilder: (context, info) {
+        final anchor = MatrixUtils.transformRect(
+          info.childPaintTransform,
+          Offset.zero & info.childSize,
+        );
+        final size = info.overlaySize;
+        final width = math.min(200.0, size.width);
+        final left = (anchor.center.dx - width / 2).clamp(
+          0.0,
+          size.width - width,
+        );
+        final below = size.height - anchor.bottom - _gap;
+        final above = anchor.top - _gap;
+        final height = actions.length * _rowHeight + 8;
+        final flip = below < height && above > below;
+        final available = math.max(0.0, flip ? above : below);
+        final visibleHeight = math.min(height, available);
+        return Positioned(
+          left: left,
+          top: flip ? above - visibleHeight : anchor.bottom + _gap,
+          width: width,
+          height: visibleHeight,
+          child: menu,
+        );
+      },
+      child: TapRegion(
+        groupId: _portal,
+        child: _IconTapTarget(
+          icon: HomeGlyph.titleMore,
+          color: tokens.textPrimary,
+          selected: _portal.isShowing,
+          onTap: () => setState(_portal.toggle),
+        ),
+      ),
+    );
+  }
+
+  Widget _panel(FarlinkTokens tokens, List<_DeviceAction> actions, bool busy) {
+    // The existing portal owns placement, focus dismissal and device identity.
+    // A route-based flyout would survive when the selected device disappears.
+    return WindowsFluent(
+      child: fluent.FlyoutContent(
+        key: const ValueKey('windows-device-menu'),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(color: tokens.border),
+        ),
+        padding: const EdgeInsets.all(3),
+        color: tokens.pillBg,
+        child: SingleChildScrollView(
+          primary: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final action in actions)
+                SizedBox(
+                  key: ValueKey(action.id),
+                  height: _rowHeight,
+                  child: fluent.FlyoutListTile(
+                    margin: EdgeInsets.zero,
+                    onPressed: action.id == 'refresh' && busy
+                        ? null
+                        : () => _invoke(action),
+                    icon: Padding(
+                      padding: const EdgeInsets.only(left: 1, right: 3),
+                      child: HomeIcon(action.icon, size: 16),
+                    ),
+                    text: SizedBox(
+                      height: _rowHeight - 8,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          action.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            color: action.id == 'delete' ? tokens.danger : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _DeviceMorePopover extends StatelessWidget {
@@ -869,7 +1096,7 @@ class _PopoverMenuItemState extends State<_PopoverMenuItem> {
           ),
           child: Row(
             children: [
-              HomeIcon(widget.icon, size: isMac ? 16 : 18, color: fg),
+              HomeIcon(widget.icon, size: 18, color: fg),
               SizedBox(width: isMac ? 6 : 8),
               if (isMac)
                 Flexible(

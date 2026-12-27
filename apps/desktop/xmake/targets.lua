@@ -1831,8 +1831,7 @@ function setup_targets()
         add_includedirs("core/farlink_core/include", {public = true})
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
             "apps/desktop/src/app", "apps/desktop/src/platform/common/input")
-        add_files("core/farlink_core/src/farlink_core.cpp",
-            "apps/desktop/src/app/launch_options.cpp",
+        add_files("apps/desktop/src/app/launch_options.cpp",
             "apps/desktop/src/platform/common/gui/service_status_runtime.cpp",
             "apps/desktop/src/network/lan/*.cpp",
             "apps/desktop/src/gui/runtime/*.cpp",
@@ -1847,7 +1846,10 @@ function setup_targets()
             "apps/desktop/src/gui/features/input/*.cpp",
             "apps/desktop/src/gui/features/port_forward/*.cpp",
             "apps/desktop/src/gui/features/settings/settings_manager.cpp")
-        add_files("apps/desktop/src/gui/runtime/peer_event_handler.cpp",
+        -- Keep local snapshots, update checks, account metadata and RTC in sync.
+        add_files("core/farlink_core/src/farlink_core.cpp",
+            "apps/desktop/src/gui/runtime/account_runtime.cpp",
+            "apps/desktop/src/gui/runtime/peer_event_handler.cpp",
             {defines = version_define})
         if is_os("macosx") then
             add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm")

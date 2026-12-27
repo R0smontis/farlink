@@ -4814,7 +4814,7 @@ uint32_t farlink_core_abi_version(void) { return FARLINK_CORE_ABI_VERSION; }
 FarlinkCore* farlink_core_create(const char* app_version) {
   auto* handle = new FarlinkCore();
   handle->engine = std::make_unique<crossdesk::FarlinkCoreEngine>(
-      app_version && app_version[0] ? app_version : "1.8.1");
+      app_version && app_version[0] ? app_version : CROSSDESK_VERSION);
   {
     std::lock_guard lock(shell_core_mutex);
     shell_cores.insert(handle);

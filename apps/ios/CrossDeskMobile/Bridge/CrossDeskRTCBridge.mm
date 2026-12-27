@@ -589,6 +589,12 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   std::atomic<bool> _watchOnly;
 }
 
++ (NSString *)appVersion {
+  NSBundle *bundle = NSBundle.mainBundle;
+  NSString *release = [bundle objectForInfoDictionaryKey:@"FarlinkReleaseVersion"];
+  return release.length ? release : ([bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"");
+}
+
 + (nullable NSString *)directEndpoint:(NSString *)input {
   const auto endpoint = DirectConnection::Endpoint(input.UTF8String ?: "");
   return endpoint.empty() ? nil : [NSString stringWithUTF8String:endpoint.c_str()];
@@ -1492,11 +1498,14 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       if (self->_state->identity_ready && self->_state->identity_peer) {
         // The server records client_info on the persistent identity peer,
         // before any remote session starts and again after reconnecting.
-        constexpr char client_info[] =
-            "{\"type\":\"client_info\",\"version\":\"ios-native\","
-            "\"platform\":\"ios\"}";
-        MiniRtcSendSignalMessage(self->_state->identity_peer, client_info,
-                          sizeof(client_info) - 1);
+        NSData *clientInfo = [NSJSONSerialization dataWithJSONObject:@{
+          @"type": @"client_info", @"platform": @"ios",
+          @"version": [CrossDeskRTCBridge appVersion],
+        } options:0 error:nil];
+        if (clientInfo) {
+          MiniRtcSendSignalMessage(self->_state->identity_peer,
+                                   static_cast<const char *>(clientInfo.bytes), clientInfo.length);
+        }
       }
       if (state == CrossDeskSignalStateFailed &&
           !self->_state->identity_with_password.empty() &&
@@ -1680,10 +1689,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       CopyCString(action.i.host_name, sizeof(action.i.host_name),
                   controller_name);
       action.i.host_name_size = std::strlen(action.i.host_name);
-      NSString *appVersion = [[NSBundle mainBundle]
-          objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-      CopyCString(action.i.app_version, sizeof(action.i.app_version),
-                  appVersion.UTF8String ?: "");
+      const std::string appVersion = [CrossDeskRTCBridge appVersion].UTF8String ?: "";
+      // Like MakeHostInformation, never advertise a truncated pre counter.
+      if (appVersion.size() < sizeof(action.i.app_version)) {
+        CopyCString(action.i.app_version, sizeof(action.i.app_version), appVersion);
+      }
       action.i.display_list = nullptr;
       action.i.display_num = 0;
       action.i.left = nullptr;

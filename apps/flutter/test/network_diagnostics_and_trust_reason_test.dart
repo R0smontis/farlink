@@ -9,6 +9,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 void main() {
+  test('local snapshots keep the release suffix without inventing a version', () {
+    expect(LocalDeviceState.fromJson({}).version, isEmpty);
+    expect(const LocalDeviceState().versionLabel, '未知');
+    for (final version in ['1.8.1', '1.8.1-pre.10.2', '1.8.1-beta.8.pre.10.2']) {
+      expect(LocalDeviceState.fromJson({'version': version}).version, version);
+    }
+  });
+
   test('formatBitrateBps formats low and high bitrates without fake 0.0 Mbps', () {
     expect(formatBitrateBps(null), '—');
     expect(formatBitrateBps(null, empty: '未知'), '未知');
@@ -93,7 +101,7 @@ void main() {
         coreLoaded: true,
         local: LocalDeviceState(
           platform: 'windows',
-          version: '1.8.0-beta.8',
+          version: '1.8.0-beta.8.pre.123456.9',
           lanAddress: '192.168.1.64',
         ),
         sessions: [
@@ -127,7 +135,7 @@ void main() {
               captureMethod: 'ScreenCaptureKit',
               clientIp: '120.245.28.232',
               remoteIp: '221.221.237.141',
-              remoteVersion: '1.8.0-beta.8',
+              remoteVersion: '1.8.0-beta.8.pre.123456.10',
             ),
           ),
         ],
@@ -168,7 +176,15 @@ void main() {
     expect(find.text('120.245.28.232'), findsOneWidget);
     expect(find.text('221.221.237.141'), findsOneWidget);
     expect(find.text('00:00:46'), findsOneWidget);
-    expect(find.text('1.8.0-beta.8'), findsNWidgets(2));
+    for (final version in ['1.8.0-beta.8.pre.123456.9', '1.8.0-beta.8.pre.123456.10']) {
+      final label = tester.widget<Text>(find.text(version));
+      expect(label.maxLines, isNull);
+      expect(label.softWrap, isTrue);
+    }
+    expect(
+      ctrl.sessionNetworkSummary(),
+      contains('控制端版本: 1.8.0-beta.8.pre.123456.9 | 客户端版本: 1.8.0-beta.8.pre.123456.10'),
+    );
   });
 
   test('sessionRouteLabel distinguishes LAN direct from NAT-punched P2P and relay', () {

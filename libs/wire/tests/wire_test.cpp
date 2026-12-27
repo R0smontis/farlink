@@ -4,6 +4,7 @@
 #include <limits>
 #include <string>
 
+#include <app_version.h>
 #include <display_stream_id.h>
 #include <file_transfer_format.h>
 #include <remote_action.h>
@@ -206,7 +207,7 @@ int main() {
   for (const auto& platform : std::vector<std::string>{
            "windows", "linux", "macos", "ios", "android", "harmonyos", "unknown"}) {
     advertised = crossdesk::MakeHostInformation(
-        "Host", {}, true, "1.5.3-20260928",
+        "Host", {}, true, "1.8.1-beta.8.pre.123.10",
         crossdesk::ParseHostPlatform(platform));
     const auto message = advertised.to_json();
     ok &= Expect(message.find("\"platform\":\"" + platform + "\"") !=
@@ -215,6 +216,9 @@ int main() {
     ok &= Expect(parsed_host.from_json(message) &&
                      crossdesk::HostPlatformName(parsed_host.i.platform) == platform,
                  "host platform must survive a JSON round trip");
+    ok &= Expect(crossdesk::IsValidAppVersion(parsed_host.i.app_version) &&
+                     std::string(parsed_host.i.app_version) == "1.8.1-beta.8.pre.123.10",
+                 "host version must retain both pre counters on all platforms");
     crossdesk::FreeRemoteAction(parsed_host);
     crossdesk::FreeRemoteAction(advertised);
   }

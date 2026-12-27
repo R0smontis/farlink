@@ -213,25 +213,33 @@ void main() {
     },
   );
 
-  testWidgets('Invalid LAN ports stay in the dialog for correction', (
+  testWidgets('Invalid LAN ports keep the unified field available for correction', (
     tester,
   ) async {
-    await tester.pumpWidget(
-      ShadApp(
-        theme: buildFarlinkTheme(Brightness.light),
-        home: const Center(child: LanConnectDialog()),
-      ),
-    );
+    tester.view.physicalSize = const Size(1040, 840);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final ctrl = _TestFarlinkController(_sampleHomeState());
+    await tester.pumpWidget(ProviderScope(
+      overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
+      child: const FarlinkApp(),
+    ));
     await tester.pumpAndSettle();
-    final fields = find.byType(EditableText);
-    await tester.enterText(fields.at(0), '192.0.2.101');
+    await tester.tap(find.text('开始协助'));
+    await tester.pumpAndSettle();
+    final input = find.byType(EditableText);
     for (final port in ['0', '65536', 'not a port']) {
-      await tester.enterText(fields.at(1), port);
+      final value = '192.0.2.101:$port';
+      await tester.enterText(input, value);
+      await tester.pump();
       await tester.tap(find.text('连接'));
       await tester.pumpAndSettle();
-      expect(find.byType(LanConnectDialog), findsOneWidget);
-      expect(find.text('端口须为 1–65535'), findsOneWidget);
+      expect(tester.widget<EditableText>(input).controller.text, value);
+      expect(find.byType(ConnectPasswordDialog), findsNothing);
+      expect(find.text('端口号应为 1 到 65535 之间的整数'), findsOneWidget);
+      expect(ctrl.lanAttempt, isNull);
     }
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('ConnectErrorDialog renders structured failure cause checklist', (

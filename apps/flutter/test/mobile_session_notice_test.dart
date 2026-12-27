@@ -109,7 +109,13 @@ void main() {
         await mobile.signal('connecting', '');
         expect(mobile.current.snapshot.coreLoaded, isFalse);
         expect(mobile.current.snapshot.local.platform, platform);
-        mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
+        const localVersion = '1.8.1-pre.108.2';
+        const remoteVersion = '1.8.1-pre.108.10';
+        mobile.startup.complete({
+          'host': 'signal.example.test',
+          'port': 443,
+          'app_version': localVersion,
+        });
         await tester.pump(const Duration(milliseconds: 120));
         expect(mobile.current.snapshot.coreLoaded, isTrue);
         expect(mobile.current.snapshot.local.serverHost, 'signal.example.test');
@@ -119,6 +125,7 @@ void main() {
         await mobile.signal('connected', 'local-42');
         expect(mobile.publications, beforeRepeatedIdentity + 1);
         expect(mobile.current.snapshot.local.deviceId, 'local-42');
+        expect(mobile.current.snapshot.local.version, localVersion);
         final localSnapshot = mobile.current.snapshot;
 
         final connect = mobile.controller.connectById(
@@ -135,6 +142,7 @@ void main() {
         await mobile.notice({'width': 1280, 'height': 720});
         await mobile.notice({
           'displayName': 'Remote display',
+          'remote_version': remoteVersion,
           'displayCount': 2,
           'platform': 'windows',
         });
@@ -163,6 +171,15 @@ void main() {
         });
         await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('60 fps'), findsOneWidget);
+        for (final version in [localVersion, remoteVersion]) {
+          final label = tester.widget<Text>(find.text(version));
+          expect(label.softWrap, isTrue);
+          expect(label.maxLines, isNull);
+        }
+        expect(
+          mobile.controller.sessionNetworkSummary(),
+          contains('控制端版本: $localVersion | 客户端版本: $remoteVersion'),
+        );
         expect(find.text('开启'), findsOneWidget);
 
         final unchanged = platform == 'android'

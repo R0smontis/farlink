@@ -31,6 +31,9 @@ enum _MobilePanelPage { root, display, network, more }
 class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
   const MobileRemoteControlOverlay({
     super.key,
+    this.pictureRect,
+    this.availableRect,
+    this.onOcclusionChanged,
     required this.duration,
     required this.zoomScale,
     required this.touchTrackpadMode,
@@ -43,6 +46,12 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
     required this.onOpenTextInput,
     required this.onDisconnect,
   });
+
+  /// Android coordinates in the overlay Stack, after horizontal SafeArea.
+  /// The full scaled picture may extend beyond the unobstructed region.
+  final Rect? pictureRect;
+  final Rect? availableRect;
+  final ValueChanged<EdgeInsets>? onOcclusionChanged;
 
   final ValueListenable<Duration> duration;
   final double zoomScale;
@@ -63,9 +72,59 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
 
 class MobileRemoteControlOverlayState
     extends ConsumerState<MobileRemoteControlOverlay> {
+  static const _resetTop = 10.0;
+  final _resetBounds = GlobalKey();
+  final _keyboardBounds = GlobalKey();
+  final _rail = GlobalKey();
+  final _drawerBounds = GlobalKey();
+  EdgeInsets? _lastOcclusion;
+  bool _observingLayout = false;
+
+  // The keyboard changes tabs and the rail collapses without rebuilding this
+  // overlay. Sample their actual layout on existing frames only. In particular
+  // the panel height excludes the system IME, which the viewport reads directly.
+  void _observeLayout() {
+    if (_observingLayout || widget.onOcclusionChanged == null) return;
+    _observingLayout = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _observingLayout = false;
+      if (!mounted || widget.onOcclusionChanged == null) return;
+      final keyboard = _keyboardBounds.currentContext?.size;
+      var expanded = false;
+      _rail.currentContext?.visitChildElements((child) {
+        if (child case StatefulElement(state: _AndroidRailState rail)) {
+          expanded = !rail._quiet;
+        }
+      });
+      final reset = _resetBounds.currentContext?.size;
+      final occlusion = EdgeInsets.only(
+        top: reset == null ? 0 : _resetTop + reset.height,
+        right: (expanded ? _androidRailWidth : 0) +
+            (_drawerBounds.currentContext?.size?.width ?? 0),
+        bottom: keyboard?.height ?? 0,
+      );
+      if (_lastOcclusion != occlusion) {
+        _lastOcclusion = occlusion;
+        widget.onOcclusionChanged!(occlusion);
+      }
+      if (keyboard != null || expanded) _observeLayout();
+    });
+  }
+
+  bool _showMouseButtons = false;
+  bool get _androidMouseVisible => widget.touchTrackpadMode
+      ? _showMouseButtons
+      : widget.virtualMouseVisible;
+
   bool _toolbarCollapsed = false;
   bool _drawerOpen = false;
   bool _keyboardBarOpen = false;
+
+  void _openAndroidKeyboard() => setState(() {
+    _drawerOpen = false;
+    _keyboardBarOpen = true;
+  });
+
   // System Back closes the innermost transient Android control before offering
   // to disconnect the session. The explicit disconnect action bypasses it.
   bool dismissAndroidControl() {
@@ -187,6 +246,7 @@ class MobileRemoteControlOverlayState
     if (session == null) return const SizedBox.shrink();
     final tokens = FarlinkTokens.of(context);
     final android = state.snapshot.local.platform == 'android';
+    if (android) _observeLayout();
     final readOnly = session.watchOnly || session.viewOnlyLocked;
     final accent = android && tokens.brandBlue == const Color(0xff2563eb)
         ? const Color(0xff3a78ff)
@@ -218,7 +278,9 @@ class MobileRemoteControlOverlayState
         if (_drawerOpen)
           Positioned.fill(
             child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
+              behavior: android
+                  ? HitTestBehavior.opaque
+                  : HitTestBehavior.translucent,
               onTap: () => setState(() {
                 _drawerOpen = false;
                 _page = _MobilePanelPage.root;
@@ -301,11 +363,27 @@ class MobileRemoteControlOverlayState
             ),
           ),
 
-        // Coexisting UU Remote floating virtual mouse overlay (works alongside
-        // direct touch and shares the single live cursor coordinate with the viewport).
-        if (widget.virtualMouseVisible &&
-            !session.watchOnly &&
-            !session.viewOnlyLocked)
+        if (android &&
+            !readOnly &&
+            widget.pictureRect != null &&
+            widget.availableRect != null &&
+            (widget.touchTrackpadMode || widget.virtualMouseVisible))
+          AndroidVirtualMouse(
+            key: ValueKey((session.remoteId, widget.touchTrackpadMode)),
+            trackpadMode: widget.touchTrackpadMode,
+            showButtons: _showMouseButtons,
+            availableRect: widget.availableRect!,
+            pictureRect: widget.pictureRect!,
+            cursorNorm: widget.virtualCursorNorm,
+            onCursorChanged: (norm) => widget.onVirtualCursorChanged?.call(norm),
+            sendMouse: (flag, norm, wheel) => ctrl.sendMouse(
+              actionFlag: flag,
+              normX: norm.dx,
+              normY: norm.dy,
+              wheelY: wheel,
+            ),
+          )
+        else if (!android && widget.virtualMouseVisible && !readOnly)
           MobileFloatingVirtualMouse(
             viewport: MediaQuery.sizeOf(context),
             accent: accent,
@@ -353,10 +431,14 @@ class MobileRemoteControlOverlayState
             },
           ),
 
-        // Zoom indicator pill when zoomed > 100%.
-        if (widget.zoomScale > 1.02)
+        // Android can shrink the picture below 100% too.
+        if (android
+            ? widget.zoomScale != 1 &&
+                (widget.availableRect?.bottom ?? double.infinity) - safePadding.top > 80
+            : widget.zoomScale > 1.02)
           Positioned(
-            top: 10,
+            key: android ? _resetBounds : null,
+            top: android ? safePadding.top + _resetTop : _resetTop,
             left: 0,
             right: _toolbarCollapsed ? 28 : 68,
             child: Center(
@@ -399,6 +481,7 @@ class MobileRemoteControlOverlayState
         // Bottom UU Remote-style 3-tab keyboard panel when keyboard is open.
         if (_keyboardBarOpen && (!android || !readOnly))
           MobileUuKeyboardPanel(
+            key: android ? _keyboardBounds : null,
             android: android,
             isMacHost: session.platform == 'macos',
             accent: accent,
@@ -415,6 +498,7 @@ class MobileRemoteControlOverlayState
             right: rightInset + _androidRailWidth,
             width: androidPanelWidth,
             child: ColoredBox(
+              key: _drawerBounds,
               color: _androidPanelBg,
               child: SafeArea(
                 left: false,
@@ -454,23 +538,19 @@ class MobileRemoteControlOverlayState
 
         if (android && (!_keyboardBarOpen || readOnly))
           Positioned(
+            key: _rail,
             top: safePadding.top,
             bottom: safePadding.bottom,
             right: rightInset,
             width: _androidRailWidth,
             child: _AndroidRail(
               open: _drawerOpen,
-              onResetZoom: widget.zoomScale > 1.02 ? widget.onResetZoom : null,
+              onResetZoom: widget.zoomScale != 1 ? widget.onResetZoom : null,
               onOpen: () => setState(() {
                 _page = _MobilePanelPage.root;
                 _drawerOpen = !_drawerOpen;
               }),
-              onKeyboard: readOnly
-                  ? null
-                  : () => setState(() {
-                      _drawerOpen = false;
-                      _keyboardBarOpen = true;
-                    }),
+              onKeyboard: readOnly ? null : _openAndroidKeyboard,
               onDesktop: readOnly ? null : () => _showDesktop(ctrl, session),
               onWindows: readOnly ? null : () => _showAllWindows(ctrl, session),
             ),
@@ -653,12 +733,17 @@ class MobileRemoteControlOverlayState
             : _qualityPresetLabel(session.qualityPreset),
         trackpad: widget.touchTrackpadMode,
         changeTrackpad: widget.onToggleTouchTrackpadMode,
-        virtualMouse: widget.virtualMouseVisible,
+        virtualMouse: _androidMouseVisible,
         changeMouse: widget.onVirtualMouseVisibleChanged == null
             ? null
             : (visible) {
-                widget.onVirtualMouseVisibleChanged!(visible);
-                if (visible) setState(() => _drawerOpen = false);
+                if (!widget.touchTrackpadMode) {
+                  widget.onVirtualMouseVisibleChanged!(visible);
+                }
+                setState(() {
+                  if (widget.touchTrackpadMode) _showMouseButtons = visible;
+                  if (visible) _drawerOpen = false;
+                });
               },
         onDisconnect: () {
           setState(() => _drawerOpen = false);
@@ -1354,6 +1439,8 @@ class MobileRemoteControlOverlayState
                           _MetricLine('防窥模式', session.privacyActive ? '开启' : '关闭'),
                         if (net.remoteIp != null && net.remoteIp!.isNotEmpty)
                           _MetricLine('远端地址', net.remoteIp!),
+                        _MetricLine('控制端版本', state.snapshot.local.versionLabel, wrap: true),
+                        _MetricLine('被控端版本', net.remoteVersion ?? '未知', wrap: true),
                       ],
                     ),
                   ),
@@ -1416,6 +1503,13 @@ class MobileRemoteControlOverlayState
                   title: '发送文字到远端',
                   trailing: '',
                   onTap: () {
+                    final local = ref.read(farlinkControllerProvider).snapshot.local;
+                    if (local.platform == 'android') {
+                      if (!session.watchOnly && !session.viewOnlyLocked) {
+                        _openAndroidKeyboard();
+                      }
+                      return;
+                    }
                     setState(() => _drawerOpen = false);
                     widget.onOpenTextInput();
                   },
@@ -1750,7 +1844,8 @@ class _DrawerNavRow extends StatelessWidget {
 }
 
 class _MetricLine extends StatelessWidget {
-  const _MetricLine(this.label, this.value);
+  const _MetricLine(this.label, this.value, {this.wrap = false});
+  final bool wrap;
   final String label;
   final String value;
 
@@ -1769,7 +1864,8 @@ class _MetricLine extends StatelessWidget {
             child: Text(
               value,
               textAlign: TextAlign.right,
-              overflow: TextOverflow.ellipsis,
+              softWrap: wrap,
+              overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 11.5,
                 color: Color(0xFFF3F4F6),

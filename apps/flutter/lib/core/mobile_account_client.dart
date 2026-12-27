@@ -106,6 +106,25 @@ class MobileAccountSession {
     ],
   });
 
+  // The server replaces device_info_json as a whole. Keep other metadata intact.
+  String? versionPatch(String localId, String version) {
+    if (localId.isEmpty || version.isEmpty) return null;
+    final device = devices.where((d) => d.deviceId == localId).firstOrNull;
+    if (device == null) return null;
+    final raw = device.deviceInfoJson.trim();
+    try {
+      final info = raw.isEmpty ? <String, dynamic>{} : jsonDecode(raw);
+      if (info is! Map<String, dynamic> || info['app_version'] == version) {
+        return null;
+      }
+      info['app_version'] = version;
+      final encoded = jsonEncode(info);
+      return utf8.encode(encoded).length <= 4096 ? encoded : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   static MobileAccountSession? tryFromJsonString(String? raw) {
     if (raw == null || raw.trim().isEmpty) return null;
     try {
@@ -490,6 +509,7 @@ class MobileAccountClient {
     String? alias,
     String? hostName,
     String? quickLaunchJson,
+    String? deviceInfoJson,
     String trustedPem = '',
     String trustedFingerprint = '',
   }) async {
@@ -498,6 +518,7 @@ class MobileAccountClient {
     if (hostName != null && !isGenericPlaceholderDeviceName(hostName)) {
       body['host_name'] = hostName.trim();
     }
+    if (deviceInfoJson != null) body['device_info_json'] = deviceInfoJson;
     if (quickLaunchJson != null) {
       body['quick_launch_json'] = quickLaunchJson;
     }

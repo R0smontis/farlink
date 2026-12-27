@@ -21,11 +21,13 @@ import 'android_widgets.dart';
 import 'device_tools.dart';
 import 'favorites_page.dart';
 import 'home_devices_provider.dart';
+import 'partner_target.dart';
 import 'remote_assist_page.dart';
 import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 
 part 'android_home.dart';
+part 'android_host_card.dart';
 part 'android_device.dart';
 
 enum _MobileSubView { allDevices, deviceDetail, favorites, settings, recent }
@@ -36,7 +38,6 @@ class MobileHomeShell extends ConsumerStatefulWidget {
     super.key,
     required this.onConnectDevice,
     required this.onConnectPartner,
-    required this.onOpenLanConnect,
     required this.onOpenAccount,
     required this.onFileTransfer,
     required this.onPortForward,
@@ -55,8 +56,7 @@ class MobileHomeShell extends ConsumerStatefulWidget {
 
   final Future<void> Function(DeviceEntry device, {bool viewOnly})
   onConnectDevice;
-  final void Function(String partnerId) onConnectPartner;
-  final VoidCallback onOpenLanConnect;
+  final ValueChanged<String> onConnectPartner;
   final VoidCallback onOpenAccount;
   final void Function(DeviceEntry device) onFileTransfer;
   final void Function(DeviceEntry device) onPortForward;
@@ -208,6 +208,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
         child: AllDevicesPage(
           onShowDeviceInfo: widget.onShowDeviceInfo,
           onOpenDevice: openDetail,
+          onConnectAndroid: widget.onConnectDevice,
         ),
       ),
       _MobileSubView.recent => _MobileSubPageScaffold(
@@ -315,14 +316,13 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                     unawaited(widget.onConnectDevice(d, viewOnly: false));
                   },
                   onAssist: () => _selectTab(1),
-                  onLan: widget.onOpenLanConnect,
                 ),
                 _AndroidAssist(
+                  active: _tabIndex == 1,
                   input: _partnerCtrl,
                   onStart: widget.onConnectPartner,
                   onRecent: () => _pushSubView(_MobileSubView.recent),
                   onFavorites: () => _pushSubView(_MobileSubView.favorites),
-                  onLan: widget.onOpenLanConnect,
                 ),
                 _AndroidMine(
                   actions: widget,
@@ -527,24 +527,6 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              GestureDetector(
-                onTap: widget.onOpenLanConnect,
-                child: Container(
-                  width: 32,
-                  height: 32,
-                  decoration: BoxDecoration(
-                    color: _cardSurface(isDark, tokens),
-                    shape: BoxShape.circle,
-                    boxShadow: _cardShadow(isDark),
-                  ),
-                  child: Icon(
-                    LucideIcons.cable,
-                    size: 15,
-                    color: tokens.textPrimary,
-                  ),
-                ),
-              ),
             ],
           ),
         ),
@@ -585,7 +567,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '使用设备 ID 远程协助或局域网 IP 直连添加设备',
+                        '在远程协助中输入设备 ID 或 IP 地址',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           fontSize: 12.5,
@@ -593,24 +575,10 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: ShadButton(
-                              size: ShadButtonSize.sm,
-                              onPressed: () => _selectTab(1),
-                              child: const Text('前往远程协助'),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: ShadButton.outline(
-                              size: ShadButtonSize.sm,
-                              onPressed: widget.onOpenLanConnect,
-                              child: const Text('局域网直连'),
-                            ),
-                          ),
-                        ],
+                      ShadButton(
+                        size: ShadButtonSize.sm,
+                        onPressed: () => _selectTab(1),
+                        child: const Text('前往远程协助'),
                       ),
                     ],
                   ),
@@ -706,7 +674,6 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
               onOpenSecuritySettings: () {
                 _pushSubView(_MobileSubView.settings, settingsTab: 1);
               },
-              onOpenLanConnect: widget.onOpenLanConnect,
               onOpenNetworkSettings: () {
                 _pushSubView(_MobileSubView.settings, settingsTab: 3);
               },
@@ -716,7 +683,12 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
       );
     }
 
-    final canConnect = _partnerCtrl.text.replaceAll(' ', '').trim().isNotEmpty;
+    void submit(String value) {
+      final target = normalizePartnerInput(value);
+      if (target.isNotEmpty) widget.onConnectPartner(target);
+    }
+
+    final canConnect = _partnerCtrl.text.trim().isNotEmpty;
     final recentIds = devices.where((d) => !d.lan && d.id.isNotEmpty).toList();
 
     return Column(
@@ -748,7 +720,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        '通过其他设备的【设备 ID】及【访问密码】启动远程控制',
+                        partnerHelp,
                         style: TextStyle(
                           fontSize: 12.5,
                           color: tokens.textSecondary,
@@ -760,7 +732,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                         color: tokens.separator,
                       ),
                       Text(
-                        '伙伴的设备 ID',
+                        partnerLabel,
                         style: TextStyle(
                           fontSize: 12.5,
                           color: tokens.textSecondary,
@@ -769,19 +741,18 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       const SizedBox(height: 8),
                       ShadInput(
                         controller: _partnerCtrl,
-                        placeholder: const Text('请输入 9 位设备 ID'),
+                        placeholder: const Text(partnerPlaceholder),
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        textInputAction: TextInputAction.go,
                         onChanged: (_) => setState(() {}),
-                        onSubmitted: (v) {
-                          final id = v.replaceAll(' ', '').trim();
-                          if (id.isNotEmpty) widget.onConnectPartner(id);
-                        },
+                        onSubmitted: submit,
                       ),
                       const SizedBox(height: 16),
                       GestureDetector(
                         onTap: canConnect
-                            ? () => widget.onConnectPartner(
-                                _partnerCtrl.text.replaceAll(' ', '').trim(),
-                              )
+                            ? () => submit(_partnerCtrl.text)
                             : null,
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 110),
@@ -809,17 +780,6 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          _MobileAssistTextLink(
-                            label: 'IP 直连',
-                            color: tokens.brandBlue,
-                            onTap: widget.onOpenLanConnect,
-                          ),
-                          Container(
-                            width: 1,
-                            height: 12,
-                            margin: const EdgeInsets.symmetric(horizontal: 14),
-                            color: tokens.separator,
-                          ),
                           _MobileAssistTextLink(
                             label: '收藏设备',
                             color: tokens.brandBlue,
@@ -1002,12 +962,6 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                         _MobileSubView.settings,
                         settingsTab: 3,
                       ),
-                    ),
-                    _MobileDivider(color: tokens.separator),
-                    _MobileMenuRow(
-                      icon: LucideIcons.cable,
-                      label: '局域网直连',
-                      onTap: widget.onOpenLanConnect,
                     ),
                     _MobileDivider(color: tokens.separator),
                     _MobileMenuRow(

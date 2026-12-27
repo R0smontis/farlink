@@ -1323,7 +1323,14 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
         target_h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!created) return false;
 
-    if (kind_ == WindowKind::kSession) ApplyDarkFrameAndExtendTop(hwnd_);
+    if (kind_ == WindowKind::kSession) {
+      ApplyDarkFrameAndExtendTop(hwnd_);
+    } else {
+      // Flutter paints the transfer title and toolbar in the same row.
+      // Keep the OS frame for snapping, resizing and the system menu.
+      const MARGINS margins{0, 0, 1, 0};
+      DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    }
 
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -1589,12 +1596,6 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
   LRESULT MessageHandler(HWND hwnd, UINT message, WPARAM wparam,
                          LPARAM lparam) noexcept {
-    // The session draws its own title bar. File transfer uses native caption
-    // buttons and hit testing, independent of the session's custom controls.
-    if (kind_ == WindowKind::kFileTransfer &&
-        (message == WM_NCCALCSIZE || message == WM_NCACTIVATE || message == WM_NCHITTEST)) {
-      return DefWindowProcW(hwnd, message, wparam, lparam);
-    }
     switch (message) {
       case WM_NCCALCSIZE: {
         if (wparam == TRUE) {
@@ -2071,6 +2072,16 @@ void FarlinkNativePlugin::HandleMethodCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const auto* args = call.arguments();
   const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+#ifdef FARLINK_UI_PREVIEW
+  // The UI preview owns real windows, but never captures system input, takes
+  // over shell drag targets or attaches to a core video callback.
+  if (call.method_name() == "setPointerLock" ||
+      call.method_name() == "setSystemKeyCapture" ||
+      call.method_name() == "shellDragView") {
+    result->Success(flutter::EncodableValue(false));
+    return;
+  }
+#endif
   if (call.method_name() == "quitApplication") {
     // Use the same path as the tray Quit command. Post so the engine remains
     // alive until the platform-channel result has been sent.
@@ -2185,6 +2196,33 @@ void FarlinkNativePlugin::HandleMethodCall(
     } else {
       result->Success();
     }
+    return;
+  }
+  if (call.method_name() == "fileTransferWindowAction") {
+    int64_t view_id = 0;
+    std::string action;
+    auto* window = file_transfer_window_.get();
+    if (!window || !window->hwnd() || !map ||
+        !ReadInt64(*map, "viewId", &view_id) || window->view_id() != view_id ||
+        !ReadString(*map, "action", &action)) {
+      result->Success();
+      return;
+    }
+    // Never route a caption event through ActiveTargetWindow(): it may be
+    // the desktop session. Reuse WM_CLOSE for the controller's close callback.
+    if (action == "close") {
+      PostMessageW(window->hwnd(), WM_CLOSE, 0, 0);
+    } else if (action == "minimize") {
+      window->Minimize();
+    } else if (action == "zoom") {
+      window->ToggleMaximize();
+    } else if (action == "drag") {
+      window->StartDrag();
+    } else if (action == "maximized") {
+      result->Success(flutter::EncodableValue(window->IsMaximized()));
+      return;
+    }
+    result->Success();
     return;
   }
   if (call.method_name() == "closeFileTransferWindow") {
@@ -2465,6 +2503,9 @@ void FarlinkNativePlugin::HandleMethodCall(
 int64_t FarlinkNativePlugin::RegisterVideoTexture(
     const std::string& remote_id, int64_t core_address,
     int64_t setter_address) {
+#ifdef FARLINK_UI_PREVIEW
+  return -1;
+#else
   if (!texture_registrar_ || core_address <= 0 || setter_address <= 0) return -1;
   auto* core = reinterpret_cast<FarlinkCore*>(
       static_cast<uintptr_t>(core_address));
@@ -2512,6 +2553,7 @@ int64_t FarlinkNativePlugin::RegisterVideoTexture(
     setter(core, OnVideoFrame, token);
   }
   return registration->texture_id;
+#endif
 }
 
 void FarlinkNativePlugin::UnregisterVideoTexture(const std::string& remote_id,

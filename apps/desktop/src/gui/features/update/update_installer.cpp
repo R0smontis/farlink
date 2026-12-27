@@ -175,7 +175,6 @@ fail() {
   printf '%s\n' "$*" >&2
   exit 1
 }
-EXPECTED_BASE="${EXPECTED_RELEASE%%[-+]*}"
 TARGET_INFO="$TARGET/Contents/Info.plist"
 EXPECTED_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$TARGET_INFO")
 APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$TARGET_INFO")
@@ -185,11 +184,11 @@ case "$APP_EXEC" in
 esac
 validate_bundle() {
   bundle_info="$1/Contents/Info.plist"
-  # Flutter uses an independent integer build number. Accept either version field.
-  bundle_release=$(/usr/libexec/PlistBuddy -c 'Print :FarlinkReleaseVersion' "$bundle_info" 2>/dev/null || :)
+  # Only legacy bundles without a release field can use the short version.
+  bundle_release=$(/usr/libexec/PlistBuddy -c 'Print :FarlinkReleaseVersion' "$bundle_info" 2>/dev/null ||
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle_info") || return 1
   case "$bundle_release" in v*|V*) bundle_release="${bundle_release#?}" ;; esac
-  [ "$bundle_release" = "$EXPECTED_RELEASE" ] ||
-    [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle_info")" = "$EXPECTED_BASE" ] || return 1
+  [ "$bundle_release" = "$EXPECTED_RELEASE" ] || return 1
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle_info")" = "$EXPECTED_ID" ] || return 1
   [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle_info")" = "$APP_EXEC" ] || return 1
   [ -f "$1/Contents/MacOS/$APP_EXEC" ] && [ -x "$1/Contents/MacOS/$APP_EXEC" ]
@@ -330,16 +329,11 @@ function Assert-TargetVersion([string]$path, [bool]$installer = $false) {
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Expected binary is missing: $path" }
   $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
   $actual = ConvertTo-ReleaseVersion $info.ProductVersion
-  # Flutter stamps the numeric base, optionally followed by its build number.
-  # Inno can instead expose the full release tag or a numeric revision.
+  # Inno and the runner stamp the full ProductVersion. The numeric revision
+  # alone cannot distinguish pre.123.1 from pre.124.1.
   if ($actual.Numeric -eq $targetVersion.Numeric -and
-      ($actual.Suffix -ceq $targetVersion.Suffix -or !$actual.Suffix -or
-       (!$installer -and $actual.Suffix -match '^\+[0-9]+$'))) { return }
-  if ($installer -and !$actual.Suffix -and $targetVersion.Suffix -match '(?:^|[.-])([0-9]+)$') {
-    $expected = [version]::new($targetVersion.Numeric.Major, $targetVersion.Numeric.Minor,
-                               $targetVersion.Numeric.Build, [int]$Matches[1])
-    if ($actual.Numeric -eq $expected) { return }
-  }
+      ($actual.Suffix -ceq $targetVersion.Suffix -or
+       (!$installer -and !$targetVersion.Suffix -and $actual.Suffix -match '^\+[0-9]+$'))) { return }
   throw "Product version '$($info.ProductVersion)' does not match target '$targetTag': $path"
 }
 try {

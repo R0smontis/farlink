@@ -28,7 +28,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import javax.net.ssl.TrustManager;
@@ -58,7 +58,7 @@ final class NativeSession implements AutoCloseable {
         default void connectionState(int state) { status(L10n.tr("正在建立安全连接…")); }
     }
     // Serializes all peer creation/API calls/destruction, including across activities.
-    private static final ExecutorService RTC = Executors.newSingleThreadExecutor(r -> new Thread(r, "CrossDesk RTC"));
+    static final ScheduledExecutorService RTC = Executors.newSingleThreadScheduledExecutor(r -> new Thread(r, "CrossDesk RTC"));
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Context context;
     private volatile Listener listener;
@@ -68,7 +68,8 @@ final class NativeSession implements AutoCloseable {
     private final String customCaPath;
     private final boolean direct;
     private final String remote;
-    private String password, identity = "", localDeviceId = "", appVersion = "";
+    private String password, identity = "", localDeviceId = "";
+    private final String appVersion = BuildConfig.RELEASE_VERSION;
     private final int port;
     private long handle;
     private volatile long activeHandle;
@@ -128,12 +129,11 @@ final class NativeSession implements AutoCloseable {
         execute(() -> {
             try {
                 boolean controllerOnly = !remote.isEmpty();
-                appVersion = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
                 identity = controllerOnly ? "" : secrets.get(scope);
                 String certificates = controllerOnly ? "" : exportTrust().getAbsolutePath();
                 File logs = new File(context.getNoBackupFilesDir(), "logs");
                 if (!logs.isDirectory() && !logs.mkdirs()) throw new IllegalStateException("Log directory unavailable");
-                refreshLocalInterfaces();
+                refreshLocalInterfaces(context);
                 handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
                 if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
                 synchronized (surfaceLock) {
@@ -302,7 +302,15 @@ final class NativeSession implements AutoCloseable {
             close();
         });
     }
-    private void refreshLocalInterfaces() {
+    // RTC-only. Android hosting borrows the already logged-in identity; a
+    // credential is returned only for an explicit, foreground reveal request.
+    long hostHandle() { return !closed && remote.isEmpty() ? handle : 0; }
+    String hostPassword() {
+        int delimiter = identity.indexOf('@');
+        return hostHandle() != 0 && signalReady && delimiter > 0
+                ? identity.substring(delimiter + 1) : "";
+    }
+    static void refreshLocalInterfaces(Context context) {
         try {
             ConnectivityManager cm =
                 (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -339,7 +347,7 @@ final class NativeSession implements AutoCloseable {
     private void join(String deviceId) {
         if (handle == 0 || joining) return;
         joining = true;
-        refreshLocalInterfaces();
+        refreshLocalInterfaces(context);
         if (!nConnect(handle, deviceId, remote, password, connectionMode)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
@@ -360,6 +368,10 @@ final class NativeSession implements AutoCloseable {
                 }
                 if (type == 6) { ui(() -> listener.clipboard(value)); return; }
                 JSONObject event = new JSONObject(value);
+                if (type == 11) {
+                    if (handle != 0) nRejectHost(handle, event.getString("id"), event.getLong("instance"));
+                    return;
+                }
                 if (type == 1) {
                     int status = event.getInt("status");
                     if (!event.getBoolean("controller")) {
@@ -722,5 +734,6 @@ final class NativeSession implements AutoCloseable {
     private static native void nSurface(long handle, Surface surface);
     private static native void nDetachSurface(long handle);
     private static native void nSetLocalInterfaces(String[] addresses);
+    private static native void nRejectHost(long handle, String id, long instance);
     private static native void nDestroy(long handle);
 }

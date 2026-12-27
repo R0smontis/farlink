@@ -6,7 +6,6 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -21,6 +20,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -29,7 +29,6 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
-import org.json.JSONArray;
 import org.json.JSONException;
 
 /** Downloads run independently of the credential/connection queue. Only the main thread launches activities. */
@@ -58,22 +57,14 @@ final class MobileUpdater {
         worker.execute(() -> {
             Map<String, Object> response;
             try {
-                String version = currentVersion.isEmpty() ? installedVersion() : currentVersion;
-                String json = new Request().text(AndroidRelease.API, 5 * 1024 * 1024);
-                response = AndroidRelease.select(new JSONArray(json), version, channel);
-            } catch (IOException | JSONException | PackageManager.NameNotFoundException | SecurityException error) {
+                String version = currentVersion.isEmpty() ? BuildConfig.RELEASE_VERSION : currentVersion;
+                response = AndroidRelease.check(version, channel, new Request()::metadata);
+            } catch (IOException | JSONException | SecurityException error) {
                 response = AndroidRelease.failed(error.getMessage());
             }
             Map<String, Object> completed = response;
             main.post(() -> { if (!closed) result.accept(completed); });
         });
-    }
-
-    @SuppressWarnings("deprecation") // The int-flags overload is available on all supported Android versions.
-    private String installedVersion() throws PackageManager.NameNotFoundException, IOException {
-        String version = context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
-        if (version == null) throw new IOException("Installed version is missing");
-        return version;
     }
 
     boolean download(String url, String checksums, String name, String expected) {
@@ -251,6 +242,21 @@ final class MobileUpdater {
     private static class Request {
         volatile boolean cancelled;
         volatile HttpURLConnection connection;
+        private long deadline;
+
+        String metadata(String address, int limit) throws IOException {
+            // Share a budget across the release list and asset pages. Reserve a short, separate API attempt.
+            if (AndroidRelease.API.equals(address)) deadline = SystemClock.elapsedRealtime() + 4000;
+            else if (deadline == 0) deadline = SystemClock.elapsedRealtime() + 8000;
+            return text(address, limit);
+        }
+
+        private int timeout(int maximum) throws SocketTimeoutException {
+            if (deadline == 0) return maximum; // APK and checksum downloads keep their own socket timeouts.
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0) throw new SocketTimeoutException("Update check timed out");
+            return (int) Math.min(remaining, Math.min(maximum, 4000));
+        }
 
         void checkCancelled() throws InterruptedIOException {
             if (cancelled || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Update cancelled");
@@ -268,17 +274,19 @@ final class MobileUpdater {
                 checkCancelled();
                 HttpURLConnection current = (HttpURLConnection) url.openConnection();
                 connection = current;
-                current.setConnectTimeout(10000);
-                current.setReadTimeout(20000);
+                current.setConnectTimeout(timeout(10000));
+                current.setReadTimeout(timeout(20000));
                 current.setInstanceFollowRedirects(false);
                 current.setRequestProperty("User-Agent", "Farlink-Android-Updater");
                 current.setRequestProperty("Accept-Encoding", "identity");
                 if (address.equals(AndroidRelease.API)) current.setRequestProperty("Accept", "application/vnd.github+json");
+                else if (deadline != 0) current.setRequestProperty("Accept", "text/html");
                 checkCancelled();
                 int status = current.getResponseCode();
                 if (status == HttpURLConnection.HTTP_OK) return current;
                 String location = current.getHeaderField("Location");
-                if (status < 300 || status >= 400 || location == null) throw new IOException("GitHub request failed (HTTP " + status + ")");
+                if (deadline != 0 || status < 300 || status >= 400 || location == null)
+                    throw new IOException("GitHub request failed (HTTP " + status + ")");
                 disconnect();
                 url = new URL(url, location);
                 String host = url.getHost();
@@ -300,6 +308,7 @@ final class MobileUpdater {
                     int count;
                     while ((count = input.read(buffer)) != -1) {
                         checkCancelled();
+                        if (deadline != 0) timeout(4000);
                         if (output.size() + count > limit) throw new IOException("GitHub response is too large");
                         output.write(buffer, 0, count);
                     }

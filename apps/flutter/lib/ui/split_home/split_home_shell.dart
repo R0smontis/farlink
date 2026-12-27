@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show InternetAddress;
 
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
@@ -39,6 +40,7 @@ import 'settings_page.dart';
 import 'split_home_sidebar.dart';
 import 'workspace_header.dart';
 import 'windows_home_layout.dart';
+import 'windows_incoming_sessions.dart';
 
 /// ① 主窗口 (`SplitHomeWindowController` in 05-界面结构.md):
 /// Exact two-column structure matching `01-home.png`..`09-more-tools.png`:
@@ -54,6 +56,7 @@ class SplitHomeShell extends ConsumerStatefulWidget {
 class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     with WidgetsBindingObserver {
   ConnectErrorReport? _shownError;
+  bool _showIncoming = false;
 
   // The useful shortcuts differ when the target is offline. Keep both orders.
   final _toolOrders = <bool, List<DeviceTool>>{};
@@ -68,8 +71,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   void _saveTools(bool online, List<DeviceTool> order) {
     if (!mounted) return;
     setState(() => _toolOrders[online] = List.unmodifiable(order));
-    unawaited(macInterfacePreference(online ? 'onlineTools' : 'offlineTools',
-        order.map((tool) => tool.name).join(',')));
+    final names = order.map((tool) => tool.name).join(',');
+    if (WindowsHome.enabled) {
+      ref.read(farlinkControllerProvider.notifier).saveWindowsToolOrder(online, names);
+    } else if (defaultTargetPlatform == TargetPlatform.macOS) {
+      unawaited(macInterfacePreference(online ? 'onlineTools' : 'offlineTools', names));
+    }
   }
 
   @override
@@ -79,6 +86,11 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       unawaited(_loadTools(true));
       unawaited(_loadTools(false));
+    } else if (WindowsHome.enabled) {
+      final ctrl = ref.read(farlinkControllerProvider.notifier);
+      for (final online in [true, false]) {
+        _toolOrders[online] = DeviceTool.restore(online, ctrl.windowsToolOrder(online));
+      }
     }
   }
 
@@ -135,10 +147,23 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
   }
 
+  bool _rejectLocalAndroid({String? id, String? lanId, String? host}) {
+    final local = ref.read(farlinkControllerProvider).snapshot.local;
+    if (local.platform != 'android') return false;
+    final sameId = local.deviceId.isNotEmpty &&
+        (id == local.deviceId || lanId == local.deviceId);
+    final sameHost = host != null &&
+        (host == local.lanAddress ||
+            host.toLowerCase() == 'localhost' ||
+            InternetAddress.tryParse(host)?.isLoopback == true);
+    if (!sameId && !sameHost) return false;
+    ref
+        .read(farlinkControllerProvider.notifier)
+        .emitToast('不能连接本机', isError: true);
+    return true;
+  }
+
   Future<void> _openPartner(String input, {bool retryLan = false}) async {
-    if (defaultTargetPlatform != TargetPlatform.macOS) {
-      return retryLan ? _openLanConnect() : _openQuickConnect(input);
-    }
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final PartnerTarget target;
     try {
@@ -150,31 +175,29 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final port = target.port;
     final host = target.address;
     if (port == null) {
-      if (retryLan) return _openLanConnect();
+      if (retryLan) {
+        ctrl.emitToast('直连地址无效，请重新输入 IP 地址', isError: true);
+        return;
+      }
       return _openQuickConnect(host);
     }
+    if (_rejectLocalAndroid(host: host)) return;
 
     // Only reuse the existing LAN authentication flow for an exact, discovered
     // endpoint. An address typed by the user does not establish device trust.
-    if (!retryLan) {
-      for (final device in ref.read(farlinkControllerProvider).snapshot.devices) {
-        if (!device.lan || device.lanAddress != host || device.lanPort != port) {
-          continue;
-        }
-        final route = ctrl.connectionPreference(device);
-        if (route.address == host && route.port == port) {
-          return _connectDevice(device);
-        }
+    for (final device in ref.read(farlinkControllerProvider).snapshot.devices) {
+      if (!device.lan || device.lanAddress != host || device.lanPort != port) {
+        continue;
+      }
+      if (retryLan && device.platform != 'android') continue;
+      final route = ctrl.connectionPreference(device);
+      if (route.address == host && route.port == port) {
+        return _connectDevice(device);
       }
     }
-    final credentials = await showShadDialog<
-        ({String password, bool remember, bool viewOnly})>(
-      context: context,
-      barrierColor: formBackdrop,
-      builder: (_) => ConnectPasswordDialog(
-        targetLabel: host.contains(':') ? '[$host]:$port' : '$host:$port',
-        initialViewOnly: false,
-      ),
+    final credentials = await _connectionPassword(
+      partnerEndpoint(host, port),
+      isLan: true,
     );
     if (!mounted || credentials == null) return;
     await ctrl.connectLan(
@@ -186,14 +209,51 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
   }
 
+  Future<({String password, bool remember, bool viewOnly})?> _connectionPassword(
+    String targetLabel, {
+    bool isLan = false,
+    bool viewOnly = false,
+    bool androidHost = false,
+  }) {
+    if (ref.read(farlinkControllerProvider).mobileViewer) {
+      return _pushMobilePasswordPage(
+        targetLabel: targetLabel,
+        isLan: isLan,
+        initialViewOnly: viewOnly || androidHost,
+        androidHost: androidHost,
+      );
+    }
+    return showShadDialog<({String password, bool remember, bool viewOnly})>(
+      context: context,
+      barrierColor: formBackdrop,
+      builder: (_) => ConnectPasswordDialog(
+        targetLabel: targetLabel,
+        isLan: isLan,
+        initialViewOnly: viewOnly || androidHost,
+        androidHost: androidHost,
+      ),
+    );
+  }
+
+  bool _isAndroidId(CoreSnapshot snapshot, String id) =>
+      snapshot.devices.any((d) => d.id == id && d.platform == 'android') ||
+      snapshot.account.devices.any(
+        (d) => d.deviceId == id && d.platform == 'android',
+      );
+
   Future<void> _openQuickConnect(
     String remoteId, {
     bool viewOnly = false,
     bool forcePasswordPrompt = false,
+    bool knownAndroid = false,
   }) async {
     final cleaned = remoteId.replaceAll(' ', '').trim();
     final snapshot = ref.read(farlinkControllerProvider).snapshot;
-    if (!forcePasswordPrompt && _canConnectIdPasswordlessly(snapshot, cleaned)) {
+    if (_rejectLocalAndroid(id: cleaned)) return;
+    final androidHost = knownAndroid || _isAndroidId(snapshot, cleaned);
+    if (!androidHost &&
+        !forcePasswordPrompt &&
+        _canConnectIdPasswordlessly(snapshot, cleaned)) {
       await ref
           .read(farlinkControllerProvider.notifier)
           .connectById(
@@ -204,27 +264,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           );
       return;
     }
-    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
-    final res = isMobile
-        ? await _pushMobilePasswordPage(
-            targetLabel: remoteId,
-            initialViewOnly: viewOnly,
-          )
-        : await showShadDialog<
-            ({String password, bool remember, bool viewOnly})
-          >(
-            context: context,
-            barrierColor: formBackdrop,
-            builder: (_) => ConnectPasswordDialog(
-              targetLabel: remoteId,
-              initialViewOnly: viewOnly,
-            ),
-          );
+    final res = await _connectionPassword(
+      cleaned,
+      viewOnly: viewOnly,
+      androidHost: androidHost,
+    );
     if (res == null || !mounted) return;
     await ref
         .read(farlinkControllerProvider.notifier)
         .connectById(
-          remoteId: remoteId,
+          remoteId: cleaned,
           password: res.password,
           rememberPassword: res.remember,
           viewOnly: res.viewOnly,
@@ -276,6 +325,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     return confirmRemotePower(
       context: context,
       action: reboot ? '重启' : '关机',
+      deviceName: name,
       fallback: (ctx) => ShadDialog(
         closeIcon: const HomeDialogClose(),
         title: Text('确认$verb设备？'),
@@ -351,7 +401,10 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   // A native sheet blocks only its own window. Another window or an updated
   // device list can invalidate the original target while the sheet is open.
   bool _canStillPower(DeviceEntry device) {
-    if (defaultTargetPlatform != TargetPlatform.macOS) return true;
+    if (defaultTargetPlatform != TargetPlatform.macOS &&
+        defaultTargetPlatform != TargetPlatform.windows) {
+      return true;
+    }
     final state = ref.read(farlinkControllerProvider);
     final current = ref.read(homeSelectedDeviceProvider);
     if (state.section != HomeSection.deviceDetail ||
@@ -448,6 +501,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }) async {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final appState = ref.read(farlinkControllerProvider);
+    if (_rejectLocalAndroid(id: device.id, lanId: device.lanDeviceId)) return;
     final existing = appState.windowForDevice(device);
     if (existing != null && existing.isConnected) {
       if (viewOnly && !existing.watchOnly && !existing.viewOnlyLocked) ctrl.setWatchOnly(true);
@@ -461,7 +515,11 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     final snapshot = appState.snapshot;
-    final trusted = _isTrustedDevice(snapshot, device);
+    // Android hosts issue per-session passwords, even for account devices.
+    final androidHost = device.platform == 'android';
+    final reuseCredentials =
+        !androidHost &&
+        (_isTrustedDevice(snapshot, device) || device.hasSavedPassword);
 
     final preference = ctrl.connectionPreference(device);
     final preferDirect = preference.mode == 'direct';
@@ -469,7 +527,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final lanPort = preference.port;
 
     if ((device.lan || preferDirect) && lanAddr.isNotEmpty) {
-      if (trusted || device.hasSavedPassword) {
+      if (_rejectLocalAndroid(host: lanAddr)) return;
+      if (reuseCredentials) {
         await ctrl.connectLan(
           address: lanAddr,
           port: lanPort,
@@ -483,21 +542,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       final label = device.displayName.isNotEmpty
           ? device.displayName
           : (device.endpoint.isNotEmpty ? device.endpoint : lanAddr);
-      final res = appState.mobileViewer
-          ? await _pushMobilePasswordPage(
-              targetLabel: label,
-              initialViewOnly: viewOnly,
-            )
-          : await showShadDialog<
-              ({String password, bool remember, bool viewOnly})
-            >(
-              context: context,
-              barrierColor: formBackdrop,
-              builder: (_) => ConnectPasswordDialog(
-                targetLabel: label,
-                initialViewOnly: viewOnly,
-              ),
-            );
+      final res = await _connectionPassword(
+        label,
+        isLan: true,
+        viewOnly: viewOnly,
+        androidHost: androidHost,
+      );
       if (res == null || !mounted) return;
       await ctrl.connectLan(
         address: lanAddr,
@@ -510,7 +560,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
 
-    if ((trusted || device.hasSavedPassword) && !device.lan) {
+    if (reuseCredentials && !device.lan) {
       await ctrl.connectById(
         remoteId: device.id,
         password: '',
@@ -519,16 +569,22 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       return;
     }
-    await _openQuickConnect(device.id, viewOnly: viewOnly);
+    await _openQuickConnect(
+      device.id,
+      viewOnly: viewOnly,
+      knownAndroid: androidHost,
+    );
   }
 
   Future<({String password, bool remember, bool viewOnly})?>
   _pushMobilePasswordPage({
     required String targetLabel,
+    bool isLan = false,
     required bool initialViewOnly,
+    bool androidHost = false,
   }) async {
     final pwdCtrl = TextEditingController();
-    var remember = true;
+    var remember = !androidHost;
     var viewOnly = initialViewOnly;
     final res =
         await pushMobileSecondaryPage<
@@ -551,16 +607,20 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
                     ),
                   ),
                   const SizedBox(height: 14),
+                  if (androidHost) ...[
+                    const Text(ConnectPasswordDialog.androidHostHint),
+                    const SizedBox(height: 14),
+                  ],
                   PasswordInput(
                     controller: pwdCtrl,
                     autofocus: true,
-                    placeholder: const Text('输入访问密码（免密设备可留空）'),
+                    placeholder: Text(isLan ? '输入局域网直连密码' : '输入访问密码'),
                   ),
                   const SizedBox(height: 14),
                   ShadCheckbox(
                     value: remember,
                     onChanged: (v) => setPageState(() => remember = v),
-                    label: const Text('记住访问密码'),
+                    label: Text(isLan ? '记住直连密码' : '记住访问密码'),
                   ),
                   const SizedBox(height: 8),
                   ShadCheckbox(
@@ -582,13 +642,18 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               ),
               const SizedBox(width: 10),
               Expanded(
-                child: ShadButton(
-                  onPressed: () => Navigator.of(pageCtx).pop((
-                    password: pwdCtrl.text,
-                    remember: remember,
-                    viewOnly: viewOnly,
-                  )),
-                  child: const Text('立即连接'),
+                child: ValueListenableBuilder(
+                  valueListenable: pwdCtrl,
+                  builder: (_, value, _) => ShadButton(
+                    onPressed: androidHost && value.text.trim().isEmpty
+                        ? null
+                        : () => Navigator.of(pageCtx).pop((
+                            password: pwdCtrl.text,
+                            remember: remember,
+                            viewOnly: viewOnly,
+                          )),
+                    child: const Text('立即连接'),
+                  ),
                 ),
               ),
             ],
@@ -598,125 +663,13 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     return res;
   }
 
-  Future<void> _openLanConnect() async {
-    final isMobile = ref.read(farlinkControllerProvider).mobileViewer;
-    ({
-      String address,
-      int port,
-      String password,
-      bool remember,
-      bool viewOnly,
-    })? res;
-    if (isMobile) {
-      final addrCtrl = TextEditingController();
-      final portCtrl = TextEditingController(text: '52888');
-      final pwdCtrl = TextEditingController();
-      var remember = true;
-      var viewOnly = false;
-      res =
-          await pushMobileSecondaryPage<
-            ({
-              String address,
-              int port,
-              String password,
-              bool remember,
-              bool viewOnly,
-            })
-          >(
-            context,
-            title: '局域网 IP 直连',
-            bodyBuilder: (pageCtx) => StatefulBuilder(
-              builder: (ctx, setPageState) => Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ShadInput(
-                    controller: addrCtrl,
-                    autofocus: true,
-                    placeholder: const Text('远端 IP 或主机名（如 192.168.1.64）'),
-                  ),
-                  const SizedBox(height: 10),
-                  ShadInput(
-                    controller: portCtrl,
-                    placeholder: const Text('直连端口（默认 52888）'),
-                  ),
-                  const SizedBox(height: 10),
-                  PasswordInput(
-                    controller: pwdCtrl,
-                    placeholder: const Text('访问密码（同账号免密可留空）'),
-                  ),
-                  const SizedBox(height: 14),
-                  ShadCheckbox(
-                    value: remember,
-                    onChanged: (v) => setPageState(() => remember = v),
-                    label: const Text('记住密码'),
-                  ),
-                  const SizedBox(height: 8),
-                  ShadCheckbox(
-                    value: viewOnly,
-                    onChanged: (v) => setPageState(() => viewOnly = v),
-                    label: const Text('仅观看模式'),
-                  ),
-                ],
-              ),
-            ),
-            footerBuilder: (pageCtx) => Row(
-              children: [
-                Expanded(
-                  child: ShadButton.outline(
-                    onPressed: () => Navigator.of(pageCtx).pop(),
-                    child: const Text('取消'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: ShadButton(
-                    onPressed: () {
-                      final addr = addrCtrl.text.trim();
-                      if (addr.isEmpty) return;
-                      final port = int.tryParse(portCtrl.text.trim()) ?? 52888;
-                      Navigator.of(pageCtx).pop((
-                        address: addr,
-                        port: port,
-                        password: pwdCtrl.text,
-                        remember: remember,
-                        viewOnly: viewOnly,
-                      ));
-                    },
-                    child: const Text('开始直连'),
-                  ),
-                ),
-              ],
-            ),
-          );
-      addrCtrl.dispose();
-      portCtrl.dispose();
-      pwdCtrl.dispose();
-    } else {
-      res =
-          await showShadDialog<
-            ({
-              String address,
-              int port,
-              String password,
-              bool remember,
-              bool viewOnly,
-            })
-          >(context: context, barrierColor: formBackdrop, builder: (_) => const LanConnectDialog());
-    }
-    if (res == null || !mounted) return;
-    await ref
-        .read(farlinkControllerProvider.notifier)
-        .connectLan(
-          address: res.address,
-          port: res.port,
-          password: res.password,
-          rememberPassword: res.remember,
-          viewOnly: res.viewOnly,
-        );
-  }
-
   // Keep the workspace recognizable behind lightweight device dialogs.
   Color get _deviceDialogBarrier {
+    if (WindowsHome.enabled) {
+      return ShadTheme.of(context).brightness == Brightness.dark
+          ? const Color(0x80000000)
+          : const Color(0x52000000);
+    }
     if (defaultTargetPlatform != TargetPlatform.macOS) {
       return const Color(0xCC000000);
     }
@@ -778,6 +731,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final confirmed = await showDeviceConfirmation(
       context: context,
       title: '删除设备',
+      confirmLabel: '删除',
       message: message,
       fallback: (ctx) => ShadDialog.alert(
         title: const Text('删除设备'),
@@ -1007,9 +961,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final cpu = strField('cpu');
     final gpu = strField('gpu');
     final memGb = (info['memory_gb'] as num?)?.toInt();
-    final appVersion = strField('app_version').isNotEmpty
-        ? strField('app_version')
-        : (isLocal ? local.version : '');
+    final appVersion = isLocal && local.version.isNotEmpty
+        ? local.version
+        : strField('app_version');
     final lanIp = strField('lan_ip').isNotEmpty
         ? strField('lan_ip')
         : (isLocal
@@ -1424,13 +1378,17 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             } else {
               _openQuickConnect(error.targetId, forcePasswordPrompt: true);
             }
-
           },
           onRetryDirect: error.isLan
               ? null
               : () {
                   ref.read(farlinkControllerProvider.notifier).clearError();
                   Navigator.of(ctx).pop();
+                  final snapshot = ref.read(farlinkControllerProvider).snapshot;
+                  if (_isAndroidId(snapshot, error.targetId)) {
+                    _openQuickConnect(error.targetId, forcePasswordPrompt: true);
+                    return;
+                  }
                   ref
                       .read(farlinkControllerProvider.notifier)
                       .connectById(remoteId: error.targetId, password: '');
@@ -1463,6 +1421,16 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final compact = MediaQuery.sizeOf(context).width < 720;
+    if (WindowsHome.enabled && _showIncoming) {
+      ref.listen(
+        farlinkControllerProvider.select(
+          (s) => s.snapshot.incomingSessions.any((row) => !row.dataOnly),
+        ),
+        (_, active) {
+          if (!active) setState(() => _showIncoming = false);
+        },
+      );
+    }
 
     _maybeShowErrorDialog(state.pendingError);
     if (state.pendingError != null) {
@@ -1495,7 +1463,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             child: MobileHomeShell(
               onConnectDevice: _connectDevice,
               onConnectPartner: _openPartner,
-              onOpenLanConnect: _openLanConnect,
               onOpenAccount: _openAccountDialog,
               onFileTransfer: (d) => _connectTool(d, SessionToolIntent.files),
               onPortForward: (d) => _connectTool(d, SessionToolIntent.ports),
@@ -1521,6 +1488,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final sidebar = SplitHomeSidebar(
       onOpenSettings: () => _openSettingsDialog(),
       onOpenDevice: (device) => unawaited(_connectDevice(device)),
+      incomingBanner: WindowsHome.enabled
+          ? WindowsIncomingCard(onOpen: () => setState(() => _showIncoming = true))
+          : null,
     );
 
     final Widget body;
@@ -1555,7 +1525,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           body = RemoteAssistPage(
             onConnectPartner: _openPartner,
             onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
-            onOpenLanConnect: _openLanConnect,
             onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
           );
         }
@@ -1564,12 +1533,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           onShowDeviceInfo: _showDeviceInfoDialog,
           onEditPreferences: _openDevicePreferences,
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
+          onConnectAndroid: _connectDevice,
         );
       case HomeSection.remoteAssist:
         body = RemoteAssistPage(
           onConnectPartner: _openPartner,
           onOpenSecuritySettings: () => _openSettingsDialog(initialTab: 1),
-          onOpenLanConnect: _openLanConnect,
           onOpenNetworkSettings: () => _openSettingsDialog(initialTab: 3),
         );
       case HomeSection.favorites:
@@ -1622,7 +1591,26 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       ),
     );
 
-    return Row(children: [sidebar, workspace]);
+    final home = Row(children: [sidebar, workspace]);
+    if (!WindowsHome.enabled) return home;
+    // Keep the underlying page mounted so collapsing the panel restores the
+    // selected device, scroll position and any unfinished settings edits.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        ExcludeFocus(
+          excluding: _showIncoming,
+          child: ExcludeSemantics(excluding: _showIncoming, child: home),
+        ),
+        if (_showIncoming)
+          Positioned.fill(
+            top: WindowsHome.caption,
+            child: WindowsIncomingPage(
+              onClose: () => setState(() => _showIncoming = false),
+            ),
+          ),
+      ],
+    );
   }
 }
 

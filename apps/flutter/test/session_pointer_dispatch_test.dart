@@ -6,13 +6,14 @@ import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
 import 'package:farlink_app/ui/session/control_device_view.dart';
 import 'package:farlink_app/ui/session/floating_ball.dart';
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:shadcn_ui/shadcn_ui.dart' show LucideIcons, ShadSlider;
+import 'package:shadcn_ui/shadcn_ui.dart' show LucideIcons;
 
 class _Overrides extends MapView<String, RemoteSessionState> {
   _Overrides(super.map);
@@ -238,10 +239,11 @@ void main() {
       await tester.tap(find.text('HDR 亮度'));
       await tester.pumpAndSettle();
       expect(panels(), hasLength(20));
+      expect(find.byType(fluent.FlyoutContent), findsNWidgets(3));
       expect(find.text('999 nit'), findsOneWidget);
       expect(find.text('1015 nit'), findsOneWidget);
       expect(find.text('604 nit'), findsOneWidget);
-      final slider = tester.widget<ShadSlider>(find.byType(ShadSlider));
+      final slider = tester.widget<fluent.Slider>(find.byType(fluent.Slider));
       slider.onChanged!(143);
       await tester.pumpAndSettle();
       expect(calls.last['highlights'], 143);

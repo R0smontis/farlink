@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import 'quick_launch_outline.dart';
 
 /// Windows desktop dimensions are logical pixels. The window caption and
 /// page heading are distinct strips, even when the workspace is scrolled.
@@ -56,14 +57,13 @@ class WindowsQuickLaunchGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     if (empty) {
       final tokens = FarlinkTokens.of(context);
-      return Container(
-        height: 168,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          border: Border.all(color: tokens.border),
-          borderRadius: WindowsHome.cardRadius,
+      return CustomPaint(
+        painter: QuickLaunchOutline(tokens.border, dash: 6, radius: 4),
+        child: SizedBox(
+          width: double.infinity,
+          height: 168,
+          child: Center(child: children.single),
         ),
-        child: children.single,
       );
     }
     return LayoutBuilder(

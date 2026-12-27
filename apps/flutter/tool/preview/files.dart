@@ -165,9 +165,11 @@ class PreviewFiles
     implements FarlinkFileTransferClient, FarlinkFileThumbnailClient {
   PreviewFiles({
     required bool windows,
+    bool localWindows = false,
     this.thumbnail = '',
     int Function()? milliseconds,
-  }) : _remote = _Drive(windows),
+  }) : _local = _Drive(localWindows),
+       _remote = _Drive(windows),
        _milliseconds =
            milliseconds ?? (() => DateTime.now().millisecondsSinceEpoch) {
     final folder = _local.lookup(localStart)!.entries!;
@@ -202,7 +204,7 @@ class PreviewFiles
     _last = _milliseconds();
   }
 
-  final _Drive _local = _Drive(false);
+  final _Drive _local;
   final _Drive _remote;
   String get localStart => _local.join(_local.home, 'Downloads');
   String get remoteStart => _remote.join(_remote.home, 'Desktop');

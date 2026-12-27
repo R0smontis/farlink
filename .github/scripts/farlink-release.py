@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan and assemble unified multi-platform Farlink releases."""
+"""Plan, assemble, and publish unified multi-platform Farlink releases."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ ALL_PLATFORMS = ("macos", "windows", "linux", "android", "ios")
 CORE_PLATFORMS = ("macos", "windows", "linux", "android", "ios")
 STACKS = ("flutter",)
 CHANNELS = ("prerelease", "stable")
+RELEASE_MODES = ("artifacts", "draft", "publish")
 SEMVER = re.compile(
     r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
@@ -86,10 +87,10 @@ def read_client_versions(repo_root: Path = ROOT) -> dict[str, str]:
     }
 
 
-def verify_existing_tag(tag: str, commit: str, repo_root: Path = ROOT) -> None:
-    """Ensure a target release tag does not already point at a different commit on origin."""
+def verify_existing_tag(tag: str, commit: str, repo_root: Path = ROOT) -> bool:
+    """Return whether the tag exists on origin, rejecting a conflicting commit."""
     if not tag:
-        return
+        return False
     ref = f"refs/tags/{tag}"
     output = subprocess.check_output(
         ["git", "ls-remote", "--tags", "origin", ref, f"{ref}^{{}}"],
@@ -98,13 +99,14 @@ def verify_existing_tag(tag: str, commit: str, repo_root: Path = ROOT) -> None:
     )
     rows = [line.split() for line in output.splitlines() if line.strip()]
     if not rows:
-        return
+        return False
     references = {name: sha for sha, name in rows}
     existing = references.get(f"{ref}^{{}}", references.get(ref))
-    if existing and existing != commit:
+    if existing != commit:
         raise RuntimeError(
             f"Release tag {tag!r} already exists on origin pointing to {existing}, expected {commit}"
         )
+    return True
 
 
 def _format_utc_timestamp(timestamp: str | None) -> str:
@@ -125,7 +127,7 @@ def release_plan(
     ios_build: str,
     client_stack: str,
     channel: str,
-    build_only: bool,
+    release_mode: str = "publish",
     selected: dict[str, bool],
     run_number: str,
     run_attempt: str,
@@ -147,6 +149,9 @@ def release_plan(
     if channel not in CHANNELS:
         raise ValueError(f"Unsupported channel {channel!r}; expected one of {CHANNELS}")
 
+    if release_mode not in RELEASE_MODES:
+        raise ValueError(f"Unsupported release_mode {release_mode!r}; expected one of {RELEASE_MODES}")
+
     unknown_platforms = sorted(set(selected) - set(ALL_PLATFORMS))
     if unknown_platforms:
         raise ValueError(f"Unsupported platforms: {', '.join(unknown_platforms)}")
@@ -157,7 +162,7 @@ def release_plan(
             raise ValueError(f"Release tag {ref_name!r} does not match client version {expected_tag!r}")
         selections = {platform: (platform in CORE_PLATFORMS) for platform in ALL_PLATFORMS}
         effective_stack = "flutter"
-        publish = True
+        release_mode = "publish"
         prerelease = "-" in version
         asset_version = version
         tag = ref_name
@@ -168,7 +173,7 @@ def release_plan(
             raise ValueError(f"Invalid positive run_attempt for prerelease tag: {run_attempt!r}")
         selections = {platform: (platform in CORE_PLATFORMS) for platform in ALL_PLATFORMS}
         effective_stack = "flutter"
-        publish = True
+        release_mode = "publish"
         prerelease = True
         separator = "." if "-" in version else "-"
         asset_version = f"{version}{separator}pre.{int(run_number)}.{int(run_attempt)}"
@@ -178,9 +183,9 @@ def release_plan(
         if not any(selections.values()):
             raise ValueError("Select at least one target platform")
         effective_stack = client_stack
-        publish = not build_only
+        create_release = release_mode != "artifacts"
         prerelease = channel == "prerelease"
-        if publish and not prerelease:
+        if create_release and not prerelease:
             if "-" in version:
                 raise ValueError(
                     f"Cannot publish a stable release from prerelease version {version!r}; "
@@ -192,7 +197,7 @@ def release_plan(
                     f"Stable releases require all core platforms ({', '.join(CORE_PLATFORMS)}); "
                     f"missing: {', '.join(missing_core)}"
                 )
-        if publish and prerelease:
+        if create_release and prerelease:
             if not run_number.isdigit() or int(run_number) <= 0:
                 raise ValueError(f"Invalid positive run_number for prerelease tag: {run_number!r}")
             if not run_attempt.isdigit() or int(run_attempt) <= 0:
@@ -202,7 +207,7 @@ def release_plan(
             tag = f"v{asset_version}"
         else:
             asset_version = version
-            tag = f"v{version}" if publish else ""
+            tag = f"v{version}" if create_release else ""
 
     platforms_csv = ",".join(platform for platform in ALL_PLATFORMS if selections[platform])
     plan = {
@@ -217,7 +222,7 @@ def release_plan(
         "minirtc_commit": minirtc_commit,
         "client_stack": effective_stack,
         "prerelease": "true" if prerelease else "false",
-        "publish": "true" if publish else "false",
+        "release_mode": release_mode,
         "platforms": platforms_csv,
     }
     for platform in ALL_PLATFORMS:
@@ -264,6 +269,21 @@ def _write_checksums(path: Path, entries: list[tuple[str, str]]) -> None:
     path.write_text("".join(lines), encoding="utf-8")
 
 
+def _build_checksums(platform: str, names: list[str], sources: dict[str, Path]) -> dict[str, str]:
+    """Read the checksums packaged with the selected platform, including both Windows files."""
+    directory = sources[names[0]].parent
+    path = directory / f"SHA256SUMS.{platform}.txt"
+    checksums = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or name in checksums:
+            raise ValueError(f"Invalid checksum entry in {path}")
+        checksums[name] = digest
+    if set(checksums) != set(names) or any(sources[name].parent != directory for name in names):
+        raise ValueError(f"Unexpected files for {path}")
+    return checksums
+
+
 def assemble(
     *,
     artifacts_dir: Path,
@@ -306,6 +326,10 @@ def assemble(
     if missing:
         raise ValueError(f"Missing or empty release artifacts: {', '.join(missing)}")
 
+    build_checksums = {}
+    for platform, names in expected_by_platform.items():
+        build_checksums.update(_build_checksums(platform, names, found_expected))
+
     if output_dir.exists():
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -322,6 +346,8 @@ def assemble(
         shutil.copy2(src, dst)
         size = dst.stat().st_size
         digest = _sha256_file(dst)
+        if digest != build_checksums[filename]:
+            raise ValueError(f"SHA-256 mismatch for {filename}")
         asset_records.append(
             {
                 "name": filename,
@@ -480,7 +506,7 @@ def format_release_draft_notes(
 
 def _format_assemble_summary(manifest: dict) -> str:
     lines = [
-        f"## Farlink Release Draft `{manifest['tag']}`",
+        f"## Farlink Release `{manifest['tag']}`",
         "",
         f"- **Version**: `{manifest['version']}` (assets: `{manifest['asset_version']}`)",
         f"- **Client stack**: `{manifest['client_stack']}`",
@@ -498,6 +524,66 @@ def _format_assemble_summary(manifest: dict) -> str:
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _release_ids(repository: str, tag: str) -> list[str]:
+    # The by-tag endpoint can miss drafts. Check every page and fail on API errors.
+    return subprocess.check_output(
+        ["gh", "api", f"repos/{repository}/releases?per_page=100", "--paginate",
+         "--jq", f".[] | select(.tag_name == {json.dumps(tag)}) | .id"],
+        text=True,
+    ).split()
+
+
+def _create_release(
+    manifest: dict, mode: str, repository: str, files_dir: Path, notes: Path, repo_root: Path,
+) -> None:
+    tag = manifest["tag"]
+    commit = manifest["commit"]
+    prerelease = manifest["prerelease"]
+    if mode not in ("draft", "publish") or tag != f"v{manifest['asset_version']}" or not commit:
+        raise ValueError("Creating a release requires a release mode, matching version tag and commit")
+    if not prerelease and ("-" in tag or set(manifest["platforms"]) != set(CORE_PLATFORMS)):
+        raise ValueError("Stable releases require a stable version and all core platforms")
+    if _release_ids(repository, tag):
+        raise RuntimeError(f"Release or draft {tag} already exists; refusing to overwrite or publish it")
+
+    files = sorted(files_dir.iterdir())
+    digests = {asset["name"]: asset["sha256"] for asset in manifest["assets"]}
+    for path in files:
+        if path.name not in digests:
+            digests[path.name] = _sha256_file(path)
+    flags = ["--draft", "--repo", repository, "--target", commit, "--title", f"Farlink {tag}",
+             "--notes-file", str(notes)]
+    if prerelease:
+        flags.extend(["--prerelease", "--latest=false"])
+    subprocess.run(["gh", "release", "create", tag, *flags, *map(str, files)], check=True)
+
+    # Pin the final edit to the verified draft, even if another run targets the same tag.
+    ids = _release_ids(repository, tag)
+    if len(ids) != 1 or not ids[0].isdigit():
+        raise RuntimeError(f"Expected exactly one new draft for {tag}")
+    endpoint = f"repos/{repository}/releases/{ids[0]}"
+    draft = json.loads(subprocess.check_output(["gh", "api", endpoint], text=True))
+    if not draft["draft"] or draft["tag_name"] != tag or draft["prerelease"] != prerelease:
+        raise RuntimeError(f"Unexpected draft metadata for {tag}")
+    uploaded = {asset["name"]: asset for asset in draft["assets"]}
+    if len(uploaded) != len(draft["assets"]) or uploaded.keys() != digests.keys():
+        raise RuntimeError(f"Unexpected draft assets for {tag}")
+    for name, asset in uploaded.items():
+        if (asset["state"] != "uploaded" or asset["size"] != (files_dir / name).stat().st_size
+                or asset.get("digest") != f"sha256:{digests[name]}"):
+            raise RuntimeError(f"Draft asset verification failed for {name}")
+
+    # GitHub ignores target_commitish when the tag already exists.
+    if not verify_existing_tag(tag, commit, repo_root) and draft["target_commitish"] != commit:
+        raise RuntimeError(f"Unexpected draft target for {tag}")
+    if mode == "publish":
+        publish = ["gh", "api", endpoint, "--method", "PATCH", "-F", "draft=false",
+                   "-F", f"prerelease={str(prerelease).lower()}", "--jq", ".html_url"]
+        if prerelease:
+            publish.extend(["-f", "make_latest=false"])
+        subprocess.run(publish, check=True)
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
@@ -518,13 +604,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         ios_build=versions["ios_build"],
         client_stack=args.client_stack,
         channel=args.channel,
-        build_only=parse_bool(args.build_only),
+        release_mode=args.release_mode,
         selected=selected,
         run_number=str(args.run_number),
         run_attempt=str(args.run_attempt),
         timestamp=args.timestamp,
     )
-    if not args.skip_tag_check and plan["publish"] == "true":
+    if not args.skip_tag_check and plan["release_mode"] != "artifacts":
         verify_existing_tag(plan["tag"], plan["commit"], repo_root)
 
     if args.github_output:
@@ -535,6 +621,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 def _cmd_assemble(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
+    if args.release_mode and (args.skip_tag_check or not args.notes_file):
+        raise ValueError("Creating a release requires tag verification and --notes-file")
     platforms = [item.strip() for item in args.platforms.split(",") if item.strip()]
     prerelease = parse_bool(args.prerelease)
     if not args.skip_tag_check:
@@ -566,11 +654,18 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
             ),
             encoding="utf-8",
         )
+        if args.release_mode:
+            _create_release(
+                manifest, args.release_mode, args.repository, Path(args.output_dir), notes_path, repo_root,
+            )
     if args.summary_file:
         summary_path = Path(args.summary_file)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         with summary_path.open("a", encoding="utf-8") as stream:
             stream.write(_format_assemble_summary(manifest))
+            if args.release_mode:
+                status = "Published" if args.release_mode == "publish" else "Draft created"
+                stream.write(f"\n**{status}**\n")
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
 
@@ -587,7 +682,7 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--minirtc-commit", default=os.environ.get("MINIRTC_COMMIT", ""))
     plan.add_argument("--client-stack", default=os.environ.get("CLIENT_STACK", "flutter"))
     plan.add_argument("--channel", default=os.environ.get("RELEASE_CHANNEL", "prerelease"))
-    plan.add_argument("--build-only", default=os.environ.get("BUILD_ONLY", "false"))
+    plan.add_argument("--release-mode", choices=RELEASE_MODES, default=os.environ.get("RELEASE_MODE", "publish"))
     for platform in ALL_PLATFORMS:
         plan.add_argument(
             f"--{platform}",
@@ -600,6 +695,8 @@ def _build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--skip-tag-check", action="store_true")
 
     asm = sub.add_parser("assemble", help="Verify downloaded artifacts and generate checksums + manifest")
+    asm.add_argument("--release-mode", choices=("draft", "publish"),
+                     help="Also create a verified GitHub draft and optionally publish it")
     asm.add_argument("--repo-root", default=str(ROOT))
     asm.add_argument("--artifacts-dir", required=True)
     asm.add_argument("--output-dir", required=True)

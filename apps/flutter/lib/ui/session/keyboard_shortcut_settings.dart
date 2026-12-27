@@ -7,6 +7,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../theme/farlink_theme.dart';
+import '../split_home/windows_home_layout.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/settings_dropdown.dart';
 import '../widgets/form_dialog.dart';
@@ -61,6 +62,7 @@ class _KeyboardShortcutSettingsState
     );
     final platform = defaultTargetPlatform;
     final available = !mobile && desktopShortcutsAvailable(platform);
+    final windows = widget.useHomeIcons && !mobile && WindowsHome.enabled;
     final editable = available && reported != null;
     final current = reported ?? ForegroundShortcuts.defaults;
     final tokens = FarlinkTokens.of(context);
@@ -76,8 +78,18 @@ class _KeyboardShortcutSettingsState
       HomeGlyph icon,
       String title,
       Widget? button,
-      List<Widget> rows,
-    ) {
+      List<Widget> rows, {
+      String? description,
+    }) {
+      if (windows) {
+        return _WindowsShortcutGroup(
+          icon: icon,
+          title: title,
+          description: description,
+          button: button,
+          rows: rows,
+        );
+      }
       return Container(
         decoration: BoxDecoration(
           color: tokens.cardBg,
@@ -122,17 +134,30 @@ class _KeyboardShortcutSettingsState
       );
     }
 
-    Widget button(String label, VoidCallback? onTap) => ShadButton.outline(
-      size: ShadButtonSize.sm,
-      height: 30,
-      enabled: onTap != null,
-      onPressed: onTap,
-      foregroundColor: onTap == null ? tokens.textMuted : tokens.brandBlue,
-      child: Text(
-        label,
-        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
-      ),
-    );
+    Widget button(String label, VoidCallback? onTap, {double minWidth = 0}) {
+      final control = ShadButton.outline(
+        size: ShadButtonSize.sm,
+        height: windows ? 0 : 30,
+        padding: windows ? const EdgeInsets.symmetric(horizontal: 10) : null,
+        enabled: onTap != null,
+        onPressed: onTap,
+        foregroundColor: onTap == null ? tokens.textMuted : tokens.brandBlue,
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: windows ? 12 : 12.5,
+            fontWeight: windows ? FontWeight.w400 : FontWeight.w500,
+          ),
+        ),
+      );
+      if (!windows) return control;
+      // Size the outline too, and let enlarged text grow beyond the minimum.
+      return ConstrainedBox(
+        constraints: BoxConstraints(minWidth: minWidth, minHeight: 24),
+        child: control,
+      );
+    }
+
     Widget iconButton(String label, HomeGlyph icon, VoidCallback onTap) =>
         ShadButton.ghost(
           key: ValueKey(label),
@@ -164,9 +189,9 @@ class _KeyboardShortcutSettingsState
       TargetPlatform.windows => ['Win', 'Alt', 'Ctrl'],
       _ => ['Super', 'Alt', 'Ctrl'],
     };
-    return Column(
+    final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 10,
+      spacing: windows ? WindowsHome.rowGap : 10,
       children: [
         group(
           HomeGlyph.keyboard,
@@ -177,6 +202,7 @@ class _KeyboardShortcutSettingsState
                   current.local.length < ForegroundShortcuts.maxLocal
                       ? () => _edit(current)
                       : null,
+                  minWidth: 80,
                 )
               : null,
           [
@@ -187,12 +213,16 @@ class _KeyboardShortcutSettingsState
                     : !editable
                     ? '当前桌面核心不支持保存快捷键设置。'
                     : '当前暂无配置',
-                style: TextStyle(color: tokens.textMuted, fontSize: 13),
+                style: TextStyle(
+                  color: tokens.textMuted,
+                  fontSize: windows ? 14 : 13,
+                ),
               ),
             for (final chord in current.local)
               Row(
                 children: [
-                  Expanded(child: _Keycaps(chord)),
+                  Expanded(child: _Keycaps(chord, alignRight: windows)),
+                  if (windows && editable) const SizedBox(width: 6),
                   if (editable)
                     iconButton(
                       '移除 ${shortcutLabel(chord, platform)}',
@@ -202,6 +232,7 @@ class _KeyboardShortcutSettingsState
                 ],
               ),
           ],
+          description: '远控时按下以下快捷键，仅在控制端本地响应，不会发送到被控端。',
         ),
         group(
           HomeGlyph.shortcuts,
@@ -216,7 +247,7 @@ class _KeyboardShortcutSettingsState
                       child: Text(
                         action.label,
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: windows ? 14 : 13,
                           color: tokens.textPrimary,
                         ),
                       ),
@@ -225,7 +256,10 @@ class _KeyboardShortcutSettingsState
                     Expanded(
                       child: Align(
                         alignment: Alignment.centerRight,
-                        child: _Keycaps(current.chord(action)),
+                        child: _Keycaps(
+                          current.chord(action),
+                          alignRight: windows,
+                        ),
                       ),
                     ),
                     if (editable) ...[
@@ -239,6 +273,7 @@ class _KeyboardShortcutSettingsState
                   ],
                 ),
           ],
+          description: '按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。',
         ),
         if (available)
           group(
@@ -257,7 +292,7 @@ class _KeyboardShortcutSettingsState
                     Expanded(
                       child: Text(
                         '${names[i]} 键',
-                        style: const TextStyle(fontSize: 13),
+                        style: TextStyle(fontSize: windows ? 14 : 13),
                       ),
                     ),
                     SettingsDropdown(
@@ -290,13 +325,122 @@ class _KeyboardShortcutSettingsState
           ),
       ],
     );
+    if (!windows) return content;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 600),
+        child: content,
+      ),
+    );
+  }
+}
+
+class _WindowsShortcutGroup extends StatelessWidget {
+  const _WindowsShortcutGroup({
+    required this.icon,
+    required this.title,
+    required this.description,
+    required this.button,
+    required this.rows,
+  });
+
+  final HomeGlyph icon;
+  final String title;
+  final String? description;
+  final Widget? button;
+  final List<Widget> rows;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: WindowsHome.card(tokens),
+        borderRadius: WindowsHome.cardRadius,
+        border: Border.all(color: tokens.border),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final narrow = constraints.maxWidth < 400;
+          final inset = narrow ? 12.0 : 20.0;
+          final indent = narrow ? 32.0 : 40.0;
+          final heading = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 4,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  color: tokens.textPrimary,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w400,
+                ),
+              ),
+              if (description case final text?)
+                Text(
+                  text,
+                  style: TextStyle(
+                    color: tokens.textSecondary,
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+              if (narrow && button != null)
+                Align(alignment: Alignment.centerRight, child: button),
+            ],
+          );
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                constraints: const BoxConstraints(minHeight: 72),
+                padding: EdgeInsets.symmetric(horizontal: inset, vertical: 10),
+                child: Row(
+                  children: [
+                    HomeIcon(icon, size: 22, color: tokens.textPrimary),
+                    SizedBox(width: indent - 22),
+                    Expanded(child: heading),
+                    if (!narrow && button != null) ...[
+                      const SizedBox(width: 12),
+                      button!,
+                    ],
+                  ],
+                ),
+              ),
+              for (final row in rows) ...[
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 1),
+                  child: ColoredBox(
+                    color: tokens.separator,
+                    child: const SizedBox(height: 1),
+                  ),
+                ),
+                Container(
+                  constraints: const BoxConstraints(minHeight: 56),
+                  padding: EdgeInsets.fromLTRB(
+                    narrow ? inset : inset + indent,
+                    8,
+                    inset,
+                    8,
+                  ),
+                  alignment: Alignment.centerLeft,
+                  child: row,
+                ),
+              ],
+            ],
+          );
+        },
+      ),
+    );
   }
 }
 
 class _Keycaps extends StatelessWidget {
-  const _Keycaps(this.chord, {this.large = false});
+  const _Keycaps(this.chord, {this.large = false, this.alignRight = false});
   final ShortcutChord chord;
   final bool large;
+  final bool alignRight;
 
   @override
   Widget build(BuildContext context) {
@@ -306,6 +450,7 @@ class _Keycaps extends StatelessWidget {
       label: shortcutLabel(chord, platform),
       excludeSemantics: true,
       child: Wrap(
+        alignment: alignRight ? WrapAlignment.end : WrapAlignment.start,
         spacing: large ? 12 : 5,
         runSpacing: 5,
         children: [

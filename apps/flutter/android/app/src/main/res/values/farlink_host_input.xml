@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="farlink_host_input_label">Farlink 远程输入 / Remote input</string>
+    <string name="farlink_host_input_description">仅在您同意远程控制并共享整个屏幕时，允许对方点击、滑动和使用系统导航键。仅观看时不接受输入。不读取窗口内容。可随时停止共享以结束控制。\n\nOnly during an approved full-screen control session can the other person tap, swipe and use system navigation. View-only sessions allow no input. This service does not read window content. Stop sharing at any time to end control.</string>
+</resources>

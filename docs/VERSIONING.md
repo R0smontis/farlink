@@ -97,8 +97,20 @@ CLI 构建工作流为每个平台附带生成 `crossdesk-mcp-<平台>` 安装�
 
 每个桌面版本的变更、安装方法和校验和随对应的 [GitHub Release](https://github.com/R0smontis/farlink/releases) 发布；Windows 安装包命名为 `farlink-windows-x64-<版本>-setup.exe`。
 
-客户端版本同时控制本地 Xmake 默认值，以及 GitHub Actions 分支构建未填写 `desktop_version` 时的默认版本。已有 Xmake 配置可能保留缓存，应重新配置；显式 `--CROSSDESK_VERSION`、Actions 的 `desktop_version` 和发布标签继续按原流程覆盖默认值。正式发布时应使标签的基础版本与客户端源码版本一致。日期和热修订后缀仍由发布流程处理，本脚本不修改既有标签格式。各端可分开构建和发布，但共用同一个源码发布版本。
+客户端版本控制本地 Xmake 默认值。已有配置可能保留缓存，应重新配置。发布工作流通过 `--CROSSDESK_VERSION` 传入完整桌面版本，通过 Flutter 的 `--build-name` 和 `--build-number` 传入基础版本与构建号。
 
-修改并检查后，审阅、提交和推送源码，再按实际版本创建对应标签：CLI 使用 `cli-v<版本>`，MCP 使用 `mcp-v<版本>`。移动端沿用 `android-v<版本>-YYYYMMDD`、`ios-v<版本>-YYYYMMDD`。已发布版本不能用不同内容覆盖；版本修改脚本不会替你判断某个版本是否已在注册表中使用。
+手动运行 [Release Farlink Clients](../.github/workflows/release.yml) 时，`release_mode` **默认公开发布**。只想试打包时，先选 `artifacts`。
+
+| 发布方式 | 构建成功后的操作 |
+| --- | --- |
+| `artifacts` | 仅上传所选平台的 workflow artifacts，不创建标签或 Release |
+| `draft` | 创建 Release 草稿并上传、校验附件，保留草稿供审核 |
+| `publish`（默认） | 创建草稿，附件校验通过后公开发布 |
+
+手动触发默认使用 `prerelease`，可只选部分平台。创建 `stable` 草稿或公开稳定版要求源码版本无预发布后缀，并选齐 macOS、Windows、Linux、Android 和 iOS。所有选中平台都必须打包成功，汇总时会核对各平台的 SHA-256。已有同标签的草稿或公开版本时，工作流会停止，不会覆盖或自动发布旧草稿。上传或校验失败后，请先检查是否留有未完成的草稿。
+
+推送到 `main` 会公开发布全平台预发布版。与手动预发布一样，版本后追加 `-pre.<运行编号>.<尝试次数>`，已有预发布后缀时改用 `.pre.` 连接。推送符合触发规则的 `v<完整版本>` 标签会按版本后缀公开发布预发布版或稳定版，标签必须与源码版本匹配。预发布版不标记为 Latest。
+
+CLI 使用 `cli-v<版本>`，MCP 使用 `mcp-v<版本>`。已发布版本不能用不同内容覆盖，版本修改脚本不会替你判断某个版本是否已在注册表中使用。
 
 相关说明：[桌面构建](BUILD.md) · [CLI 发布](../apps/cli/docs/npm-distribution.md#ci-与发布) · [MCP 发布](../apps/mcp/DEVELOPMENT.md#github-actions-发布到-npm)。

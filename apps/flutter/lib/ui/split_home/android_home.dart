@@ -70,11 +70,10 @@ class _AndroidDevices extends StatefulWidget {
     required this.onConnect,
     required this.onDetail,
     required this.onAssist,
-    required this.onLan,
   });
   final List<DeviceEntry> devices;
   final Future<void> Function() onRefresh;
-  final VoidCallback onAll, onAssist, onLan;
+  final VoidCallback onAll, onAssist;
   final ValueChanged<DeviceEntry> onConnect, onDetail;
   @override
   State<_AndroidDevices> createState() => _AndroidDevicesState();
@@ -208,19 +207,12 @@ class _AndroidDevicesState extends State<_AndroidDevices>
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        '使用设备 ID 远程协助或局域网 IP 直连添加设备',
+                        '在远程协助中输入设备 ID 或 IP 地址',
                         textAlign: TextAlign.center,
                         style: s.text(13, color: s.secondary),
                       ),
                       const SizedBox(height: 18),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        spacing: 20,
-                        children: [
-                          _AndroidLink('前往远程协助', widget.onAssist),
-                          _AndroidLink('局域网直连', widget.onLan),
-                        ],
-                      ),
+                      Center(child: _AndroidLink('前往远程协助', widget.onAssist)),
                     ]
                   : rows,
             ),
@@ -455,28 +447,30 @@ class _AndroidLink extends StatelessWidget {
 
 class _AndroidAssist extends StatelessWidget {
   const _AndroidAssist({
+    required this.active,
     required this.input,
     required this.onStart,
     required this.onRecent,
     required this.onFavorites,
-    required this.onLan,
   });
+  final bool active;
   final TextEditingController input;
   final ValueChanged<String> onStart;
-  final VoidCallback onRecent, onFavorites, onLan;
+  final VoidCallback onRecent, onFavorites;
   @override
   Widget build(BuildContext context) {
     final s = AndroidStyle.of(context);
     void connect() {
-      final id = input.text.replaceAll(' ', '').trim();
-      if (id.isNotEmpty) onStart(id);
+      final target = normalizePartnerInput(input.text);
+      if (target.isNotEmpty) onStart(target);
     }
 
     return Column(
       children: [
-        AndroidPageHeader('远程协助', action: _AndroidLink('IP 直连', onLan)),
+        const AndroidPageHeader('远程协助'),
         Expanded(
           child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: EdgeInsets.fromLTRB(
               16,
               4,
@@ -496,13 +490,13 @@ class _AndroidAssist extends StatelessWidget {
                     Text('远控伙伴设备', style: s.text(16)),
                     const SizedBox(height: 14),
                     Text(
-                      '通过其他设备的【设备ID】及【访问密码】启动远程控制',
+                      partnerHelp,
                       style: s
                           .text(13, color: s.secondary)
                           .copyWith(height: 1.42),
                     ),
                     const SizedBox(height: 26),
-                    Text('伙伴的设备ID', style: s.text(13)),
+                    Text(partnerLabel, style: s.text(13)),
                     const SizedBox(height: 8),
                     SizedBox(
                       height: 44,
@@ -510,7 +504,7 @@ class _AndroidAssist extends StatelessWidget {
                         controller: input,
                         style: s.text(15),
                         cursorColor: s.blue,
-                        placeholder: const Text('请输入设备ID'),
+                        placeholder: const Text(partnerPlaceholder),
                         placeholderStyle: s.text(15, color: s.icon),
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -521,7 +515,9 @@ class _AndroidAssist extends StatelessWidget {
                           color: s.dark ? s.soft : const Color(0xfff1f4f8),
                           border: const ShadBorder(radius: AndroidStyle.radius),
                         ),
-                        keyboardType: TextInputType.number,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        enableSuggestions: false,
                         textInputAction: TextInputAction.go,
                         onSubmitted: (_) => connect(),
                       ),
@@ -575,6 +571,7 @@ class _AndroidAssist extends StatelessWidget {
                   ],
                 ),
               ),
+              _AndroidHostCard(active: active),
             ],
           ),
         ),
@@ -722,7 +719,6 @@ class _AndroidMine extends StatelessWidget {
               () => onSettings(3),
               subtitle: local.selfHosted ? '自建' : '默认',
             ),
-            item(LucideIcons.cable, '局域网直连', actions.onOpenLanConnect),
             item(LucideIcons.bookmark, '收藏设备', onFavorites),
             if (state.appLock?.enabled == true)
               item(LucideIcons.lock, '安全锁定', onLock),

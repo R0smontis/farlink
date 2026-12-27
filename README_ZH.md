@@ -2,7 +2,7 @@
 >
 > ## 下载与安装（本 fork）
 >
-> Farlink 目前提供预发布安装包，也支持[从源码构建](docs/FARLINK.md)。ID 连接需要在 **设置 → 服务器** 中填写自托管信令服务器。局域网内可在 **IP 连接** 输入对端地址，也可点选已保存的近期设备卡片，或使用 `--lan-connect`。本 fork 不运营默认信令服务器、更新服务或 Web 客户端。[下载安装包](https://github.com/R0smontis/farlink/releases) · [自建信令服务](docs/SELF_HOSTING.md)
+> Farlink 目前提供预发布安装包，也支持[从源码构建](docs/FARLINK.md)。ID 连接需要在 **设置 → 服务器** 中填写自托管信令服务器。桌面端打开 **远程协助 → 开始协助**，Android 和 iOS 打开 **远程协助**，在同一输入框填写设备 ID 或 IP 地址。直连支持 `192.168.1.20:52888`、`[2001:db8::20]:52888`，省略端口时使用 `52888`。验证时填写被控电脑的局域网直连密码。命令行仍可用 `--lan-connect`。本 fork 不运营默认信令服务器、更新服务或 Web 客户端。[下载安装包](https://github.com/R0smontis/farlink/releases) · [自建信令服务](docs/SELF_HOSTING.md)
 >
 > Windows 安装包使用 Inno Setup 普通用户安装器（`farlink-windows-x64-<版本>-setup.exe`），安装到 `%LOCALAPPDATA%\Programs\Farlink`，创建开始菜单和可选桌面快捷方式，并在“应用和功能”登记当前用户卸载项；升级和卸载保留 `data`、`logs` 及旧版本目录，不自动安装服务或驱动，也不会关闭正在运行的实例。
 >
@@ -83,7 +83,7 @@ CrossDesk 让你从电脑、浏览器、手机或终端（桌面 CLI）连接远
 | macOS | **控制 / 被控**；macOS 14.0+；按 Intel / Apple Silicon 选择 x64 / arm64 `.pkg` |
 | Linux | **控制 / 被控**；Ubuntu 20.04+、glibc 2.31 基线；amd64 / arm64 `.deb` |
 | iOS / iPadOS | **仅控制**；从 `App Store` (https://apps.apple.com/app/id6828859211) 安装，商店版系统要求以页面为准；当前源码目标为 iOS 16.0+，也可自行构建签名 |
-| Android | **仅控制**；Android 8.0+，arm64；下载已签名 APK 安装，或自行构建 |
+| Android | 控制端、需本机确认的被控端。支持 Android 8.0+ arm64 手机和平板 |
 | 鸿蒙 PC（开发版） | **控制 / 被控**；API 26，arm64；使用 DevEco 构建并签名 HAP，仍在进行真机验收 |
 | 鸿蒙手机 / 平板（开发版） | **仅控制**；API 20+，arm64；使用 DevEco 构建并签名 HAP，仍在进行真机验收 |
 | Web | **仅控制**；支持 WebRTC 的浏览器；无需在控制端安装客户端 |
@@ -278,7 +278,7 @@ CLI 通过设备 ID 连接，暂不提供 IP 直连、音频播放、文件传�
 
 ## Agent 与 MCP
 
-[Farlink MCP](apps/mcp/README.md) 在 Windows 或 macOS 主控端复用已连接的远控窗口。助手发起请求后，在窗口中核对配对码，选择仅查看、允许操作或增加逐条确认的终端工具。授权限时生效，用户可随时暂停或撤销。请注意键鼠控制也能向终端输入内容。
+在 Windows 或 macOS 主控端打开 **设置 → MCP**，复制 Codex CLI 命令或通用 JSON 配置。[Farlink MCP](apps/mcp/README.md) 复用已连接的远控窗口。助手发起请求后，在窗口中核对配对码，选择仅查看、允许操作或增加逐条确认的终端工具。授权限时生效，用户可随时暂停或撤销。请注意键鼠控制也能向终端输入内容。
 
 <a id="mobile"></a>
 
@@ -296,7 +296,7 @@ CLI 通过设备 ID 连接，暂不提供 IP 直连、音频播放、文件传�
 
 ### Android
 
-原生控制端支持触控与外接键鼠、多屏切换、文件收发、文本剪贴板和画面设置。切换应用时优先通过画中画保持会话；不支持画中画时尝试通过后台通知保留连接。悬浮菜单可开关电脑的隐私屏。Android 手机和平板当前不能作为被控端。
+原生控制端支持触控与外接键鼠、多屏切换、文件收发、文本剪贴板和画面设置。切换应用时优先通过画中画保持会话；不支持画中画时尝试通过后台通知保留连接。悬浮菜单可开关电脑的隐私屏。在新版 Android 客户端中，打开 **远程协助 → 本机被控** 可发起一次[有人值守的屏幕共享](docs/USER_GUIDE.md#android)。
 
 [使用说明](docs/USER_GUIDE.md#android) · [源码构建](apps/android/README.md)
 

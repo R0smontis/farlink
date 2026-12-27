@@ -1,4 +1,4 @@
-#include "release_check.h"
+#include "github_release_client.h"
 
 #include <algorithm>
 #include <array>
@@ -6,43 +6,44 @@
 #include <memory>
 #include <system_error>
 #include <utility>
-
-#include <nlohmann/json.hpp>
-
-#include <openssl/evp.h>
+#include <vector>
 
 #include <curl/curl.h>
+#include <openssl/evp.h>
+
 #include "network/network_proxy.h"
+
 namespace crossdesk::updates {
 namespace {
 
 using namespace std::chrono_literals;
+using detail::Deadline;
+using detail::ReleaseDocument;
+using detail::ReleaseDocumentKind;
+using Clock = std::chrono::steady_clock;
 constexpr char kGitHubHost[] = "api.github.com";
 constexpr char kReleasesPath[] = "/repos/R0smontis/farlink/releases?per_page=100";
 constexpr size_t kMaximumResponseBytes = 4 * 1024 * 1024;
 constexpr char kGitHubWebHost[] = "github.com";
+constexpr char kReleasesWebPath[] = "/R0smontis/farlink/releases";
 constexpr char kAtomPath[] = "/R0smontis/farlink/releases.atom";
 constexpr char kLatestPath[] = "/R0smontis/farlink/releases/latest";
 constexpr char kExpandedAssetsPath[] = "/R0smontis/farlink/releases/expanded_assets/";
 constexpr std::string_view kReleasePagePath = "/R0smontis/farlink/releases/tag/";
 constexpr std::string_view kReleaseDownloadPath = "/R0smontis/farlink/releases/download/";
 constexpr std::string_view kGitHubOrigin = "https://github.com";
-constexpr size_t kMaximumFallbackBytes = 1024 * 1024;
-constexpr size_t kMaximumFallbackReleases = 100;
+constexpr size_t kMaximumFragmentBytes = 1024 * 1024;
+constexpr size_t kMaximumReleases = 100;
+constexpr int kMaximumPages = 4;
+constexpr int kMaximumAssetRequests = 4;
 
-enum class ReleaseDocumentKind { api, atom, latest, assets };
-
-struct ReleaseDocument {
-  CheckResult result;
-  std::string body;
-  std::string location;
+struct ResponseBuffer : ReleaseDocument {
   size_t maximum_bytes = kMaximumResponseBytes;
 };
 
-CheckResult HttpError(int status, bool limit_reached) {
+CheckResult HttpError(int status) {
   CheckResult result;
-  result.error = status == 429 || (status == 403 && limit_reached)
-                   ? CheckError::rate_limited : CheckError::http;
+  result.error = status == 429 ? CheckError::rate_limited : CheckError::http;
   result.http_status = status;
   return result;
 }
@@ -67,7 +68,7 @@ CheckError TransportError(CURLcode error) {
 }
 
 size_t ReceiveBody(char* data, size_t size, size_t count, void* context) {
-  auto& document = *static_cast<ReleaseDocument*>(context);
+  auto& document = *static_cast<ResponseBuffer*>(context);
   if (size != 0 && count >
       (document.maximum_bytes - document.body.size()) / size) return 0;
   const auto bytes = size * count;
@@ -117,44 +118,15 @@ bool IsRedirect(int status) {
          status == 307 || status == 308;
 }
 
-bool IsValidFallbackTag(std::string_view tag) {
-  return SelectRelease(tag, "[]", UpdateChannel::beta).error == CheckError::none;
-}
-
 ReleaseDocument FetchReleaseDocument(
-    ReleaseDocumentKind kind, const std::string& user_agent,
-    std::chrono::steady_clock::time_point deadline, const ConfigCenter::NetworkProxy& proxy,
-    std::string_view tag = {}) {
-  ReleaseDocument document;
+    ReleaseDocumentKind kind, const std::string& path, Deadline deadline,
+    const std::string& user_agent, const ConfigCenter::NetworkProxy& proxy) {
+  ResponseBuffer document;
   const bool api = kind == ReleaseDocumentKind::api;
   const bool latest = kind == ReleaseDocumentKind::latest;
-  document.maximum_bytes = api ? kMaximumResponseBytes : kMaximumFallbackBytes;
+  if (!api && kind != ReleaseDocumentKind::releases)
+    document.maximum_bytes = kMaximumFragmentBytes;
   const char* host = api ? kGitHubHost : kGitHubWebHost;
-  std::string path;
-  switch (kind) {
-    case ReleaseDocumentKind::api: path = kReleasesPath; break;
-    case ReleaseDocumentKind::atom: path = kAtomPath; break;
-    case ReleaseDocumentKind::latest: path = kLatestPath; break;
-    case ReleaseDocumentKind::assets:
-      if (!IsValidFallbackTag(tag)) {
-        document.result.error = CheckError::invalid_response;
-        return document;
-      }
-      path = kExpandedAssetsPath;
-      path += tag;
-      break;
-  }
-
-  // Reserve time for the public endpoints while keeping the entire check
-  // inside the existing deadline. No endpoint follows redirects.
-  deadline = std::min(deadline, std::chrono::steady_clock::now() + (api ? 4s : 2s));
-  const auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-      deadline - std::chrono::steady_clock::now());
-  if (timeout <= 0ms) {
-    document.result.error = CheckError::timeout;
-    return document;
-  }
-  const auto connect_timeout = std::min(timeout, 3000ms);
   const char* accept = api ? "application/vnd.github+json" :
       kind == ReleaseDocumentKind::atom ? "application/atom+xml" : "text/html";
   static const auto initialized = curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -178,6 +150,15 @@ ReleaseDocument FetchReleaseDocument(
     document.result.error = CheckError::proxy;
     return document;
   }
+  // Proxy discovery can itself take time. Only spend the remaining budget.
+  const auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline - Clock::now());
+  if (timeout <= 0ms) {
+    document.result.error = CheckError::timeout;
+    return document;
+  }
+  const auto connect_timeout = std::min(timeout, 2000ms);
+  curl_easy_setopt(client.get(), CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(client.get(), CURLOPT_URL, url.c_str());
   curl_easy_setopt(client.get(), CURLOPT_USERAGENT, user_agent.c_str());
   curl_easy_setopt(client.get(), CURLOPT_HTTPHEADER, headers.get());
@@ -208,16 +189,8 @@ ReleaseDocument FetchReleaseDocument(
   long status = 0;
   curl_easy_getinfo(client.get(), CURLINFO_RESPONSE_CODE, &status);
   document.result.http_status = static_cast<int>(status);
-  if (latest && IsRedirect(document.result.http_status)) {
-    if (document.location.empty()) document.result.error = CheckError::invalid_response;
-    return document;
-  }
-  if (status != 200) {
-    document.result = HttpError(static_cast<int>(status),
-                               status == 403 && RateLimitReached(client.get()));
-  } else if (latest) {
-    document.result.error = CheckError::invalid_response;
-  }
+  if (status == 403 && RateLimitReached(client.get()))
+    document.result.error = CheckError::rate_limited;
   return document;
 }
 
@@ -252,6 +225,14 @@ std::optional<std::string_view> NextOpeningElement(
     if (end == text.size()) break;
     cursor = end + 1;
     const auto element = text.substr(begin + 1, end - begin - 1);
+    const auto type = element.substr(0, element.find_first_of(" \t\r\n/"));
+    if (type == "script" || type == "style") {
+      const std::string_view closing = type == "script" ? "</script>" : "</style>";
+      const auto close = text.find(closing, cursor);
+      if (close == text.npos) break;
+      cursor = close + closing.size();
+      continue;
+    }
     if (element.substr(0, name.size()) == name && element.size() > name.size() &&
         std::string_view(" \t\r\n/").find(element[name.size()]) != text.npos) {
       return element.substr(name.size());
@@ -273,7 +254,8 @@ std::optional<std::string_view> QuotedAttribute(
     const auto key = attributes.substr(0, end);
     attributes.remove_prefix(end);
     const auto equals = attributes.find_first_not_of(" \t\r\n");
-    if (equals == attributes.npos || attributes[equals] != '=') break;
+    if (equals == attributes.npos) break;
+    if (attributes[equals] != '=') continue;  // Boolean HTML attribute.
     attributes.remove_prefix(equals + 1);
     const auto value = attributes.find_first_not_of(" \t\r\n");
     if (value == attributes.npos ||
@@ -303,61 +285,41 @@ std::optional<std::string> ReleaseTagFromUrl(std::string_view url) {
       tag += url[i];
     }
   }
-  if (!IsValidFallbackTag(tag)) return std::nullopt;
+  if (!detail::IsValidVersion(tag)) return std::nullopt;
   return tag;
 }
 
-nlohmann::json FallbackRelease(std::string_view tag) {
-  const auto version = tag.substr(0, tag.find('+'));
-  return {{"draft", false}, {"prerelease", version.find('-') != version.npos},
-          {"tag_name", std::string(tag)},
-          {"html_url", std::string(kGitHubOrigin) + std::string(kReleasePagePath) +
-                           std::string(tag)},
-          {"assets", nlohmann::json::array()}};
-}
+using Tags = std::vector<std::string>;
 
-std::optional<CheckResult> SelectPublicRelease(
-    std::string_view current_version, UpdateChannel channel,
-    ReleaseDocumentKind kind, const ReleaseDocument& document) {
-  auto releases = nlohmann::json::array();
-  if (kind == ReleaseDocumentKind::latest) {
-    const auto tag = ReleaseTagFromUrl(document.location);
-    if (!tag) return std::nullopt;
-    releases.push_back(FallbackRelease(*tag));
-  } else {
-    size_t cursor = 0;
-    const auto feed = NextOpeningElement(document.body, "feed", cursor);
-    if (!feed || QuotedAttribute(*feed, "xmlns") != "http://www.w3.org/2005/Atom")
-      return std::nullopt;
-    const auto feed_end = document.body.find("</feed>", cursor);
-    if (feed_end == document.body.npos) return std::nullopt;
-    const std::string_view entries(document.body.data(), feed_end);
-    size_t entry_count = 0;
-    while (entry_count++ < kMaximumFallbackReleases &&
-           NextOpeningElement(entries, "entry", cursor)) {
-      const auto end = entries.find("</entry>", cursor);
-      if (end == entries.npos) return std::nullopt;
-      const auto entry = entries.substr(cursor, end - cursor);
-      size_t link_cursor = 0;
-      while (const auto link = NextOpeningElement(entry, "link", link_cursor)) {
-        if (QuotedAttribute(*link, "rel") != "alternate") continue;
-        const auto href = QuotedAttribute(*link, "href");
-        if (!href) continue;
-        const auto tag = ReleaseTagFromUrl(*href);
-        if (!tag) continue;
-        releases.push_back(FallbackRelease(*tag));
+Tags AtomTags(std::string_view body) {
+  Tags tags;
+  size_t cursor = 0;
+  const auto feed = NextOpeningElement(body, "feed", cursor);
+  if (!feed || QuotedAttribute(*feed, "xmlns") != "http://www.w3.org/2005/Atom")
+    return {};
+  const auto feed_end = body.find("</feed>", cursor);
+  if (feed_end == body.npos) return {};
+  const auto entries = body.substr(0, feed_end);
+  while (tags.size() < kMaximumReleases && NextOpeningElement(entries, "entry", cursor)) {
+    const auto end = entries.find("</entry>", cursor);
+    if (end == entries.npos) return {};
+    const auto entry = entries.substr(cursor, end - cursor);
+    size_t link_cursor = 0;
+    while (const auto link = NextOpeningElement(entry, "link", link_cursor)) {
+      if (QuotedAttribute(*link, "rel") != "alternate") continue;
+      const auto href = QuotedAttribute(*link, "href");
+      if (!href) continue;
+      if (auto tag = ReleaseTagFromUrl(*href)) {
+        tags.push_back(std::move(*tag));
         break;
       }
-      cursor = end + std::string_view("</entry>").size();
     }
+    cursor = end + std::string_view("</entry>").size();
   }
-  if (releases.empty()) return std::nullopt;
-  auto selected = SelectRelease(current_version, releases.dump(), channel);
-  if (selected.error != CheckError::none) return std::nullopt;
-  return selected;
+  return tags;
 }
 
-bool MatchesAssetHref(std::string_view href, std::string_view expected) {
+bool MatchesGitHubPath(std::string_view href, std::string_view expected) {
   if (href.substr(0, kGitHubOrigin.size()) == kGitHubOrigin) href.remove_prefix(kGitHubOrigin.size());
   size_t position = 0;
   for (size_t i = 0; i < href.size(); ++i) {
@@ -372,62 +334,202 @@ bool MatchesAssetHref(std::string_view href, std::string_view expected) {
   return position == expected.size();
 }
 
-CheckResult AddPublicReleaseAssets(
-    std::string_view current_version, UpdateChannel channel, CheckResult selected,
-    const std::string& user_agent, std::chrono::steady_clock::time_point deadline,
-    const ConfigCenter::NetworkProxy& proxy) {
-  const auto platform = CurrentReleasePlatform();
-  std::string prefix;
-  std::string suffix;
-  std::string checksums;
-  if (platform.os == ReleasePlatform::Os::macos) {
-    prefix = "farlink-macos-" + (platform.arch.empty() ? std::string("arm64") : platform.arch) + "-";
-    suffix = ".dmg";
-    checksums = "SHA256SUMS.macos.txt";
-  } else if (platform.os == ReleasePlatform::Os::windows) {
-    prefix = "farlink-windows-" + (platform.arch.empty() ? std::string("x64") : platform.arch) + "-";
-    suffix = platform.portable ? "-portable.zip" : "-setup.exe";
-    checksums = "SHA256SUMS.windows.txt";
-  } else {
-    return selected;
-  }
-  const auto document = FetchReleaseDocument(
-      ReleaseDocumentKind::assets, user_agent, deadline, proxy, selected.tag);
-  if (document.result.error != CheckError::none) return selected;
+std::string ReleasesPath(int page) {
+  if (page == 1) return kReleasesWebPath;
+  return std::string(kReleasesWebPath) + "?page=" + std::to_string(page);
+}
 
-  // The asset list is only evidence that a known filename exists. Never use
-  // an HTML-provided URL as a download target or guess a missing asset.
+bool HasNextPage(std::string_view body, int page) {
+  const auto next = ReleasesPath(page + 1);
+  size_t cursor = 0;
+  while (const auto link = NextOpeningElement(body, "a", cursor)) {
+    if (QuotedAttribute(*link, "rel") != "next" &&
+        QuotedAttribute(*link, "class") != "next_page") continue;
+    const auto href = QuotedAttribute(*link, "href");
+    if (href && MatchesGitHubPath(*href, next)) return true;
+  }
+  return false;
+}
+
+bool HasReleaseBadge(std::string_view header, std::string_view badge) {
+  size_t cursor = 0;
+  while (NextOpeningElement(header, "span", cursor)) {
+    const auto label = header.substr(cursor, header.find('<', cursor) - cursor);
+    const auto first = label.find_first_not_of(" \t\r\n");
+    if (first == label.npos) continue;
+    const auto last = label.find_last_not_of(" \t\r\n");
+    if (label.substr(first, last - first + 1) == badge) return true;
+  }
+  return false;
+}
+
+// Only read a release's own header. Notes can link to other releases or
+// contain text that looks like GitHub's prerelease badge.
+bool ReadReleasePage(std::string_view body, UpdateChannel channel, Tags& tags) {
+  size_t cursor = 0;
+  bool recognized = false;
+  while (tags.size() < kMaximumReleases) {
+    const auto section = NextOpeningElement(body, "section", cursor);
+    if (!section) break;
+    auto id = QuotedAttribute(*section, "data-release-anchor");
+    if (!id) id = QuotedAttribute(*section, "id");
+    constexpr std::string_view prefix = "release-";
+    if (!id || !id->starts_with(prefix)) continue;
+    id->remove_prefix(prefix.size());
+    const auto end = body.find("</section>", cursor);
+    if (end == body.npos) return false;
+    auto header = body.substr(cursor, end - cursor);
+    cursor = end + std::string_view("</section>").size();
+    header = header.substr(0, header.find("markdown-body"));
+    size_t pos = 0;
+    while (const auto link = NextOpeningElement(header, "a", pos)) {
+      const auto href = QuotedAttribute(*link, "href");
+      if (!href) continue;
+      auto tag = ReleaseTagFromUrl(*href);
+      if (!tag || *tag != *id) continue;
+      recognized = true;
+      if (!HasReleaseBadge(header, "Draft") &&
+          detail::AcceptsRelease(channel, *tag, HasReleaseBadge(header, "Pre-release")))
+        tags.push_back(std::move(*tag));
+      break;
+    }
+  }
+  return recognized;
+}
+
+void ReadAssets(std::string_view body, const ReleasePlatform& platform,
+                CheckResult& selected) {
+  const auto expected = detail::ExpectedAssets(platform, selected.tag);
+  if (expected.kind == UpdateAssetKind::none) return;
+  // A link is only evidence that a known filename exists. Reconstruct the
+  // download URL from the trusted origin, validated tag and exact name.
   const std::array<std::string, 4> names{
-      checksums, "SHA256SUMS", prefix + selected.tag + suffix,
-      !selected.tag.empty() && selected.tag.front() == 'v' ? prefix + selected.tag.substr(1) + suffix : ""};
+      expected.checksums, "SHA256SUMS", expected.filename, expected.alternate};
   std::array<std::string, 4> paths;
   std::array<bool, 4> found{};
-  for (size_t i = 0; i < names.size(); ++i) {
-    if (!names[i].empty())
-      paths[i] = std::string(kReleaseDownloadPath) + selected.tag + "/" + names[i];
-  }
-  auto release = FallbackRelease(selected.tag);
+  for (size_t i = 0; i < names.size(); ++i)
+    paths[i] = std::string(kReleaseDownloadPath) + selected.tag + "/" + names[i];
   size_t cursor = 0;
-  while (const auto anchor = NextOpeningElement(document.body, "a", cursor)) {
+  while (const auto anchor = NextOpeningElement(body, "a", cursor)) {
     const auto href = QuotedAttribute(*anchor, "href");
     if (!href) continue;
     for (size_t i = 0; i < names.size(); ++i) {
-      if (names[i].empty() || found[i] || !MatchesAssetHref(*href, paths[i])) continue;
-      const auto url = std::string(kGitHubOrigin) + paths[i];
-      if (!IsTrustedDownloadUrl(url)) continue;
-      release["assets"].push_back({{"name", names[i]}, {"browser_download_url", url}});
-      found[i] = true;
+      if (!names[i].empty() && MatchesGitHubPath(*href, paths[i])) found[i] = true;
     }
   }
-  if (release["assets"].empty()) return selected;
-  auto releases = nlohmann::json::array();
-  releases.push_back(std::move(release));
-  auto result = SelectRelease(current_version, releases.dump(), channel);
-  if (result.error != CheckError::none) return selected;
-  return result;
+  if ((!found[0] && !found[1]) || (!found[2] && !found[3])) return;
+  const size_t sums = found[0] ? 0 : 1;
+  const size_t package = found[2] ? 2 : 3;
+  const auto url = std::string(kGitHubOrigin) + paths[package];
+  const auto checksums_url = std::string(kGitHubOrigin) + paths[sums];
+  if (!IsTrustedDownloadUrl(url) || !IsTrustedDownloadUrl(checksums_url)) return;
+  selected.asset = {expected.kind, names[package], url, 0};
+  selected.checksums_name = names[sums];
+  selected.checksums_url = checksums_url;
 }
 
 }  // namespace
+
+CheckResult detail::CheckGitHubReleases(
+    std::string_view current_version, UpdateChannel channel,
+    const ReleasePlatform& platform, Deadline deadline, const FetchDocument& fetch) {
+  using Kind = ReleaseDocumentKind;
+  if (!IsValidVersion(current_version)) {
+    CheckResult invalid;
+    invalid.error = CheckError::invalid_version;
+    return invalid;
+  }
+
+  const auto request = [&](Kind kind, const std::string& path, Deadline until) {
+    const auto now = Clock::now();
+    until = std::min(until, now + 2s);
+    if (until <= now) {
+      ReleaseDocument timeout;
+      timeout.result.error = CheckError::timeout;
+      return timeout;
+    }
+    auto doc = fetch(kind, path, until);
+    if (doc.result.error != CheckError::none) return doc;
+    const int status = doc.result.http_status;
+    if (kind == Kind::latest && IsRedirect(status)) return doc;
+    if (status != 200) doc.result = HttpError(status);
+    else if (kind == Kind::latest) doc.result.error = CheckError::invalid_response;
+    return doc;
+  };
+
+  // GitHub paginates by publication date, not SemVer. Rank across pages
+  // and reserve time for expanded_assets even on a slow connection.
+  Tags tags;
+  bool complete = false;
+  for (int page = 1; page <= kMaximumPages; ++page) {
+    const auto doc = request(Kind::releases, ReleasesPath(page), page == 1 ? deadline : deadline - 3s);
+    if (doc.result.error != CheckError::none || !ReadReleasePage(doc.body, channel, tags))
+      break;
+    if (!HasNextPage(doc.body, page)) {
+      complete = true;
+      break;
+    }
+  }
+
+  // A broken next page should not consume the budget for an update we
+  // already found. Atom lacks the GitHub prerelease flag, so only use it
+  // on beta. Stable can fall back to the validated /latest redirect.
+  const auto newer = [&](const std::string& tag) { return IsNewerVersion(tag, current_version); };
+  if (!complete && std::none_of(tags.begin(), tags.end(), newer)) {
+    if (channel == UpdateChannel::beta) {
+      const auto atom = request(Kind::atom, kAtomPath, deadline - 1s);
+      if (atom.result.error == CheckError::none) {
+        auto feed = AtomTags(atom.body);
+        complete = !feed.empty();
+        tags.insert(tags.end(), feed.begin(), feed.end());
+      }
+    }
+    if (!complete) {
+      const auto latest = request(Kind::latest, kLatestPath, deadline - 1s);
+      if (latest.result.error == CheckError::none) {
+        auto tag = ReleaseTagFromUrl(latest.location);
+        if (tag && AcceptsRelease(channel, *tag, false)) {
+          tags.push_back(std::move(*tag));
+          complete = channel == UpdateChannel::stable;
+        }
+      }
+    }
+  }
+
+  std::stable_sort(tags.begin(), tags.end(), IsNewerVersion);
+  tags.erase(std::unique(tags.begin(), tags.end()), tags.end());
+  CheckResult manual;
+  int attempts = 0;
+  for (const auto& tag : tags) {
+    if (!newer(tag) || attempts >= kMaximumAssetRequests) break;
+    CheckResult selected;
+    selected.tag = tag;
+    selected.release_url = std::string(kGitHubOrigin) + std::string(kReleasePagePath) + tag;
+    if (platform.os == ReleasePlatform::Os::linux_other) return selected;
+    if (manual.tag.empty()) manual = selected;
+    ++attempts;
+    const auto assets = request(Kind::assets, kExpandedAssetsPath + tag, deadline);
+    if (assets.result.error != CheckError::none) {
+      if (assets.result.error == CheckError::timeout || assets.result.error == CheckError::proxy ||
+          assets.result.error == CheckError::tls || assets.result.error == CheckError::rate_limited)
+        break;
+      continue;
+    }
+    ReadAssets(assets.body, platform, selected);
+    if (selected.HasVerifiedAsset()) return selected;
+  }
+  if (complete && manual.tag.empty()) return {};
+
+  // Only consult the API when the public pages were unavailable or failed
+  // to provide a usable package. Keep a valid manual link if the API fails.
+  auto api = request(Kind::api, kReleasesPath, deadline);
+  auto result = api.result.error == CheckError::none
+                    ? SelectRelease(current_version, api.body, channel, platform)
+                    : std::move(api.result);
+  if (!manual.tag.empty() && !result.HasVerifiedAsset() &&
+      !IsNewerVersion(result.tag, manual.tag)) return manual;
+  return result;
+}
 
 CheckResult CheckForUpdate(std::string_view current_version) {
   return CheckForUpdate(current_version, DefaultUpdateChannel(current_version));
@@ -439,35 +541,13 @@ CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel chann
 
 CheckResult CheckForUpdate(std::string_view current_version, UpdateChannel channel,
                            const ConfigCenter::NetworkProxy& proxy) {
-  const auto validation = SelectRelease(current_version, "[]", channel);
-  if (validation.error != CheckError::none) return validation;
-  const auto deadline = std::chrono::steady_clock::now() + kCheckDeadline;
-  const std::string user_agent = "Farlink/" + std::string(current_version);
-  auto api_result = [&] {
-    auto api = FetchReleaseDocument(ReleaseDocumentKind::api, user_agent, deadline, proxy);
-    if (api.result.error != CheckError::none) return std::move(api.result);
-    return SelectRelease(current_version, api.body, channel);
-  }();
-  if (api_result.error == CheckError::none) return api_result;
-
-  std::optional<CheckResult> no_update;
-  for (const auto kind : {ReleaseDocumentKind::atom, ReleaseDocumentKind::latest}) {
-    if (std::chrono::steady_clock::now() >= deadline) break;
-    const auto document = FetchReleaseDocument(kind, user_agent, deadline, proxy);
-    if (document.result.error != CheckError::none) continue;
-    auto selected = SelectPublicRelease(current_version, channel, kind, document);
-    if (!selected) continue;
-    if (selected->tag.empty()) {
-      no_update = std::move(selected);
-      continue;
-    }
-    return AddPublicReleaseAssets(current_version, channel, std::move(*selected),
-                                  user_agent, deadline, proxy);
-  }
-  // A failed public fallback must not hide API rate limits, TLS failures or
-  // the original HTTP status behind an unrelated feed/page parsing error.
-  if (no_update) return std::move(*no_update);
-  return api_result;
+  const auto deadline = Clock::now() + kCheckDeadline;
+  return detail::CheckGitHubReleases(
+      current_version, channel, CurrentReleasePlatform(), deadline,
+      [&](ReleaseDocumentKind kind, const std::string& path, Deadline until) {
+        return FetchReleaseDocument(kind, path, until,
+                                    "Farlink/" + std::string(current_version), proxy);
+      });
 }
 
 namespace {

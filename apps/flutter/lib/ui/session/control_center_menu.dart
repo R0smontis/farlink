@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -18,6 +19,7 @@ import '../../core/session_safety_capabilities.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/windows_fluent.dart';
 import '../widgets/macos_surface.dart';
 import '../dialogs/device_confirmation.dart';
 import '../dialogs/file_transfer_dialog.dart';
@@ -53,6 +55,11 @@ enum _SubGroup {
 }
 
 enum _MenuPanel { main, submenu, subSubmenu }
+
+const _choiceStyle = fluent.ButtonStyle(
+  textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 12)),
+  padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 4)),
+);
 
 const _menuMargin = 8.0;
 const _menuGap = 4.0;
@@ -530,6 +537,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final mobile = state.mobileViewer;
     final macMenu = _useMacMenuStyle(mobile);
+    final windowsMenu = !mobile && defaultTargetPlatform == TargetPlatform.windows;
     final support = macMenu && !_nativeUnavailable ? ref.watch(macControlMenuAvailable) : null;
     final native = support?.asData?.value == true;
     final platform = defaultTargetPlatform;
@@ -1727,7 +1735,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               runSpacing: gap,
               children: [
                 for (final (label, selected, action) in options)
-                  Semantics(
+                  if (windowsMenu)
+                    SizedBox(
+                      width: width,
+                      height: 28,
+                      child: Semantics(
+                        selected: selected,
+                        child: selected
+                            ? fluent.FilledButton(
+                                style: _choiceStyle, onPressed: action,
+                                child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis))
+                            : fluent.Button(
+                                style: _choiceStyle, onPressed: action,
+                                child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      ),
+                    )
+                  else Semantics(
                     selected: selected,
                     child: ShadButton.ghost(
                       width: width,
@@ -1807,7 +1830,14 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ],
           ),
           const SizedBox(height: 6),
-          ShadSlider(
+          if (windowsMenu)
+            fluent.Slider(
+              key: key,
+              value: value.clamp(min, max),
+              min: min, max: max,
+              onChanged: change,
+            )
+          else ShadSlider(
             key: key,
             initialValue: value.clamp(min, max),
             min: min,
@@ -1856,6 +1886,22 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               ),
             ),
           );
+          if (windowsMenu) {
+            // Keep the actual panel in the session's layout (including its
+            // HDR exclusion rectangle) rather than pushing an overlay route.
+            return WindowsFluent(
+              child: fluent.FlyoutContent(
+                key: panelKey,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(),
+                shape: RoundedRectangleBorder(
+                  borderRadius: panelRadius,
+                  side: BorderSide(color: tokens.border),
+                ),
+                child: content,
+              ),
+            );
+          }
           if (macMenu) {
             return MacGlassSurface(
               key: panelKey,
@@ -2174,11 +2220,64 @@ class _MenuActionRowState extends State<_MenuActionRow> {
   bool _hovered = false;
   bool _focusHighlighted = false;
 
+  Widget _windowsRow(FarlinkTokens tokens) {
+    final enabled = widget.action != null;
+    final color = !enabled ? tokens.textMuted
+        : widget.danger ? tokens.danger : tokens.textPrimary;
+    final secondary = enabled ? tokens.textSecondary : tokens.textMuted;
+    final glyph = widget.checked == true ? fluent.WindowsIcons.check_mark : widget.icon;
+    return MouseRegion(
+      onEnter: (_) => widget.onHover?.call(),
+      child: Semantics(
+        checked: widget.checked,
+        child: fluent.FlyoutListTile(
+          margin: EdgeInsets.zero,
+          selected: widget.selected,
+          showSelectedIndicator: false,
+          onPressed: widget.action,
+          icon: SizedBox.square(
+            dimension: 16,
+            child: glyph != null ? Icon(glyph, size: 15, color: color) : null,
+          ),
+          text: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 24),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(children: [
+                  Flexible(child: Text(widget.label, maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13, color: color))),
+                  if (widget.inlineTag != null) ...[
+                    const SizedBox(width: 5),
+                    Text(widget.inlineTag!, style: TextStyle(fontSize: 11.5, color: secondary)),
+                  ],
+                ]),
+                if (widget.subtitle?.isNotEmpty == true)
+                  Text(widget.subtitle!, style: TextStyle(fontSize: 11.5, height: 1.4, color: secondary)),
+              ],
+            ),
+          ),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            if (widget.shortcut != null)
+              Text(widget.shortcut!, style: TextStyle(fontSize: 11, color: secondary, height: 1.25)),
+            if (widget.submenu)
+              Icon(fluent.WindowsIcons.chevron_right, size: 10, color: secondary),
+          ]),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final enabled = widget.action != null;
+    if (!widget.mobile && defaultTargetPlatform == TargetPlatform.windows) {
+      return _windowsRow(tokens);
+    }
 
     final hoverBase = isDark ? const Color(0x18FFFFFF) : const Color(0x12000000);
     final Color bgColor;

@@ -705,6 +705,21 @@ class FarlinkNativeBridge {
     }
   }
 
+  static Future<bool?> fileTransferWindowAction(int viewId, String action) async {
+    if (defaultTargetPlatform != TargetPlatform.windows) return null;
+    try {
+      return await _channel.invokeMethod<bool>('fileTransferWindowAction', {
+        'viewId': viewId,
+        'action': action,
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      // The view may have closed while a window gesture was in progress.
+      return null;
+    }
+  }
+
   static Future<void> closeFileTransferWindow() async {
     if (!(Platform.isMacOS || Platform.isWindows)) return;
     try {

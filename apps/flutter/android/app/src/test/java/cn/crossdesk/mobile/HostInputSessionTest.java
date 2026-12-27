@@ -1,0 +1,133 @@
+package cn.crossdesk.mobile;
+
+import static cn.crossdesk.mobile.HostInputSession.*;
+import static cn.crossdesk.mobile.HostInputSession.Navigation.*;
+
+/** Run with Gradle or the standalone JVM harness with assertions enabled. */
+public final class HostInputSessionTest {
+    @org.junit.Test public void gesturePolicy() { main(new String[0]); }
+
+    public static void main(String[] args) {
+        if (!HostInputSessionTest.class.desiredAssertionStatus()) throw new AssertionError("Use -ea");
+        ticketAndWindow();
+        tapAndDrag();
+        cancellationAndRotation();
+        wheel();
+        navigation();
+    }
+
+    private static HostInputSession active() {
+        HostInputSession s = new HostInputSession(41, 100);
+        s.window(true, 101);
+        assert s.ready(1001, 2001, 0, 400);
+        return s;
+    }
+
+    private static void ticketAndWindow() {
+        HostInputSession s = new HostInputSession(41, 100);
+        assert s.owns(41) && !s.owns(0) && !s.owns(42);
+        assert !s.ready(1001, 2001, 0, 400);
+        s.window(true, 401);
+        assert !s.ready(1001, 2001, 0, 410);
+        assert s.ready(1001, 2001, 0, 700);
+        s.window(false, 701);
+        assert !s.ready(1001, 2001, 0, 10000);
+        assert ordinaryWindow("host", "example.app", "example.MainActivity");
+        for (String pkg : new String[] {null, "", "host", "android", "com.android.systemui",
+                "com.android.settings", "com.google.android.permissioncontroller",
+                "com.android.packageinstaller", "com.vendor.securitycenter"}) {
+            assert !ordinaryWindow("host", pkg, "example.MainActivity");
+        }
+        for (String cls : new String[] {null, "", "android.view.View", "AlertDialog",
+                "PopupWindow", "AuthOverlay", "MediaProjectionActivity", "GrantPermissionsActivity"}) {
+            assert !ordinaryWindow("host", "example.app", cls);
+        }
+    }
+
+    private static void tapAndDrag() {
+        HostInputSession s = active();
+        s.mouse(0, 0, 1, 0, false);
+        s.mouse(2, 0, 1, 0, false);
+        s.mouse(9, 1, 1, 0, false);
+        for (float bad : new float[] {-1, 1.01f, Float.NaN, Float.POSITIVE_INFINITY}) {
+            s.mouse(1, bad, 0, 0, false);
+            s.mouse(1, 0, bad, 0, false);
+        }
+        assert s.next() == null;
+        s.mouse(1, 0, 1, 0, false);
+        Step down = s.next();
+        assert down.keepDown && !down.continuation && down.x == 0 && down.y == 2000;
+        s.mouse(2, 0, 1, 0, false);
+        assert s.next() == null && s.complete(down);
+        Step up = s.next();
+        assert up.continuation && !up.keepDown && up.x == up.toX && up.y == up.toY;
+        assert s.complete(up) && s.next() == null;
+
+        s.mouse(1, .25f, .75f, 0, false);
+        assert s.complete(s.next());
+        assert s.next() == null && s.dragging(); // No synthetic moves during a long press.
+        s.mouse(0, .5f, .5f, 0, false);
+        Step drag = s.next();
+        assert drag.continuation && drag.keepDown && drag.x == 250 && drag.y == 1500;
+        s.mouse(0, .6f, .6f, 0, false);
+        s.mouse(0, .7f, .7f, 0, false);
+        s.mouse(2, .8f, .8f, 0, false);
+        assert s.next() == null && s.complete(drag);
+        Step last = s.next();
+        assert last.continuation && !last.keepDown && last.x == 500 && last.y == 1000;
+        assert last.toX == 800 && last.toY == 1600;
+    }
+
+    private static void cancellationAndRotation() {
+        HostInputSession s = active();
+        s.mouse(1, .5f, 1, 0, false);
+        Step previous = s.next();
+        s.mouse(0, 1, 0, 0, false);
+        Step stop = s.release();
+        assert stop.continuation && !stop.keepDown && stop.toX == 500 && stop.toY == 2000;
+        s.cancel();
+        assert !s.complete(previous) && s.next() == null && s.release() == null;
+        s.mouse(1, 0, 0, 0, false);
+        Step stale = s.next();
+        assert !s.ready(2001, 1001, 1, 500);
+        assert s.ready(2001, 1001, 1, 800);
+        s.mouse(1, 1, 1, 0, false);
+        Step current = s.next();
+        assert !s.complete(stale) && !active().complete(current);
+        assert current.x == 2000 && current.y == 1000;
+        s.window(false, 900);
+        assert !s.complete(current) && s.next() == null && s.release() == null;
+    }
+
+    private static void wheel() {
+        HostInputSession s = active();
+        s.mouse(7, .5f, 1, Float.NaN, false);
+        s.mouse(7, .5f, 1, Float.POSITIVE_INFINITY, false);
+        s.mouse(7, .5f, 1, 5, false);
+        assert s.next() == null;
+        s.mouse(7, .5f, 1, 115, false);
+        Step vertical = s.next();
+        assert !vertical.keepDown && !vertical.continuation && vertical.toX == vertical.x;
+        assert vertical.toY - vertical.y == 360 && vertical.toY < 2000;
+        s.mouse(8, 0, .25f, -120, false);
+        assert s.next() == null && s.complete(vertical);
+        Step horizontal = s.next();
+        assert horizontal.toY == horizontal.y && horizontal.x - horizontal.toX == 180;
+        assert horizontal.toX > 0 && s.complete(horizontal);
+        s.mouse(7, 1, 1, Float.MAX_VALUE, true);
+        Step bounded = s.next();
+        assert bounded.x < bounded.toX && bounded.toX < 1000;
+    }
+
+    private static void navigation() {
+        HostInputSession s = active();
+        assert s.mouse(3, .5f, .5f, 0, false) == BACK;
+        assert s.mouse(4, .5f, .5f, 0, false) == null;
+        assert s.mouse(5, .5f, .5f, 0, false) == RECENTS;
+        assert s.key(0x1b, true) == BACK && s.key(0x1b, true) == null;
+        assert s.key(0x1b, false) == null && s.key(0xa6, true) == BACK;
+        assert s.key(0x24, true) == HOME && s.key(0x5d, true) == RECENTS;
+        assert s.key(0x12, true) == null && s.key(9, true) == RECENTS;
+        assert s.key(0x41, true) == null && s.key(0x100, true) == null;
+    }
+}

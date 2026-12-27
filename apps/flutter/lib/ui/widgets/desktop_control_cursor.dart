@@ -23,10 +23,10 @@ class RemoteDesktopMouseRegion extends MouseRegion {
 
 class _RemoteRegion extends RenderMouseRegion {}
 
-/// Apply the Mac arrow to local controls, including popovers and third-party
+/// Apply the desktop arrow to local controls, including popovers and third-party
 /// controls that hard-code a pointing hand. Keep all original hover handlers.
-class MacControlCursor extends SingleChildRenderObjectWidget {
-  const MacControlCursor({super.key, required super.child});
+class DesktopControlCursor extends SingleChildRenderObjectWidget {
+  const DesktopControlCursor({super.key, required super.child});
 
   @override
   RenderObject createRenderObject(BuildContext context) => _ControlCursorBox();

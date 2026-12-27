@@ -1,4 +1,6 @@
-import 'package:flutter/services.dart' show TextInputAction;
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -30,7 +32,8 @@ class MobileUuKeyboardPanel extends StatefulWidget {
   State<MobileUuKeyboardPanel> createState() => _MobileUuKeyboardPanelState();
 }
 
-class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
+class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel>
+    with WidgetsBindingObserver {
   static const _panelBg = Color(0xF0151820);
   static const _tabBarBg = Color(0xFF232732);
   static const _keyBg = Color(0xFF2D323E);
@@ -40,7 +43,9 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
   late _KeyboardTab _tab = widget.android
       ? _KeyboardTab.ime
       : _KeyboardTab.fullKeyboard;
-  late bool _tabsOnly = widget.android;
+  bool get _androidIme => widget.android && _tab == _KeyboardTab.ime;
+  _RemoteImeClient? _client;
+  bool _imeVisible = false;
   bool _comboMode = false;
   int _pageIndex = 0;
   final Set<int> _activeModifiers = <int>{};
@@ -49,12 +54,84 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
   final FocusNode _imeFocus = FocusNode();
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.android) {
+      WidgetsBinding.instance.addObserver(this);
+      _imeFocus.requestFocus();
+    }
+  }
+
+  @override
   void dispose() {
+    if (widget.android) WidgetsBinding.instance.removeObserver(this);
+    _client?.close();
     _releaseAllModifiers();
     _pageController.dispose();
     _imeController.dispose();
     _imeFocus.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (_client == null) return;
+    final visible = View.of(context).viewInsets.bottom > 0;
+    // Android Back can hide the IME without detaching the text input client.
+    if (_imeVisible && !visible) _closePanel();
+    _imeVisible = visible;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) return;
+    if (_client != null) _closePanel();
+    if (_activeModifiers.isNotEmpty) setState(_releaseAllModifiers);
+  }
+
+  void _detachIme() {
+    _client?.close();
+    _client = null;
+    _imeFocus.unfocus();
+  }
+
+  void _closePanel() {
+    if (widget.android) _detachIme();
+    widget.onClose();
+  }
+
+  void _onImeFocus(bool focused) {
+    if (!_androidIme) return;
+    if (!focused) {
+      if (_client != null) _closePanel();
+      return;
+    }
+    _imeVisible = View.of(context).viewInsets.bottom > 0;
+    _client = _RemoteImeClient(
+      viewId: View.of(context).viewId,
+      sendText: (text) => widget.onSendText(text),
+      tapKey: _tapKey,
+      onClosed: _closePanel,
+    );
+  }
+
+  void _selectTab(_KeyboardTab tab) {
+    if (widget.android) {
+      if (tab == _tab) {
+        _client?.show();
+        return;
+      }
+      _releaseAllModifiers();
+      if (_androidIme) _detachIme();
+    }
+    setState(() => _tab = tab);
+    if (tab == _KeyboardTab.ime) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _tab == _KeyboardTab.ime) _imeFocus.requestFocus();
+      });
+    } else if (!widget.android) {
+      _imeFocus.unfocus();
+    }
   }
 
   void _releaseAllModifiers() {
@@ -110,7 +187,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final bottomInset = mq.viewInsets.bottom;
-    final panelHeight = _tabsOnly
+    final panelHeight = _androidIme
         ? 41.0 + mq.padding.bottom
         : _tab == _KeyboardTab.ime
         ? 112.0
@@ -126,7 +203,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
             ? panelHeight.clamp(
                 0.0,
                 (mq.size.height - bottomInset - mq.padding.top).clamp(
-                  40.0,
+                  41.0,
                   double.infinity,
                 ),
               )
@@ -140,8 +217,16 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
           bottom: bottomInset == 0,
           child: Column(
             children: [
-              _buildTabBar(),
-              if (!_tabsOnly)
+              if (_androidIme)
+                Focus(
+                  focusNode: _imeFocus,
+                  onFocusChange: _onImeFocus,
+                  onKeyEvent: (_, event) =>
+                      _client?.handleKey(event) ?? KeyEventResult.ignored,
+                  child: _buildTabBar(),
+                )
+              else ...[
+                _buildTabBar(),
                 Expanded(
                   child: switch (_tab) {
                     _KeyboardTab.ime => _buildImeBar(),
@@ -149,6 +234,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
                     _KeyboardTab.fullKeyboard => _buildComputerKeyboard(),
                   },
                 ),
+              ],
             ],
           ),
         ),
@@ -162,19 +248,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
       return Expanded(
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: () {
-            setState(() {
-              _tabsOnly = false;
-              _tab = tab;
-            });
-            if (tab == _KeyboardTab.ime) {
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (mounted) _imeFocus.requestFocus();
-              });
-            } else {
-              _imeFocus.unfocus();
-            }
-          },
+          onTap: () => _selectTab(tab),
           child: widget.android
               ? Center(
                   child: Container(
@@ -244,7 +318,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
           tabItem(_KeyboardTab.fullKeyboard, '电脑键盘'),
           GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: widget.onClose,
+            onTap: _closePanel,
             child: Container(
               width: 26,
               height: 26,
@@ -419,7 +493,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
             ('Win', 0x5B),
           ];
 
-    return Column(
+    final keyboard = Column(
       children: [
         // Top modifier & combo-mode bar
         Padding(
@@ -522,6 +596,16 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
           ),
         ),
       ],
+    );
+    if (!widget.android) return keyboard;
+    // During IME dismissal a landscape screen can briefly have room for
+    // only the tabs. Keep all rows accessible without expanding the panel.
+    return LayoutBuilder(
+      builder: (context, bounds) => bounds.maxHeight >= 155
+          ? keyboard
+          : SingleChildScrollView(
+              child: SizedBox(height: 155, child: keyboard),
+            ),
     );
   }
 
@@ -654,6 +738,185 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel> {
       ],
     );
   }
+}
+
+/// Connects the system IME directly to the remote caret. There is no local
+/// editable, selection toolbar, or second submission step.
+class _RemoteImeClient with TextInputClient {
+  _RemoteImeClient({
+    required int viewId,
+    required this.sendText,
+    required this.tapKey,
+    required this.onClosed,
+  }) {
+    _connection = TextInput.attach(
+      this,
+      TextInputConfiguration(
+        viewId: viewId,
+        inputType: TextInputType.multiline,
+        inputAction: TextInputAction.newline,
+        autocorrect: false,
+        enableIMEPersonalizedLearning: false,
+      ),
+    );
+    _connection.setEditingState(_empty);
+    show();
+  }
+
+  final ValueChanged<String> sendText;
+  final ValueChanged<int> tapKey;
+  final VoidCallback onClosed;
+  late final TextInputConnection _connection;
+
+  // deleteSurroundingText on an empty Android editable produces no update.
+  // Keep one removable character before the local context for that case.
+  static const _anchor = '\u200b';
+  static const _empty = TextEditingValue(
+    text: _anchor,
+    selection: TextSelection.collapsed(offset: 1),
+  );
+  TextEditingValue _value = _empty;
+  String _committed = '';
+  Timer? _trimContext;
+
+  @override
+  TextEditingValue get currentTextEditingValue => _value;
+
+  @override
+  AutofillScope? get currentAutofillScope => null;
+
+  void show() {
+    if (_connection.attached) _connection.show();
+  }
+
+  void close() {
+    _trimContext?.cancel();
+    _connection.close();
+    _value = _empty;
+    _committed = '';
+  }
+
+  @override
+  void connectionClosed() {
+    _connection.connectionClosedReceived();
+    onClosed();
+  }
+
+  void _resetContext() {
+    _trimContext?.cancel();
+    if (!_connection.attached) return;
+    _committed = '';
+    _value = _empty;
+    _connection.setEditingState(_value);
+  }
+
+  bool get _composing =>
+      _value.isComposingRangeValid && !_value.composing.isCollapsed;
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    if (!_connection.attached || value == _value) return;
+    _trimContext?.cancel();
+    final deletedAnchor = value.text.isEmpty && _value.text == _anchor;
+    _value = value;
+    final prefix = _composing
+        ? value.text.substring(0, value.composing.start)
+        : value.text;
+    final next = prefix.startsWith(_anchor) ? prefix.substring(1) : prefix;
+    // A candidate can commit a prefix while the remaining pinyin is still
+    // composing. Recomposition of an old word must not erase it prematurely.
+    if (_composing && !next.startsWith(_committed)) return;
+    if (deletedAnchor) tapKey(0x08);
+    if (next != _committed) {
+      _replaceSuffix(next);
+      _committed = next;
+    }
+    if (value.text.isEmpty) {
+      _resetContext();
+    } else if (!_composing && next.length > 512) {
+      // Trim only when idle. An immediate reset can replay a long paste
+      // if another snapshot of the same edit is already in flight.
+      _trimContext = Timer(const Duration(milliseconds: 300), _resetContext);
+    }
+  }
+
+  void _replaceSuffix(String next) {
+    var offset = _committed.length;
+    if (!next.startsWith(_committed)) {
+      final before = _committed.characters.iterator;
+      final after = next.characters.iterator;
+      offset = 0;
+      while (before.moveNext() &&
+          after.moveNext() &&
+          before.current == after.current) {
+        offset += before.current.length;
+      }
+      for (final _ in _committed.substring(offset).characters) {
+        tapKey(0x08);
+      }
+    }
+    final added = next.substring(offset);
+    var start = 0;
+    for (final match in RegExp(r'\r\n|[\r\n\t\x08]').allMatches(added)) {
+      _sendChunked(added.substring(start, match.start));
+      tapKey(switch (match[0]) {
+        '\t' => 0x09,
+        '\b' => 0x08,
+        _ => 0x0D,
+      });
+      start = match.end;
+    }
+    _sendChunked(added.substring(start));
+  }
+
+  void _sendChunked(String text) {
+    // NativeSession.textEdit accepts at most 16 KiB of UTF-8 per command.
+    var start = 0;
+    while (start < text.length) {
+      var end = (start + 4096).clamp(0, text.length);
+      if (end < text.length && (text.codeUnitAt(end) & 0xfc00) == 0xdc00) end--;
+      sendText(text.substring(start, end));
+      start = end;
+    }
+  }
+
+  // Some Android keyboards send key events instead of editing the buffer.
+  // Consume both edges so a handled key cannot also reach the viewport.
+  KeyEventResult handleKey(KeyEvent event) {
+    final code = switch (event.logicalKey) {
+      LogicalKeyboardKey.backspace => 0x08,
+      LogicalKeyboardKey.delete => 0x2E,
+      LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter => 0x0D,
+      LogicalKeyboardKey.space => 0x20,
+      LogicalKeyboardKey.tab => 0x09,
+      _ => null,
+    };
+    if (code == null) return KeyEventResult.ignored;
+    if (event is! KeyUpEvent &&
+        !event.synthesized &&
+        !_composing &&
+        _connection.attached) {
+      tapKey(code);
+      _resetContext();
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  void performAction(TextInputAction action) {
+    if (!_connection.attached || _composing) return;
+    tapKey(0x0D);
+    _resetContext();
+  }
+
+  @override
+  void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  @override
+  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+
+  @override
+  void showAutocorrectionPromptRect(int start, int end) {}
 }
 
 class _KeyCap extends StatelessWidget {
