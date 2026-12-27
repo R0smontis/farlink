@@ -336,7 +336,9 @@ Enter its ID or direct IP address under **Remote assistance**. Open **Actions** 
 
 Open **Actions** to check the network status or change the stream quality and frame rate. On supported computer hosts you can also switch displays, transfer files, send clipboard text and toggle the privacy screen.
 
-Tap **Keyboard** to open Android’s input method. Committed text goes directly to the remote device. Unicode requires host support. Switch to shortcuts or a desktop keyboard along the bottom. In touch mode, pan the picture to reach the edges behind a keyboard panel.
+Tap **Keyboard** to open Android’s input method. Committed text goes directly to the remote device. Unicode requires host support. Switch to shortcuts or a desktop keyboard along the bottom.
+
+Opening or closing the toolbar, Actions panel or keyboard preserves the picture's position and zoom. In touch mode, drag with one finger to reveal covered areas, even at 100% zoom. Press and hold before dragging to move a remote window. Tap **Reset** to recenter the picture.
 
 <a id="harmonyos"></a>
 

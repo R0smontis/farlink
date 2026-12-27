@@ -1410,6 +1410,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         @Override public void ended(String reason) {
             if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false, reason);
         }
+        @Override public void hostDisconnected() {
+            if (current()) finish("closed", "host_disconnect", false);
+        }
         @Override public void passwordRejected(String reason) {
             if (!current()) return;
             credentials.execute(() -> secrets.remove(credentialScope));
@@ -2197,6 +2200,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
             java.util.HashMap<String, Object> payload = new java.util.HashMap<>();
             payload.put("status", status);
+            if ("host_disconnect".equals(code)) payload.put("host_disconnected", true);
             payload.put("credentialRejected", rejected);
             if (!detail.isEmpty()) payload.put("error", detail);
             event(payload);

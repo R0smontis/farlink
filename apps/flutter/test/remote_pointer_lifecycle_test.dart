@@ -115,6 +115,9 @@ void main() {
         await mobile.mount();
         await mobile.connect('first-peer');
         await tester.pumpAndSettle();
+        // Exercise immediate remote drags once the transient rail has hidden.
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
         final first = mobile.attempt;
         final center = mobile.center;
         final oldTouch = TestPointer(41, PointerDeviceKind.touch);
@@ -204,7 +207,8 @@ void main() {
     final oldTouch = TestPointer(51, PointerDeviceKind.touch);
     final fresh = TestPointer(52, PointerDeviceKind.touch);
     await mobile.send(oldTouch.down(mobile.center));
-    await tester.pump(const Duration(milliseconds: 60));
+    // With the rail covering the right edge, press and hold for a remote drag.
+    await tester.pump(const Duration(milliseconds: 320));
 
     await mobile.watchOnly(true);
     await mobile.send(oldTouch.move(mobile.center + const Offset(3, 0)));
@@ -214,6 +218,7 @@ void main() {
     await mobile.send(oldTouch.move(mobile.center + const Offset(8, 0)));
     await mobile.send(fresh.down(mobile.center));
     await mobile.send(oldTouch.cancel());
+    await tester.pump(const Duration(milliseconds: 320));
     await mobile.send(fresh.move(mobile.center + const Offset(9, 0)));
     await mobile.send(fresh.up());
 

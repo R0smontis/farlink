@@ -27,6 +27,7 @@ import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'mcp_access.dart';
 import 'mobile_control_overlay.dart';
+import 'mobile_uu_keyboard.dart';
 import 'remote_key_code.dart';
 import 'session_network_panel.dart';
 import 'session_privacy_presentation.dart';
@@ -60,6 +61,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _androidOcclusion = ValueNotifier<EdgeInsets>(EdgeInsets.zero);
   // Normalized picture position under the viewport center, independent of size.
   Offset _androidFocus = const Offset(.5, .5);
+  Size? _androidPanBasis;
   bool _mobileTrackpadMode = false;
   bool _mobileVirtualMouseVisible = false;
   Offset _mobileVirtualCursor = const Offset(0.5, 0.5);
@@ -1086,6 +1088,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _mobileZoomScale = 1.0;
       _mobilePanOffset = Offset.zero;
       _androidFocus = const Offset(.5, .5);
+      _androidPanBasis = null;
     });
     _setZoom(1.0);
   }
@@ -1454,6 +1457,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       final current = ref.read(farlinkControllerProvider).activeSession;
       if (current == null ||
           current.remoteId != session.remoteId ||
+          current.hostDisconnected ||
+          current.status == 'closed' ||
           current.isConnected ||
           current.status == 'connecting') {
         return;
@@ -1554,6 +1559,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   remoteId: s.remoteId,
                   displayName: s.displayName,
                   status: s.status,
+                  hostDisconnected: s.hostDisconnected,
                   connectionPhase: s.connectionPhase,
                   connectionDetail: s.connectionDetail,
                   connectionMode: s.connectionMode,
@@ -1692,7 +1698,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _sessionEverConnected = true;
       _autoReconnectAttempts = 0;
       _cancelAutoReconnect();
-    } else if (session.status == 'closed') {
+    } else if (session.hostDisconnected || session.status == 'closed') {
       _cancelAutoReconnect();
     } else if (session.status == 'disconnected' || session.status == 'failed') {
       final activeFull = ref.read(farlinkControllerProvider).activeSession;
@@ -1845,7 +1851,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           ? _AndroidPicture(
               viewport: constraints.biggest,
               source: Size(session.width.toDouble(), session.height.toDouble()),
-              padding: MediaQuery.paddingOf(context),
+              padding: MediaQuery.viewPaddingOf(context).copyWith(
+                top: MediaQuery.paddingOf(context).top,
+              ),
+              panBasis: _androidPanBasis,
               ime: MediaQuery.viewInsetsOf(context).bottom,
               controls: _androidOcclusion.value,
               scale: _mobileZoomScale,
@@ -1866,6 +1875,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 mobileHdr: session.mobileHdr,
                 desktopFrame: frame ?? (mac && session.hdrInput ? desktopHdr : null),
                 status: session.status,
+                hostDisconnected: session.hostDisconnected,
                 connectionPhase: session.connectionPhase,
                 connectionDetail: session.connectionDetail,
                 connectionMode: session.connectionMode,
@@ -1895,6 +1905,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       _mobilePanOffset = pan;
                     } else {
                       _androidFocus = android.focusFor(pan, scale);
+                      _androidPanBasis = android.fitted;
                     }
                   });
                 },
@@ -2037,7 +2048,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             ),
 
           // Mobile landscape immersive overlay (right-side toolbar + drawer + HUD)
-          if (state.mobileViewer)
+          if (state.mobileViewer && !session.hostDisconnected)
             MobileRemoteControlOverlay(
               key: _mobileControls,
               pictureRect: texture != null && session.isConnected &&
@@ -2045,6 +2056,18 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   ? android?.picture
                   : null,
               availableRect: android?.available,
+              picturePanned: android?.panned ?? false,
+              onDrawerPan: android == null || !session.isConnected
+                  ? null
+                  : (delta) {
+                      // Drag events can arrive more often than frames.
+                      final origin = android.originFor(_androidFocus);
+                      final pan = android.clampPan(origin + delta, _mobileZoomScale);
+                      setState(() {
+                        _androidFocus = android.focusFor(pan, _mobileZoomScale);
+                        _androidPanBasis = android.fitted;
+                      });
+                    },
               onOcclusionChanged: androidControl
                   ? (insets) {
                       if (mounted) _androidOcclusion.value = insets;
@@ -2218,7 +2241,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             SessionNetworkHudOverlay(
               cardKey: panels?.hud,
               viewport: constraints.biggest,
-              visible: state.showStatsOverlay && !state.smallWindowMode,
+              visible: state.showStatsOverlay && !state.smallWindowMode &&
+                  !session.hostDisconnected,
               duration: _elapsed,
               onClose: ctrl.toggleStatsOverlay,
             ),
@@ -2585,6 +2609,7 @@ class _VideoViewport extends StatelessWidget {
     required this.mobileHdr,
     required this.desktopFrame,
     required this.status,
+    required this.hostDisconnected,
     this.connectionPhase = '',
     this.connectionDetail = '',
     this.connectionMode = 'auto',
@@ -2632,6 +2657,7 @@ class _VideoViewport extends StatelessWidget {
   final bool mobileHdr;
   final Widget? desktopFrame;
   final String status;
+  final bool hostDisconnected;
   final String connectionPhase;
   final String connectionDetail;
   final String connectionMode;
@@ -2684,21 +2710,26 @@ class _VideoViewport extends StatelessWidget {
         status == 'failed' ||
         status == 'disconnected' ||
         status == 'closed') {
+      final endedByHost = hostDisconnected && !credentialRejected;
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(
-                LucideIcons.wifiOff,
+              Icon(
+                endedByHost ? LucideIcons.monitorOff : LucideIcons.wifiOff,
                 size: 28,
-                color: Color(0xFFEF4444),
+                color: endedByHost
+                    ? const Color(0xFF94A3B8)
+                    : const Color(0xFFEF4444),
               ),
               const SizedBox(height: 10),
               Text(
                 credentialRejected
                     ? '身份验证失败'
+                    : endedByHost
+                    ? '对方已结束本次远程会话'
                     : smallWindowMode
                     ? '画面已断开'
                     : '与 $displayName 的连接已中断',
@@ -2708,7 +2739,7 @@ class _VideoViewport extends StatelessWidget {
                   color: Color(0xFFF3F4F6),
                 ),
               ),
-              if (trustRejectMessage case final reason?) ...[
+              if (trustRejectMessage case final reason? when !endedByHost) ...[
                 const SizedBox(height: 6),
                 Text(
                   reason,
@@ -2723,12 +2754,14 @@ class _VideoViewport extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  ShadButton(
-                    size: ShadButtonSize.sm,
-                    onPressed: onReconnect,
-                    child: const Text('重新连接'),
-                  ),
-                  const SizedBox(width: 8),
+                  if (!endedByHost) ...[
+                    ShadButton(
+                      size: ShadButtonSize.sm,
+                      onPressed: onReconnect,
+                      child: const Text('重新连接'),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
                   ShadButton.outline(
                     size: ShadButtonSize.sm,
                     onPressed: onDisconnect,
@@ -2894,42 +2927,56 @@ class _AndroidPicture {
     required Size viewport,
     required Size source,
     required EdgeInsets padding,
+    required Size? panBasis,
     required double ime,
     required EdgeInsets controls,
-    required double scale,
+    required this.scale,
     required Offset focus,
   }) {
-    final width = math.max(0.0, viewport.width - controls.right);
+    // Fit only to the permanent viewport. Transient UI updates the gesture
+    // limits below, never the texture transform or its coordinate system.
     final top = math.min(viewport.height, padding.top);
-    final inset = math.max(padding.bottom, ime + controls.bottom);
-    final bottom = math.max(top, viewport.height - inset);
-    // Keep the pinch anchor stable as the reset button appears and disappears.
-    _center = Offset(width / 2, (top + bottom) / 2);
-    available = Rect.fromLTRB(
-      0, math.min(top + controls.top, bottom), width, bottom,
+    final frame = Rect.fromLTRB(
+      0, top, viewport.width, math.max(top, viewport.height - padding.bottom),
     );
-    // Opening the IME or switching quick-key tabs should reveal more pan
-    // range, without shrinking the desktop to the remaining strip of screen.
-    panAtFit = ime > 0 || controls.bottom > 0;
-    final fitArea = Size(
-      width > 0 ? width : viewport.width,
-      math.max(0.0, viewport.height - top - padding.bottom),
-    );
-    fitted = applyBoxFit(BoxFit.contain, source, fitArea).destination;
+    _center = frame.center;
+    fitted = applyBoxFit(BoxFit.contain, source, frame.size).destination;
     final size = fitted * scale;
-    final center = scale == 1 && !panAtFit ? const Offset(.5, .5) : focus;
-    final origin = _center - Offset(size.width * center.dx, size.height * center.dy);
-    picture = clampPan(origin, scale) & size;
+    final origin = originFor(focus);
+    // Refit after rotation or a change of source aspect ratio only.
+    picture = (panBasis != null && panBasis != fitted
+        ? _limit(origin, frame, size)
+        : origin) & size;
+    final bottom = math.max(top, math.min(frame.bottom,
+        viewport.height - ime - controls.bottom));
+    available = Rect.fromLTRB(
+      0,
+      math.min(top + controls.top, bottom),
+      math.max(0.0, viewport.width - controls.right),
+      bottom,
+    );
+    // A floating IME reports no inset. Its position is unknown, so let the
+    // user move a covered field out from under it in either direction.
+    _floatingIme = ime == 0 && controls.bottom > 0 &&
+        controls.bottom <= MobileUuKeyboardPanel.imeBarHeight + padding.bottom;
+    panAtFit = panned || _floatingIme || ime > 0 || controls.bottom > 0 ||
+        picture.right > available.right + .01;
   }
 
+  final double scale;
   late final Offset _center;
   late final Rect available;
   late final Size fitted;
   late final Rect picture;
   late final bool panAtFit;
+  late final bool _floatingIme;
+  bool get panned => (picture.center - _center).distanceSquared > .01;
+
+  Offset originFor(Offset focus) => _center -
+      Offset(fitted.width * scale * focus.dx, fitted.height * scale * focus.dy);
 
   Offset focusFor(Offset origin, double scale) {
-    if (fitted.isEmpty || (scale == 1 && !panAtFit)) return const Offset(.5, .5);
+    if (fitted.isEmpty) return const Offset(.5, .5);
     final delta = _center - origin;
     return Offset(
       delta.dx / (fitted.width * scale),
@@ -2937,17 +2984,34 @@ class _AndroidPicture {
     );
   }
 
-  // On each axis either edge can be brought flush with the clear area. A
-  // smaller picture stays inside it, a larger one covers it without gaps.
-  Offset clampPan(Offset origin, double scale) {
-    double limit(double value, double start, double end) =>
-        value.clamp(math.min(start, end), math.max(start, end));
-    final size = fitted * scale;
+  Offset _limit(Offset origin, Rect area, Size size, {Offset? keep, bool floating = false}) {
+    double limit(double value, double start, double end, double extent, double? prior) {
+      var low = math.min(start, end - extent);
+      var high = math.max(start, end - extent);
+      if (floating) {
+        final margin = math.min(extent, end - start) / 2;
+        low -= margin;
+        high += margin;
+      }
+      // If a control closed while panned, allow a gradual drag back instead
+      // of jumping to the new limit on the next pixel of movement.
+      if (prior != null) {
+        low = math.min(low, prior);
+        high = math.max(high, prior);
+      }
+      return value.clamp(low, high);
+    }
     return Offset(
-      limit(origin.dx, available.left, available.right - size.width),
-      limit(origin.dy, available.top, available.bottom - size.height),
+      limit(origin.dx, area.left, area.right, size.width, keep?.dx),
+      limit(origin.dy, area.top, area.bottom, size.height, keep?.dy),
     );
   }
+
+  Offset clampPan(Offset origin, double nextScale) => _limit(
+    origin, available, fitted * nextScale,
+    keep: nextScale == scale ? picture.topLeft : null,
+    floating: _floatingIme,
+  );
 }
 
 enum _MobileTwoFingerGesture { undecided, scrollWheel, pinchZoom }
@@ -3269,10 +3333,11 @@ class _MobileZoomPointerViewportState
   void _onPointerDown(PointerDownEvent event) {
     final pos = _resolveLocalPosition(event);
     if (pos == null || !_available(pos)) return;
+    final outsidePicture = !_pictureRect.contains(pos);
     if (event.kind == PointerDeviceKind.touch) {
-      if (_touchPoints.isEmpty &&
-          !widget.trackpadMode &&
-          !_pictureRect.contains(pos)) {
+      if (_touchPoints.isEmpty && !widget.trackpadMode && outsidePicture &&
+          (widget.android == null ||
+              (widget.zoomScale == 1 && !widget.android!.panAtFit))) {
         return;
       }
       if (_touchPoints.isEmpty) {
@@ -3335,6 +3400,12 @@ class _MobileZoomPointerViewportState
     if (_primaryIsTouch && widget.trackpadMode) return;
     if (_panGesture) {
       _cancelZoomedLongPress();
+      // A small or previously panned picture can be completely behind the
+      // keyboard. Empty space can pan it back but never inject an edge tap.
+      if (outsidePicture) {
+        _singleFingerPanning = true;
+        return;
+      }
       final holdPointer = event.pointer;
       final holdPos = pos;
       _zoomedLongPressTimer = Timer(_kZoomedLongPressDelay, () {

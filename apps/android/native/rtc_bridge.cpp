@@ -262,6 +262,10 @@ void Data(const char* data, size_t size, const char* id, size_t id_size,
   }
   if (name == kControlStream) {
     const auto message = json::parse(data, data + size, nullptr, false);
+    if (message.is_object() && message.value("type", json{}) == "host_disconnect") {
+      ctx->owner->Event(2, {{"status", MiniRtcConnectionClosed}, {"reason", "RemoteClosed"}});
+      return;
+    }
     if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview") {
       ctx->owner->Event(4, data, size);
       return;
@@ -876,6 +880,13 @@ extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nPassword)(
     JNIEnv* env, jclass, jlong host) {
   const auto password = reinterpret_cast<AndroidHost*>(host)->Password();
   return env->NewStringUTF(password.c_str());
+}
+extern "C" JNIEXPORT jboolean JNICALL HOST_METHOD(nAnnounceStop)(
+    JNIEnv*, jclass, jlong host, jlong handle) {
+  try {
+    auto* s = From(handle);
+    return reinterpret_cast<AndroidHost*>(host)->AnnounceStop(s ? s->identity : nullptr);
+  } catch (...) { return false; }
 }
 extern "C" JNIEXPORT void JNICALL HOST_METHOD(nStop)(
     JNIEnv*, jclass, jlong host, jlong handle) {

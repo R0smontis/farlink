@@ -124,8 +124,8 @@ void main() {
 
         await mobile.session({'width': 1280, 'height': 720});
         final portrait = mobile.picture();
-        // The expanded Android rail reserves its own width until it collapses.
-        final width = platform == 'android' ? 480.0 - 72 : 480.0;
+        // The Android rail covers the edge without resizing the desktop.
+        const width = 480.0;
         expect(portrait.width, width);
         expect(portrait.height, width * 9 / 16);
         expect(portrait.top, greaterThan(120));
@@ -139,7 +139,10 @@ void main() {
         final start = mobile.picture();
         final touch = TestPointer(40, PointerDeviceKind.touch);
         await mobile.send(touch.down(_point(start, .25, .4)));
-        await tester.pump(const Duration(milliseconds: 60));
+        // On Android the rail covers the picture, so a short swipe pans it.
+        // Start an actual remote drag before rotating.
+        final hold = Duration(milliseconds: platform == 'android' ? 320 : 60);
+        await tester.pump(hold);
         mobile.expectInput(0, 1, .25, .4);
 
         // Hold through a valid metrics/layout change. Flutter still routes this
@@ -193,7 +196,7 @@ void main() {
         final beforeShift = mobile.picture();
         final captured = TestPointer(42, PointerDeviceKind.touch);
         await mobile.send(captured.down(_point(beforeShift, .45, .4)));
-        await tester.pump(const Duration(milliseconds: 60));
+        await tester.pump(hold);
         mobile.expectInput(6, 1, .45, .4);
         await mobile.resize(
           const Size(820, 480),

@@ -129,7 +129,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                         () -> { if (ticket == current) stop("被控连接不可用，请检查网络后重试"); });
                 main.postDelayed(timeout, 10 * 60_000);
                 break;
-            case "stop": stop(""); break;
+            case "stop": stop("", true); break;
             case "credential":
                 if (local() && phase.equals("waiting") && call.argument("lan") instanceof Boolean isLan) {
                     HostTransport owner = live;
@@ -184,7 +184,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         if (event.has("lan") || event.has("peer") || event.has("control")) changed();
         JSONArray inputs = event.optJSONArray("input");
         if (!control || inputs == null || !phase.equals("controlling")) return;
-        if (!unlocked()) { stop(""); return; }
+        if (!unlocked()) { stop("", true); return; }
         if (!HostInputService.available()) {
             control = false;
             live.setControl(false);
@@ -272,17 +272,22 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
             }
             @Override public void onStopped(long target, String reason) {
                 if (ticket != target || live != owner) return;
-                stop(switch (reason) {
-                    case "notification_stop", "stopped", "screen_locked", "projection_stopped" -> "";
-                    case "notifications_disabled" -> "请允许 Farlink 显示共享屏幕通知";
-                    default -> "屏幕共享已停止，请确认共享整个屏幕后重试";
-                });
+                switch (reason) {
+                    case "notification_stop", "stopped", "screen_locked", "projection_stopped" ->
+                            stop("", true);
+                    case "notifications_disabled" -> stop("请允许 Farlink 显示共享屏幕通知");
+                    default -> stop("屏幕共享已停止，请确认共享整个屏幕后重试");
+                }
             }
         });
         return true;
     }
 
     void stop(String reason) {
+        stop(reason, false);
+    }
+
+    private void stop(String reason, boolean localStop) {
         if (!active()) return;
         main.removeCallbacks(timeout);
         long previous = ticket;
@@ -293,7 +298,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         peer = lan = "";
         error = reason;
         HostInputService.end(previous);
-        live.close();
+        live.close(localStop);
         live = null;
         HostProjectionService.stop(previous);
         if (prompt != null) {

@@ -123,12 +123,17 @@ public final class HostInputService extends AccessibilityService {
         if (session == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 || event.getEventTime() < session.startedAt) return;
         // Only transient metadata. Never request window trees, text or event sources.
+        // Only a pure disappearance is non-authoritative. Mixed changes
+        // (in particular an appearing pane) still need all safety checks.
+        boolean disappeared = Build.VERSION.SDK_INT >= 28 && event.getContentChangeTypes()
+                == AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED;
         boolean safe = event.isFullScreen()
                 && (Build.VERSION.SDK_INT < 33 || event.getDisplayId() == Display.DEFAULT_DISPLAY)
                 && unlocked() && HostInputSession.ordinaryWindow(getPackageName(),
                         event.getPackageName(), event.getClassName());
-        forgetStroke();
-        session.window(safe, SystemClock.uptimeMillis());
+        if (session.windowEvent(event.getEventTime(), disappeared, safe, SystemClock.uptimeMillis())) {
+            forgetStroke();
+        }
     }
 
     private boolean unlocked() {

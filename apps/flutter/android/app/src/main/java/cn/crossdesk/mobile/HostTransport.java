@@ -83,12 +83,24 @@ final class HostTransport implements AutoCloseable {
     }
 
     @Override public void close() {
+        close(false);
+    }
+
+    void close(boolean localStop) {
         if (closed) return;
         closed = true;
+        control = false;
         NativeSession.RTC.execute(() -> {
             long previous;
             synchronized (this) { previous = handle; handle = 0; }
-            if (previous != 0) nStop(previous, identity());
+            if (previous == 0) return;
+            // Input and capture are already detached. Let the reliable stream
+            // drain before tearing down ICE; never sleep on the shared RTC queue.
+            if (localStop && nAnnounceStop(previous, identity())) {
+                NativeSession.RTC.schedule(() -> nStop(previous, identity()), 180, TimeUnit.MILLISECONDS);
+            } else {
+                nStop(previous, identity());
+            }
         });
     }
 
@@ -96,5 +108,6 @@ final class HostTransport implements AutoCloseable {
     private static native String nTick(long host, long identity, boolean control);
     private static native String nPassword(long host);
     private static native boolean nFrame(long host, ByteBuffer rgba, int w, int h, int stride);
+    private static native boolean nAnnounceStop(long host, long identity);
     private static native void nStop(long host, long identity);
 }

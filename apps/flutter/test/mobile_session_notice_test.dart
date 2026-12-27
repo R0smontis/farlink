@@ -100,6 +100,23 @@ class _FakeMobile {
 }
 
 void main() {
+  testWidgets('Android host end is a normal close without a retry', (tester) async {
+    final mobile = await _connectedMobile(tester, 'android');
+    await tester.tap(find.text('键盘'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('mobile-uu-keyboard')), findsOneWidget);
+    await mobile.notice({'status': 'closed', 'host_disconnected': true});
+    await tester.pump(const Duration(seconds: 1));
+    expect(mobile.current.activeSession!.hostDisconnected, isTrue);
+    expect(find.text('对方已结束本次远程会话'), findsOneWidget);
+    expect(find.text('重新连接'), findsNothing);
+    expect(find.text('连接失败'), findsNothing);
+    expect(find.byKey(const ValueKey('mobile-uu-keyboard')), findsNothing);
+    expect(find.byKey(const ValueKey('session-network-hud')), findsNothing);
+    expect(mobile.disconnectAttempts, isEmpty);
+    await mobile.dispose();
+  });
+
   for (final platform in ['android', 'ios']) {
     testWidgets(
       '$platform native notice bursts keep first-frame, stats and transitions',

@@ -1338,6 +1338,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       session.remoteId,
       (s) => s.copyWith(
         status: status,
+        hostDisconnected: args['host_disconnected'] as bool?,
         connectionPhase: (args['connection_phase'] as String?) ??
             (args['connectionPhase'] as String?),
         connectionDetail: (args['connection_detail'] as String?) ??

@@ -107,17 +107,20 @@ void main() {
   ) async {
     final ctrl = await _mountMobileSession(tester);
     expect(_overlay(tester).availableRect!.right, 728);
-    expect(_picture(tester).right, 728);
+    final original = _picture(tester);
+    expect(original, const Rect.fromLTWH(0, 0, 800, 450));
     await tester.tap(find.text('操作'));
     await tester.pumpAndSettle();
     expect(_overlay(tester).availableRect!.right, 728 - 274);
+    expect(_picture(tester), original);
     await tester.tapAt(const Offset(150, 210));
     await tester.pumpAndSettle();
     expect(_overlay(tester).availableRect!.right, 728);
+    expect(_picture(tester), original);
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
     expect(_overlay(tester).availableRect!.right, 800);
-    expect(_picture(tester).right, 800);
+    expect(_picture(tester), original);
     expect(ctrl.events, isEmpty);
   });
 
@@ -138,24 +141,27 @@ void main() {
       }
 
       checkPanel();
+      expect(_picture(tester), initial);
       tester.view.padding = const FakeViewPadding();
       tester.view.viewInsets = const FakeViewPadding(bottom: 160);
       await tester.pumpAndSettle();
       checkPanel();
       expect(_overlay(tester).zoomScale, 1);
       final clear = _overlay(tester).availableRect!;
+      expect(_picture(tester), initial);
       expect(_picture(tester).height, greaterThan(clear.height));
       await _pan(tester, clear.center, const Offset(0, -600));
       expect(_picture(tester).bottom, closeTo(clear.bottom, .001));
       await _pan(tester, clear.center, const Offset(0, 600));
-      expect(_picture(tester).top, closeTo(clear.top, .001));
+      final moved = _picture(tester);
+      expect(moved.top, closeTo(_overlay(tester).availableRect!.top, .001));
       // A remote click uses the whole picture and leaves the IME attached.
       expect(ctrl.events, isEmpty);
       await tester.tapAt(const Offset(400, 90));
       await tester.pumpAndSettle();
       checkPanel();
       expect(ctrl.events.map((e) => e.flag), [1, 2]);
-      expect(ctrl.events.last.y, closeTo(.2, 1e-6));
+      expect(ctrl.events.last.y, closeTo((90 - moved.top) / moved.height, 1e-6));
       ctrl.events.clear();
       await tester.tap(find.text('快捷键'));
       tester.view.resetViewInsets();
@@ -163,12 +169,17 @@ void main() {
       await tester.pumpAndSettle();
       checkPanel();
       expect(_overlay(tester).availableRect!.bottom, lessThan(clear.bottom));
+      expect(_picture(tester), moved);
       await tester.tap(find.text('电脑键盘'));
       await tester.pumpAndSettle();
       checkPanel();
+      expect(_picture(tester), moved);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(panel, findsNothing);
+      expect(_picture(tester), moved);
+      await tester.tap(find.text('点击复位'));
+      await tester.pumpAndSettle();
       expect(_picture(tester), initial);
       expect(ctrl.events, isEmpty);
     },
@@ -192,9 +203,98 @@ void main() {
     await pan.up();
     await tester.pumpAndSettle();
     expect(ctrl.events, isEmpty);
-    expect(_picture(tester), initial);
+    final moved = _picture(tester);
+    expect(moved.size, initial.size);
+    expect(moved.top, closeTo(initial.top - 18, .001));
     await tester.tapAt(initial.center);
     expect(ctrl.events.map((event) => event.flag), [1, 2]);
+  });
+
+  testWidgets('Rail allows pan at fit and a hold still drags on the host', (
+    tester,
+  ) async {
+    final ctrl = await _mountMobileSession(tester);
+    final initial = _picture(tester);
+    await _pan(tester, initial.center, const Offset(-140, 0));
+    final moved = _picture(tester);
+    expect(moved.right, closeTo(728, .001));
+    expect(ctrl.events, isEmpty);
+    final hold = await tester.startGesture(moved.center);
+    await tester.pump(const Duration(milliseconds: 320));
+    await hold.moveBy(const Offset(80, 0));
+    await hold.up();
+    await tester.pumpAndSettle();
+    expect(ctrl.events.map((event) => event.flag), [1, 0, 2]);
+    expect(ctrl.events.first.x, closeTo(.5, .001));
+    expect(ctrl.events.last.x, closeTo(.6, .001));
+    expect(_picture(tester), moved);
+  });
+
+  testWidgets('Drawer updates drag limits without refitting or leaking input', (
+    tester,
+  ) async {
+    final ctrl = await _mountMobileSession(tester);
+    final initial = _picture(tester);
+    await tester.tap(find.text('操作'));
+    await tester.pumpAndSettle();
+    final clear = _overlay(tester).availableRect!;
+    expect(_picture(tester), initial);
+    await _pan(tester, clear.center, const Offset(-520, 0));
+    final moved = _picture(tester);
+    expect(moved.right, closeTo(clear.right, 1e-6));
+    expect(moved.size, initial.size);
+    expect(find.text('操作方式'), findsOneWidget);
+    await tester.tapAt(clear.center);
+    await tester.pumpAndSettle();
+    expect(_picture(tester), moved);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(_picture(tester), moved);
+    await _pan(tester, clear.center, const Offset(18, 0));
+    expect(_picture(tester).left, closeTo(moved.left + 18, .001));
+    expect(ctrl.events, isEmpty);
+    await tester.tapAt(clear.center);
+    final picture = _picture(tester);
+    expect(ctrl.events.last.x, closeTo((clear.center.dx - picture.left) / picture.width, 1e-6));
+  });
+
+  testWidgets('Floating IME allows dragging a covered field aside at 1x', (
+    tester,
+  ) async {
+    final ctrl = await _mountMobileSession(tester);
+    final initial = _picture(tester);
+    await tester.tap(find.text('键盘'));
+    await tester.pumpAndSettle();
+    expect(_picture(tester), initial);
+    await _pan(tester, const Offset(210, 130), const Offset(-260, 0));
+    final moved = _picture(tester);
+    expect(moved.center.dx, closeTo(initial.center.dx - 260, .001));
+    expect(moved.size, initial.size);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(_picture(tester), moved);
+    await _pan(tester, const Offset(680, 215), const Offset(80, 0));
+    expect(_picture(tester).left, closeTo(moved.left + 80, .001));
+    expect(ctrl.events, isEmpty);
+  });
+
+  testWidgets('Zoomed picture stays put through drawer and keyboard transitions',
+      (tester) async {
+    final ctrl = await _mountMobileSession(tester);
+    await _pinch(tester, const Offset(310, 208), 1.6);
+    final zoomed = _picture(tester);
+    expect(zoomed.width, greaterThan(800));
+    await tester.tap(find.text('操作'));
+    await tester.pumpAndSettle();
+    expect(_picture(tester), zoomed);
+    await tester.tap(find.text('键盘'));
+    await tester.pumpAndSettle();
+    for (final inset in [56.0, 142.0, 200.0, 0.0]) {
+      tester.view.viewInsets = FakeViewPadding(bottom: inset);
+      await tester.pumpAndSettle();
+      expect(_picture(tester), zoomed);
+    }
+    expect(ctrl.events, isEmpty);
   });
 
   testWidgets('Android shrunk picture pans inside clear bounds and maps taps', (
@@ -249,8 +349,9 @@ void main() {
         greaterThan(tester.getBottomLeft(find.text('点击复位')).dy),
       );
       final picture = _picture(tester);
-      expect(picture.top, greaterThanOrEqualTo(rotated.top));
-      expect(picture.bottom, lessThanOrEqualTo(rotated.bottom));
+      // Rotation refits against the permanent screen, independently of the IME.
+      expect(picture.top, greaterThanOrEqualTo(16));
+      expect(picture.bottom, lessThanOrEqualTo(800));
       expect(picture.right, greaterThanOrEqualTo(rotated.right));
       expect(picture.left, lessThanOrEqualTo(rotated.left));
       final tap = picture.intersect(rotated).center;

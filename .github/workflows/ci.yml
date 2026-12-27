@@ -491,6 +491,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 apps/android/scripts/build_native.py
+          python3 apps/android/test/run_native.py
 
       - name: Build Flutter Android APK
         working-directory: apps/flutter
@@ -498,6 +499,10 @@ jobs:
           set -euo pipefail
           flutter pub get --enforce-lockfile
           flutter build apk --release --no-pub --target-platform android-arm64
+
+      - name: Test Android host input and session policy
+        working-directory: apps/flutter/android
+        run: bash gradlew --console=plain :app:testReleaseUnitTest -Ptarget-platform=android-arm64
 
   build-ios:
     name: CI iOS (Flutter + MiniRTC)

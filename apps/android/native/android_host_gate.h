@@ -53,6 +53,14 @@ class Gate {
     CloseLocked();
     return state_.peer;
   }
+  // Seal the invitation before sending the last control packet. A remote
+  // close, a failed handshake and a repeated stop have nobody to notify.
+  Peer BeginLocalStop() {
+    std::lock_guard lock(mutex_);
+    const bool notify = state_.ready && !state_.closed;
+    CloseLocked();
+    return notify ? state_.peer : Peer{};
+  }
   State Take() {
     std::lock_guard lock(mutex_);
     State copy{state_.peer, state_.ready, state_.watch, state_.closed, {}};

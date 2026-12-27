@@ -27,6 +27,22 @@ int main() {
     file_host.Receive(lan, 1, kControlStream, handshake);
     auto denied = file_host.Take();
     assert(denied.closed && !denied.ready && !file_host.OpenInput(true));
+    assert(!file_host.BeginLocalStop().token);
+
+    for (const bool watch : {false, true}) {
+      Gate stopped;
+      assert(stopped.Connect(lan, 42, "controller"));
+      if (watch)
+        stopped.Receive(lan, 42, kControlStream, R"({"type":"session_watch_only","enabled":true})");
+      stopped.Receive(lan, 42, kControlStream, handshake);
+      assert(stopped.OpenInput(true) == !watch);
+      stopped.Receive(lan, 42, kMouseStream, down);
+      const auto peer = stopped.BeginLocalStop();
+      assert(peer.token == 42 && peer.lan == lan && peer.label == "controller");
+      assert(!stopped.BeginLocalStop().token && !stopped.OpenInput(true));
+      assert(stopped.Take().events.empty() && !stopped.Connect(lan, 43, "controller"));
+      assert(stopped.Stop().token == 42);
+    }
 
     Gate host;
     assert(!host.Connect(lan, 0, "invalid"));
@@ -66,6 +82,7 @@ int main() {
     host.Closed(lan, 2);
     assert(!host.Take().closed);
     host.Closed(lan, 1);
+    assert(!host.BeginLocalStop().token);
     assert(host.Take().closed && !host.Connect(lan, 3, "new"));
   }
 }

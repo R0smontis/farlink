@@ -196,6 +196,16 @@ void main() {
         controller.sample(session: connected.copyWith(status: 'failed'));
         await tester.pump(const Duration(milliseconds: 120));
         expect(find.text('与 Peer 的连接已中断'), findsOneWidget);
+        expect(find.text('重新连接'), findsOneWidget);
+        // An explicit notice may arrive after the transport callback. Even
+        // with an unchanged status, the failure panel must be retired.
+        controller.sample(session: connected.copyWith(
+          status: 'failed', hostDisconnected: true,
+        ));
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.text('对方已结束本次远程会话'), findsOneWidget);
+        expect(find.text('重新连接'), findsNothing);
+        expect(find.text('返回列表'), findsOneWidget);
         controller.sample();
         await tester.pump(const Duration(milliseconds: 120));
         expect(find.byType(ControlDeviceView), findsNothing);

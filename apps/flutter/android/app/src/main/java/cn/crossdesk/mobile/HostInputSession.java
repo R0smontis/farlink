@@ -14,6 +14,7 @@ final class HostInputSession {
     final long startedAt;
     private boolean allowed;
     private long readyAt;
+    private long latestWindowAt;
     private int width, height, rotation;
     private final boolean[] keys = new boolean[256];
 
@@ -28,6 +29,7 @@ final class HostInputSession {
     HostInputSession(long ticket, long startedAt) {
         this.ticket = ticket;
         this.startedAt = startedAt;
+        this.latestWindowAt = startedAt;
     }
 
     boolean owns(long candidate) {
@@ -52,6 +54,16 @@ final class HostInputSession {
                 && !cls.contains("permission") && !cls.contains("mediaprojection")
                 && !cls.contains("keyguard") && !cls.contains("credential")
                 && !cls.contains("biometric");
+    }
+
+    // A departing pane can announce its disappearance *after* the next
+    // Activity gained focus. That event identifies neither a new foreground
+    // window nor a grant. It must not cancel a drag or restart the settle timer.
+    boolean windowEvent(long eventAt, boolean paneDisappeared, boolean safe, long now) {
+        if (paneDisappeared || eventAt < latestWindowAt) return false;
+        latestWindowAt = eventAt;
+        window(safe, now);
+        return true;
     }
 
     void window(boolean safe, long now) {

@@ -34,6 +34,23 @@ class Host {
                g->Receive(true, token, stream, data);
              }) {}
 
+  bool AnnounceStop(MiniRtcPeerPtr* identity) {
+    const auto peer = gate->BeginLocalStop();
+    if (!streaming_ || !peer.token) return false;
+    static constexpr char notice[] = R"({"type":"host_disconnect"})";
+    if (peer.lan) {
+      bool sent = false;
+      lan_.WithPeer(peer.token, [&](MiniRtcPeerPtr* rtc, const std::string& id) {
+        sent = MiniRtcSendReliableDataFrameToPeer(rtc, notice, sizeof(notice) - 1,
+            kControlStream, id.data(), id.size()) == 0;
+      });
+      return sent;
+    }
+    // Match the exact admitted instance, even on a rapid reconnect by ID.
+    return identity && MiniRtcSendPeerAdmissionData(identity, peer.label.c_str(), peer.token,
+        notice, sizeof(notice) - 1, kControlStream, true) == 0;
+  }
+
   void Stop(MiniRtcPeerPtr* identity) {
     const auto peer = gate->Stop();
     if (peer.lan) lan_.Disconnect(peer.token);

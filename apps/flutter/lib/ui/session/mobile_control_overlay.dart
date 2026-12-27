@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -34,6 +35,8 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
     this.pictureRect,
     this.availableRect,
     this.onOcclusionChanged,
+    this.picturePanned = false,
+    this.onDrawerPan,
     required this.duration,
     required this.zoomScale,
     required this.touchTrackpadMode,
@@ -52,6 +55,8 @@ class MobileRemoteControlOverlay extends ConsumerStatefulWidget {
   final Rect? pictureRect;
   final Rect? availableRect;
   final ValueChanged<EdgeInsets>? onOcclusionChanged;
+  final bool picturePanned;
+  final ValueChanged<Offset>? onDrawerPan;
 
   final ValueListenable<Duration> duration;
   final double zoomScale;
@@ -281,6 +286,10 @@ class MobileRemoteControlOverlayState
               behavior: android
                   ? HitTestBehavior.opaque
                   : HitTestBehavior.translucent,
+              dragStartBehavior: DragStartBehavior.down,
+              onPanUpdate: widget.onDrawerPan == null
+                  ? null
+                  : (details) => widget.onDrawerPan!(details.delta),
               onTap: () => setState(() {
                 _drawerOpen = false;
                 _page = _MobilePanelPage.root;
@@ -433,7 +442,7 @@ class MobileRemoteControlOverlayState
 
         // Android can shrink the picture below 100% too.
         if (android
-            ? widget.zoomScale != 1 &&
+            ? (widget.zoomScale != 1 || widget.picturePanned) &&
                 (widget.availableRect?.bottom ?? double.infinity) - safePadding.top > 80
             : widget.zoomScale > 1.02)
           Positioned(

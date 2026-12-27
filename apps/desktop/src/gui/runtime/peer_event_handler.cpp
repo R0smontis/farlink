@@ -560,8 +560,12 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       case MiniRtcConnectionStatus::MiniRtcConnectionDisconnected:
       case MiniRtcConnectionStatus::MiniRtcConnectionFailed:
       case MiniRtcConnectionStatus::MiniRtcConnectionClosed: {
+        // The LAN manager also reports Closed for network failures. Only a
+        // peer bye or the explicit control notice means the host ended it.
         if (status == MiniRtcConnectionStatus::MiniRtcConnectionClosed &&
-            !props->closing_) {
+            !props->closing_ && props->was_connected_ &&
+            (!handler->IsDirect() || (props->lan_session_ &&
+                                      props->lan_session_->error == "RemoteClosed"))) {
           props->host_disconnected_.store(true, std::memory_order_release);
         }
         // The disconnect path clears every per-session accumulator below,

@@ -42,6 +42,7 @@ final class NativeSession implements AutoCloseable {
         void status(String message);
         void connected();
         void ended(String reason);
+        default void hostDisconnected() { ended(L10n.tr("远端已关闭连接")); }
         void data(JSONObject message);
         void videoSize(int width, int height, boolean hdr);
         default void wallpaperPreview(byte[] jpeg) { }
@@ -419,6 +420,8 @@ final class NativeSession implements AutoCloseable {
                             nControl(handle, 2, 1);
                         }
                         ui(() -> { listener.connected(); if(!closed){statisticsTick.run();fileTick.run();} });
+                    } else if (status == 5 && connected && (!direct || "RemoteClosed".equals(reason))) {
+                        ui(() -> { listener.hostDisconnected(); close(); });
                     } else if (status == 0 || status == 2) ui(() -> listener.connectionState(status));
                     else if (status == 6) ui(() -> { listener.passwordRejected(L10n.tr("远端密码错误")); close(); });
                     else {

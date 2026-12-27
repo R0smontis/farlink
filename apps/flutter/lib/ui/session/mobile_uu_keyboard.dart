@@ -21,6 +21,7 @@ class MobileUuKeyboardPanel extends StatefulWidget {
     required this.onClose,
   });
 
+  static const imeBarHeight = 41.0;
   final bool isMacHost;
   final bool android;
   final Color accent;
@@ -188,7 +189,7 @@ class _MobileUuKeyboardPanelState extends State<MobileUuKeyboardPanel>
     final mq = MediaQuery.of(context);
     final bottomInset = mq.viewInsets.bottom;
     final panelHeight = _androidIme
-        ? 41.0 + mq.padding.bottom
+        ? MobileUuKeyboardPanel.imeBarHeight + mq.padding.bottom
         : _tab == _KeyboardTab.ime
         ? 112.0
         : (mq.size.height * 0.54).clamp(212.0, 268.0);
