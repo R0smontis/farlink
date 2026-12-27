@@ -49,7 +49,42 @@ class _PointerController extends FarlinkController {
   late _Overrides overrides;
   final pointer = <(int flag, double x, double y, double wheel)>[];
   final keys = <(int keyCode, bool isDown)>[];
+  final sent = <(String, int)>[];
   int releases = 0;
+
+  @override
+  void sendDesktopMouse({
+    required String remoteId,
+    required int actionFlag,
+    required double normX,
+    required double normY,
+    double dx = 0,
+    double dy = 0,
+    double wheelY = 0,
+  }) {
+    if (actionFlag != 0) sent.add((remoteId, actionFlag));
+  }
+
+  void switchPeer(int binding) {
+    const id = 'another-screen';
+    state = state.copyWith(
+      activeSessionId: id,
+      snapshot: CoreSnapshot(
+        local: state.snapshot.local,
+        sessions: [
+          _screen(),
+          RemoteSessionState(
+            remoteId: id,
+            displayName: id,
+            status: 'connected',
+            width: 1280,
+            height: 720,
+            media: SessionMediaState(binding: binding),
+          ),
+        ],
+      ),
+    );
+  }
 
   void show({bool fullscreen = false, bool small = false, bool watch = false}) {
     final screen = _screen(watchOnly: watch, viewOnlyLocked: watch);
@@ -384,6 +419,39 @@ void main() {
     },
   );
   testWidgets(
+    'side buttons release on the original peer and never cross a reconnect',
+    variant: const TargetPlatformVariant({TargetPlatform.windows}),
+    (tester) async {
+      final controller = _PointerController(false);
+      await tester.pumpWidget(ProviderScope(
+        overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+        child: const FarlinkApp(),
+      ));
+      await tester.pumpAndSettle();
+      final mouse = TestPointer(51, PointerDeviceKind.mouse);
+      Future<void> press(int buttons) => tester.sendEventToBinding(
+        mouse.down(tester.getCenter(find.byType(Texture)), buttons: buttons),
+      );
+      await press(kBackMouseButton | kForwardMouseButton);
+      controller.switchPeer(1);
+      await tester.pumpAndSettle();
+      await tester.sendEventToBinding(mouse.up());
+      expect(controller.sent, [
+        ('screen', 10), ('screen', 12), ('screen', 11), ('screen', 13),
+      ]);
+      controller.sent.clear();
+      await press(kForwardMouseButton);
+      controller.switchPeer(2);
+      await tester.pumpAndSettle();
+      await tester.sendEventToBinding(mouse.up());
+      await press(kBackMouseButton);
+      await tester.sendEventToBinding(mouse.cancel());
+      expect(controller.sent, [
+        ('another-screen', 12), ('another-screen', 10), ('another-screen', 11),
+      ]);
+    },
+  );
+  testWidgets(
     'pointer bursts, drag buttons, wheel and key routes preserve all events',
     variant: const TargetPlatformVariant({
       TargetPlatform.windows,
@@ -481,6 +549,19 @@ void main() {
         expect(controller.pointer.map((e) => e.$1), [5, 6]);
 
         controller.pointer.clear();
+        await send(drag.down(p, buttons: kBackMouseButton));
+        await send(drag.move(p, buttons: kBackMouseButton | kForwardMouseButton));
+        await send(drag.move(p, buttons: kForwardMouseButton | kPrimaryButton));
+        await send(drag.move(p, buttons: kForwardMouseButton));
+        await send(drag.cancel());
+        expect(controller.pointer.map((e) => e.$1), [10, 12, 0, 1, 11, 0, 2, 0, 13]);
+
+        controller.pointer.clear();
+        await send(drag.down(p, buttons: kForwardMouseButton));
+        await send(drag.up());
+        expect(controller.pointer.map((e) => e.$1), [12, 13]);
+
+        controller.pointer.clear();
         await send(mouse.scroll(const Offset(17, -24)));
         expect(controller.pointer, hasLength(2));
         expect(controller.pointer[0].$1, 7);
@@ -514,6 +595,8 @@ void main() {
       await tester.pumpAndSettle();
       await send(mouse.hover(picture().center));
       await tester.tapAt(picture().center);
+      await send(drag.down(picture().center, buttons: kBackMouseButton));
+      await send(drag.up());
       expect(controller.pointer, isEmpty);
     },
   );

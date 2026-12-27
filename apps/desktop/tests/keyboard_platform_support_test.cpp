@@ -25,6 +25,9 @@
 #include "device_controller/keyboard_converter.h"
 #include "features/input/keyboard_platform_support.h"
 
+#if defined(__linux__)
+#include "platform/linux/input/linux_evdev_keycode.h"
+#endif
 #include <iostream>
 
 namespace {
@@ -156,6 +159,42 @@ void TestCtrlCommandMapping() {
          "macOS section key maps back to VK_OEM_102");
 }
 
+void TestAuxiliaryKeys() {
+  using namespace crossdesk;
+  for (int key = 0x7C; key <= 0x87; ++key) {
+    const int symbol = 0xFFCA + key - 0x7C;
+    Expect(vkCodeToX11KeySym.at(key) == symbol && x11KeySymToVkCode.at(symbol) == key,
+           "F13-F24 round-trip through X11");
+  }
+  for (int key = 0xA6; key <= 0xB7; ++key)
+    Expect(x11KeySymToVkCode.at(vkCodeToX11KeySym.at(key)) == key,
+           "browser, volume, media and application keys round-trip through X11");
+  for (int key : {0x5D, 0x6C, 0x92})
+    Expect(x11KeySymToVkCode.at(vkCodeToX11KeySym.at(key)) == key,
+           "auxiliary X11 keys retain their VK identity");
+  for (int key : {0x6C, 0x7D, 0x83, 0x92, 0xAD, 0xAE, 0xAF})
+    Expect(CGKeyCodeToVkCode.at(vkCodeToCGKeyCode.at(key)) == key,
+           "auxiliary macOS keys retain their VK identity");
+  Expect(vkCodeToCGKeyCode.at(0x7C) == 0x69 && CGKeyCodeToVkCode.at(0x69) == 0x2C,
+         "F13 is usable without changing the legacy Mac Print Screen mapping");
+#if defined(__linux__)
+  Expect(ResolveLinuxEvdevKeycodeFromWindowsKey(0x13, 0x1D, true) == KEY_PAUSE &&
+             ResolveLinuxEvdevKeycodeFromWindowsKey(0, 0xE11D, false) == -1 &&
+             ResolveLinuxEvdevKeycodeFromWindowsKey(0x2C, 0x37, false) == KEY_SYSRQ &&
+             ResolveLinuxEvdevKeycodeFromWindowsKey(0xAD, 0x20, false) == KEY_MUTE &&
+             ResolveLinuxEvdevKeycodeFromWindowsKey(0x44, 0x20, false) == KEY_D &&
+             ResolveLinuxEvdevKeycodeFromWindowsKey(0x0D, 0xE01C, false) == KEY_KPENTER,
+         "special and packed scans must not inject Ctrl, multiply, D or main Enter");
+  Expect(LinuxEvdevKeycodeFromWindowsVk(0x10) == KEY_LEFTSHIFT &&
+             LinuxEvdevKeycodeFromWindowsVk(0x87) == KEY_F24 &&
+             LinuxEvdevKeycodeFromWindowsVk(0xA7) == KEY_FORWARD &&
+             LinuxEvdevKeycodeFromWindowsVk(0xAD) == KEY_MUTE &&
+             LinuxEvdevKeycodeFromWindowsVk(0xB3) == KEY_PLAYPAUSE &&
+             LinuxEvdevKeycodeFromWindowsVk(0x6C) == KEY_KPCOMMA,
+         "Wayland resolves modifiers, function, browser, audio and keypad keys");
+#endif
+}
+
 void TestCtrlCommandAction() {
   crossdesk::RemoteAction down{};
   down.type = ControlType::keyboard;
@@ -228,6 +267,7 @@ int main() {
   TestCrossPlatformMatrix();
   TestSecureAttentionMatrix();
   TestCtrlCommandMapping();
+  TestAuxiliaryKeys();
   TestCtrlCommandAction();
   TestCtrlCommandActive();
   if (failures == 0) {

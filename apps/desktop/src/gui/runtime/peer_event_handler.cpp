@@ -623,6 +623,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->supports_cursor_modes_ = false;
         props->cursor_mode_ack_ = kCursorModeAckNone;
         props->supports_binary_input_ = false;
+        props->supports_mouse_side_buttons_ = false;
         props->clipboard_image_supported_ = false;
         // host_mute_requested_ deliberately survives: it is user intent,
         // re-armed on the next capable advertisement exactly like the video
@@ -1039,6 +1040,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // pixel deltas natively, Windows/Linux accumulate the same stream into
   // their notch-based APIs without dropping small scrolls.
   action.i.supports_binary_input = true;
+  action.i.supports_mouse_side_buttons = true;
   action.i.supports_file_browser = UserSessionFeaturesAvailable();
   action.i.supports_file_pause = action.i.supports_file_browser;
   action.i.supports_lan_file_stream = !unattended_host_ && action.i.supports_file_browser;

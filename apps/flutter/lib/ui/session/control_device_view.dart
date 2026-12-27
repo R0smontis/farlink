@@ -16,6 +16,7 @@ import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
 import '../../core/session_displays.dart';
 import '../../core/foreground_shortcuts.dart';
+import '../../core/remote_mouse_buttons.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
@@ -1340,7 +1341,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     WidgetsBinding.instance.removeObserver(this);
     _focusNode.removeListener(_onPrimaryFocusChanged);
     if (_controller.mounted) _controller.suspendSessionMicrophone();
-    if (_controller.mounted && _remoteKeys.isNotEmpty) _releaseInput();
+    if (_controller.mounted) _releaseInput();
     _setViewportFocus(null);
     _cancelAutoReconnect();
     _hotZoneHideTimer?.cancel();
@@ -1629,9 +1630,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _syncTrackpad(null);
         _desktopPointer = GlobalKey<_RemotePointerSurfaceState>();
         _sentCapture = null;
-        _altButtons.clear();
-        _altPointer = false;
-        _cancelGameResume();
+        _releaseInput();
         _menuCursorTimer?.cancel();
         _menuCursorTimer = null;
         if (previous?.routedId != next.routedId || previous?.binding != next.binding) {
@@ -1646,9 +1645,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _autoLockEscaped = _wasCursorHiddenByHost = _idleAutoHideSuppressed = false;
         _pointerInsideSurface = false;
         _hiddenDuringActiveMotionSince = null;
-        if (_remoteKeys.isNotEmpty || _suspendedModifiers.isNotEmpty) {
-          _releaseInput();
-        }
         // Invalidate the viewport lease on mode change or a replacement peer,
         // even if the view remains primary and uses the same texture.
         _setViewportFocus(null);
@@ -1952,7 +1948,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       _syncPointerLockAndCursor();
                     }
                   }
-                  if ((flag == 1 || flag == 3 || flag == 5) && _canFocusViewport) {
+                  if (isRemoteButtonDown(flag) && _canFocusViewport) {
                     if (!_focusNode.hasPrimaryFocus) {
                       _focusNode.requestFocus();
                     }
@@ -1972,7 +1968,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     if (!_altPointer && _pointerLockRequested) return;
                     if (session.menuCursor) _showMenuCursor();
                   }
-                  if (_altPointer && (flag == 1 || flag == 3 || flag == 5)) {
+                  if (_altPointer && isRemoteButtonDown(flag)) {
                     _altButtons.add(flag);
                   }
                   ctrl.sendMouse(
@@ -3052,11 +3048,7 @@ class _MobileZoomPointerViewportState
   }
 
   void _buttonsChanged(int next, Offset norm) {
-    for (final (mask, down) in const [
-      (kPrimaryButton, 1),
-      (kSecondaryButton, 3),
-      (kTertiaryButton, 5),
-    ]) {
+    for (final (mask, down) in remoteMouseButtons) {
       if (((_buttons ^ next) & mask) != 0) {
         _sendNorm((next & mask) != 0 ? down : down + 1, norm);
       }
@@ -3860,11 +3852,7 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
   }
 
   void _buttonsChanged(int next, Offset location, [Size? lastSafeSize]) {
-    for (final (mask, down) in const [
-      (kPrimaryButton, 1),
-      (kSecondaryButton, 3),
-      (kTertiaryButton, 5),
-    ]) {
+    for (final (mask, down) in remoteMouseButtons) {
       if (((_buttons ^ next) & mask) != 0) {
         _send((next & mask) != 0 ? down : down + 1, location, 0, lastSafeSize);
       }

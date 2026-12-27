@@ -22,8 +22,7 @@ namespace crossdesk {
 // Scaled device displacement in the resolution-independent wire unit:
 // fraction of the controlled display's width/height (see remote_action.h).
 using OnMouseDelta = void (*)(double, double, void*);
-// Mouse button edges observed by the capture tap. button uses the Slint
-// encoding shared with the input pipeline (left 1, right 2, middle 3).
+// Capture numbers are one-based: left, right, middle, back, forward.
 using OnMouseButton = void (*)(int, bool, void*);
 // Wheel rotation in the units the Slint scroll path already forwards:
 // line notches (axis 2 horizontal, axis 1 vertical) and continuous point

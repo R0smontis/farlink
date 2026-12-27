@@ -17,6 +17,28 @@ int main() {
   const auto right_ctrl = resolve(0xa3);
   check(right_ctrl.vk == 0xa3 && right_ctrl.scan == 0x1d && right_ctrl.extended,
         "right Ctrl requires E0 metadata");
+  check(resolve(0xa6).scan == 0x6a && resolve(0xa7).scan == 0x69 &&
+        resolve(0xad).scan == 0x20 && resolve(0xb3).scan == 0x22 &&
+        resolve(0xb7).scan == 0x21, "browser, volume, media and launch scans");
+  for (int vk = 0xa6; vk <= 0xb7; ++vk) {
+    const auto consumer = resolve(vk);
+    check(consumer.vk == vk && consumer.scan && consumer.extended,
+          "consumer keys must not alias unprefixed keyboard scans");
+    check(ResolveKey(vk, consumer.scan, false, scan).extended,
+          "a legacy consumer scan without E0 must retain its VK identity");
+  }
+  check(!ResolveKey('D', 0x20, false, scan).extended,
+        "D must not become volume mute just because the low scan matches");
+  check(resolve(0x6c).scan == 0x7e && !resolve(0x6c).extended &&
+        resolve(0x92).scan == 0x59 && !resolve(0x92).extended,
+        "preserve keypad separator and equals identity");
+  check(resolve(0x2f).scan == 0x63 && !resolve(0x2f).extended,
+        "Help must use the Windows VK_HELP scan, not E0 F1");
+  for (int vk = 0x7c; vk <= 0x87; ++vk) {
+    const auto key = resolve(vk);
+    check(key.scan == (vk == 0x87 ? 0x76 : 0x64 + vk - 0x7c) && !key.extended,
+          "F13-F24 need physical scans even without a Windows layout");
+  }
   const auto numpad = ResolveKey(0x25, 0x4b, false, scan);
   check(numpad.vk == 0x25 && numpad.scan == 0x4b && !numpad.extended,
         "preserve non-extended keypad navigation metadata");
@@ -72,6 +94,16 @@ int main() {
 #if defined(_WIN32)
   using namespace crossdesk;
   INPUT input{};
+  for (int vk = VK_BROWSER_BACK; vk <= VK_LAUNCH_APP2; ++vk) {
+    const auto scan_code = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+    for (bool down : {true, false}) {
+      check(BuildWindowsKeyboardInput(vk, down, 0, false, input) &&
+            input.ki.wVk == vk &&
+            (!scan_code || (0xe000u | input.ki.wScan) == scan_code) &&
+            input.ki.dwFlags == (KEYEVENTF_EXTENDEDKEY | (down ? 0 : KEYEVENTF_KEYUP)),
+            "both consumer edges carry the VK and E0 scan without typing a letter");
+    }
+  }
   check(BuildWindowsKeyboardInput('A', true, 0x1e, false, input) &&
         input.ki.wVk == 'A' && input.ki.wScan == 0x1e && !input.ki.dwFlags &&
         input.ki.dwExtraInfo == kInjectedKeyboardInputMarker,

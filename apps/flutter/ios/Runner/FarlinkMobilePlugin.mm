@@ -760,8 +760,11 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (!_connected) return NO;
   if ([action isEqualToString:@"mouse"]) {
     NSNumber *flag = Number(args, @"flag"), *x = Number(args, @"x"), *y = Number(args, @"y"), *wheel = Number(args, @"wheel");
-    if (_watchOnly || !flag || !x || !y || !std::isfinite(x.doubleValue) || !std::isfinite(y.doubleValue) || x.doubleValue < 0 || x.doubleValue > 1 || y.doubleValue < 0 || y.doubleValue > 1 || flag.integerValue < 0 || flag.integerValue > 8) return NO;
-    if (flag.integerValue <= 6) [_bridge sendPointerAtX:x.floatValue y:y.floatValue action:(CrossDeskPointerAction)flag.integerValue];
+    if (_watchOnly || !flag || !x || !y || !std::isfinite(x.doubleValue) || !std::isfinite(y.doubleValue) || x.doubleValue < 0 || x.doubleValue > 1 || y.doubleValue < 0 || y.doubleValue > 1 || flag.integerValue < 0 ||
+        flag.integerValue == 9 || flag.integerValue > CrossDeskPointerActionForwardUp) return NO;
+    if (flag.integerValue <= CrossDeskPointerActionMiddleUp ||
+        flag.integerValue >= CrossDeskPointerActionBackDown)
+      [_bridge sendPointerAtX:x.floatValue y:y.floatValue action:(CrossDeskPointerAction)flag.integerValue];
     else {
       if (!wheel || !std::isfinite(wheel.doubleValue) || wheel.doubleValue == 0) return NO;
       NSInteger delta = wheel.doubleValue > 0 ? 1 : -1;

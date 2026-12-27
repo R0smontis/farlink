@@ -53,6 +53,7 @@
 #include "windows_input_marker.h"
 #include "windows_text_input.h"
 #include "windows_keyboard_input.h"
+#include "windows_mouse_buttons.h"
 #include "../windows_thread_dpi.h"
 #include "../privacy/privacy_cursor_guard.h"
 
@@ -1106,6 +1107,8 @@ bool ParseSecureInputMouseCommand(const std::string& command,
         tail_separator == std::string::npos
             ? command.substr(flag_begin)
             : command.substr(flag_begin, tail_separator - flag_begin));
+    if (request_out->flag < crossdesk::MouseFlag::move ||
+        request_out->flag > crossdesk::MouseFlag::forward_up) return false;
     request_out->has_wheel_units = false;
     if (tail_separator != std::string::npos) {
       constexpr char kWheelUnitsPrefix[] = "wheel_units=";
@@ -1302,24 +1305,6 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
     switch (request.flag) {
       case 0:
         break;
-      case 1:
-        action_input.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        break;
-      case 2:
-        action_input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-        break;
-      case 3:
-        action_input.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-        break;
-      case 4:
-        action_input.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-        break;
-      case 5:
-        action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
-        break;
-      case 6:
-        action_input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
-        break;
       case 7:
         action_input.mi.dwFlags = MOUSEEVENTF_WHEEL;
         action_input.mi.mouseData = static_cast<DWORD>(
@@ -1333,7 +1318,7 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
                                     : request.wheel * WHEEL_DELTA);
         break;
       default:
-        action_input.mi.dwFlags = 0;
+        crossdesk::SetWindowsMouseButton(action_input.mi, request.flag);
         break;
     }
 
@@ -1343,8 +1328,9 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
   }
 
   crossdesk::ScopedWindowsPhysicalCoordinates physical_coords;
-  const bool is_button_down =
-      request.flag == 1 || request.flag == 3 || request.flag == 5;
+  // Back/forward are navigation buttons and must not activate a window.
+  const bool is_button_down = crossdesk::IsMouseButtonDown(request.flag) &&
+                              !crossdesk::IsSideMouseButton(request.flag);
   HWND click_target_root = nullptr;
   DWORD click_target_pid = 0;
   const HWND pre_click_fg = is_button_down ? GetForegroundWindow() : nullptr;

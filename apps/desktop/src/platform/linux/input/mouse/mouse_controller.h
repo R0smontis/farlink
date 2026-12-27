@@ -32,7 +32,7 @@ class PlatformMouseController final : public MouseController {
   virtual int Init(std::vector<DisplayInfo> display_info_list);
   virtual int Destroy();
   virtual int SendMouseCommand(RemoteAction remote_action, int display_index);
-  unsigned ReleasePressedButtons(unsigned mask = 7) override;
+  unsigned ReleasePressedButtons(unsigned mask = kAllMouseButtons) override;
   void UpdateDisplayInfoList(const std::vector<DisplayInfo>& display_info_list);
 
  private:

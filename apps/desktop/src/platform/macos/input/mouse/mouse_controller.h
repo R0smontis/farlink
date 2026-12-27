@@ -29,7 +29,7 @@ class PlatformMouseController final : public MouseController {
   int Init(std::vector<DisplayInfo> display_info_list) override;
   int Destroy() override;
   int SendMouseCommand(RemoteAction remote_action, int display_index) override;
-  unsigned ReleasePressedButtons(unsigned mask = 7) override;
+  unsigned ReleasePressedButtons(unsigned mask = kAllMouseButtons) override;
   void UpdateDisplayInfoList(
       const std::vector<DisplayInfo>& display_info_list) override;
 
@@ -50,12 +50,8 @@ class PlatformMouseController final : public MouseController {
 
   CGEventSourceRef event_source_ = nullptr;
   std::vector<DisplayInfo> display_info_list_;
-  bool left_dragging_ = false;
-  bool right_dragging_ = false;
   unsigned pressed_buttons_ = 0;
-  ClickTracker left_click_tracker_;
-  ClickTracker right_click_tracker_;
-  ClickTracker middle_click_tracker_;
+  ClickTracker click_trackers_[kMouseButtonCount];
   // Sub-pixel carry for move_relative; the two coordinate systems never mix
   // because relative mode ends on the next absolute move.
   RelativeMouseMotion relative_motion_;

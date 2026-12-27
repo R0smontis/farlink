@@ -1267,6 +1267,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->supports_cursor_image_ = remote_action.i.supports_cursor_image;
         props->supports_binary_input_ =
             remote_action.i.supports_binary_input;
+        props->supports_mouse_side_buttons_ =
+            remote_action.i.supports_mouse_side_buttons;
         props->high_fps_supported_ = remote_action.i.supports_high_fps;
         props->clipboard_image_supported_ =
             remote_action.i.supports_clipboard_image;

@@ -9,6 +9,7 @@
 #include "rd_log.h"
 #include "windows_input_injector.h"
 #include "windows_input_marker.h"
+#include "../windows_mouse_buttons.h"
 #include "../pointer_capture_evidence.h"
 #include "../wheel_target.h"
 #include "windows_thread_dpi.h"
@@ -45,43 +46,34 @@ void PlatformMouseController::UpdateDisplayInfoList(
 }
 
 int PlatformMouseController::Destroy() {
-  return ReleasePressedButtons() == 7 ? 0 : -1;
+  return ReleasePressedButtons() == kAllMouseButtons ? 0 : -1;
 }
 
 unsigned PlatformMouseController::ReleasePressedButtons(unsigned mask) {
-  mask &= 7;
+  mask &= kAllMouseButtons;
   const unsigned pressed = pressed_buttons_.load() & mask;
   if (!pressed) return mask;
-  struct ButtonSpec {
-    unsigned bit;
-    DWORD up_flag;
-    int vk;
-  };
-  constexpr ButtonSpec kButtons[] = {
-      {1u, MOUSEEVENTF_LEFTUP, VK_LBUTTON},
-      {2u, MOUSEEVENTF_RIGHTUP, VK_RBUTTON},
-      {4u, MOUSEEVENTF_MIDDLEUP, VK_MBUTTON},
-  };
   unsigned cleared = 0;
-  for (const auto& button : kButtons) {
-    if (!(pressed & button.bit)) continue;
+  for (int i = 0; i < kMouseButtonCount; ++i) {
+    const unsigned bit = 1u << i;
+    if (!(pressed & bit)) continue;
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dwExtraInfo = kInjectedMouseInputMarker;
-    input.mi.dwFlags = button.up_flag;
+    SetWindowsMouseButton(input.mi, kMouseButtons[i].up);
     if (SendInputOnUserDesktop(input) == 1) {
-      cleared |= button.bit;
+      cleared |= bit;
     } else {
       const DWORD error = GetLastError();
       // If UIPI blocked the synthetic UP (e.g. elevated WeGame/game window)
       // while the OS reports the button is no longer held down, clear our
       // local tracking bit so RemoteMouseButtons cannot stay permanently
       // wedged after focus returns to normal windows.
-      if ((GetAsyncKeyState(button.vk) & 0x8000) == 0) {
-        cleared |= button.bit;
+      if ((GetAsyncKeyState(kWindowsMouseButtons[i].vk) & 0x8000) == 0) {
+        cleared |= bit;
       } else {
         LOG_WARN("Release remote mouse buttons failed, button={}, error={}",
-                 button.bit, error);
+                 bit, error);
       }
     }
   }
@@ -142,23 +134,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   ip.type = INPUT_MOUSE;
 
   switch (remote_action.m.flag) {
-    case MouseFlag::left_down:
-      ip.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-      break;
-    case MouseFlag::left_up:
-      ip.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-      break;
-    case MouseFlag::right_down:
-      ip.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-      break;
-    case MouseFlag::right_up:
-      ip.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-      break;
-    case MouseFlag::middle_down:
-      ip.mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
-      break;
-    case MouseFlag::middle_up:
-      ip.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+    case MouseFlag::move:
       break;
     case MouseFlag::wheel_vertical:
     case MouseFlag::wheel_horizontal: {
@@ -192,6 +168,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       break;
     }
     default:
+      if (!SetWindowsMouseButton(ip.mi, remote_action.m.flag)) return -1;
       break;
   }
 
@@ -242,12 +219,10 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
         pixel(remote_action.m.x, display.left, display.width),
         pixel(remote_action.m.y, display.top, display.height));
   }
-  if (ip.mi.dwFlags & MOUSEEVENTF_LEFTDOWN) pressed_buttons_.fetch_or(1);
-  if (ip.mi.dwFlags & MOUSEEVENTF_RIGHTDOWN) pressed_buttons_.fetch_or(2);
-  if (ip.mi.dwFlags & MOUSEEVENTF_MIDDLEDOWN) pressed_buttons_.fetch_or(4);
-  if (ip.mi.dwFlags & MOUSEEVENTF_LEFTUP) pressed_buttons_.fetch_and(~1u);
-  if (ip.mi.dwFlags & MOUSEEVENTF_RIGHTUP) pressed_buttons_.fetch_and(~2u);
-  if (ip.mi.dwFlags & MOUSEEVENTF_MIDDLEUP) pressed_buttons_.fetch_and(~4u);
+  if (const auto bit = MouseButtonBit(remote_action.m.flag)) {
+    if (IsMouseButtonDown(remote_action.m.flag)) pressed_buttons_.fetch_or(bit);
+    else pressed_buttons_.fetch_and(~bit);
+  }
 
   return 0;
 }

@@ -48,21 +48,30 @@ int main() {
                  "stray ups and duplicate downs must not corrupt tracking");
   }
 
+  {
+    crossdesk::GameModePressedButtons buttons;
+    buttons.Update(4, true);
+    buttons.Update(5, true);
+    buttons.Update(4, false);
+    ok &= Expect(buttons.TakePressed() == std::set<int>{5},
+                 "side buttons must be released independently");
+  }
+
   // Out-of-range buttons are ignored, matching the send path's encoding.
   {
     crossdesk::GameModePressedButtons buttons;
     buttons.Update(0, true);
-    buttons.Update(4, true);
+    buttons.Update(6, true);
     buttons.Update(-1, true);
     ok &= Expect(buttons.empty(),
-                 "buttons outside the Slint encoding must be ignored");
+                 "buttons outside the capture range must be ignored");
   }
 
   // A full press cycle ends empty: nothing to release when input was
   // cleanly lifted before the exit.
   {
     crossdesk::GameModePressedButtons buttons;
-    for (int button = 1; button <= 3; ++button) {
+    for (int button = 1; button <= 5; ++button) {
       buttons.Update(button, true);
       buttons.Update(button, false);
     }

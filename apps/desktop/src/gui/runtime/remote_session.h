@@ -118,6 +118,7 @@ struct RemoteSession {
   // JSON RemoteAction frames while this is false; the wire format is
   // negotiated per connection exactly like supports_relative_mouse_.
   std::atomic<bool> supports_binary_input_{false};
+  std::atomic<bool> supports_mouse_side_buttons_{false};
   std::atomic<bool> preview_resolution_supported_{false};
   std::atomic<bool> preview_fps15_supported_{false};
   std::atomic<bool> preview_bandwidth_supported_{false};

@@ -756,11 +756,11 @@ unsigned SessionDeviceManager::ReleaseMouseButtonMask(unsigned mask) {
   }
 #ifdef _WIN32
   std::lock_guard lock(service_mouse_mutex_);
-  for (int button = 0; button < 3; ++button) {
+  for (int button = 0; button < kMouseButtonCount; ++button) {
     const unsigned bit = 1u << button;
     if (!(service_mouse_buttons_ & mask & bit)) continue;
     const auto response = SendCrossDeskSecureDesktopMouseInput(
-        service_mouse_x_, service_mouse_y_, 0, (button + 1) * 2, 1000);
+        service_mouse_x_, service_mouse_y_, 0, kMouseButtons[button].up, 1000);
     const auto json = nlohmann::json::parse(response, nullptr, false);
     if (json.is_object() && json.value("ok", false)) {
       service_mouse_buttons_ &= ~bit;
@@ -792,17 +792,17 @@ std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
     return SendCrossDeskSecureDesktopMouseInputWithWheelUnits(
         x, y, wheel, flag, wheel_units, 1000);
   }
-  const unsigned bit = flag >= 1 && flag <= 6 ? 1u << ((flag - 1) / 2) : 0;
+  const unsigned bit = MouseButtonBit(flag);
   const unsigned previous_buttons = service_mouse_buttons_;
   // A timeout can follow successful injection. Keep downs for disconnect
   // cleanup even if the reply was lost; only clear a confirmed release.
-  if (flag % 2 == 1) service_mouse_buttons_ |= bit;
+  if (IsMouseButtonDown(flag)) service_mouse_buttons_ |= bit;
   const auto response = SendCrossDeskSecureDesktopMouseInput(x, y, wheel, flag,
                                                            1000);
   if (!bit) return response;
   const auto json = nlohmann::json::parse(response, nullptr, false);
   if (!json.is_object()) return response;
-  if (flag % 2 == 1) {
+  if (IsMouseButtonDown(flag)) {
     // These pipe failures precede the write. A repeated down must still
     // preserve any earlier press whose release has not been confirmed.
     const auto error = json.value("error", "");
