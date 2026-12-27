@@ -341,7 +341,7 @@ std::shared_ptr<const std::string> Parse(std::string_view message, bool* matched
   if (!stbi_info_from_memory(bytes, static_cast<int>(jpeg->size()), &width, &height, &channels) ||
       width <= 0 || width > kMaxWidth || height <= 0 || height > kMaxHeight ||
       object["width"] != width || object["height"] != height) return {};
-  // A truncated or otherwise undecodable image must not suppress the video fallback.
+  // Reject broken wallpaper before it can replace the last valid image.
   const std::unique_ptr<unsigned char, decltype(&stbi_image_free)> decoded(
       stbi_load_from_memory(bytes, static_cast<int>(jpeg->size()), &width, &height, &channels, 3),
       stbi_image_free);
@@ -593,14 +593,13 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
     }
     connection->platform =
         ParseHostPlatform(record.value("platform", "unknown"));
-    if (save_previews_) {
-      for (const char* extension : {".jpg", ".png"}) {
-        const auto image = path.parent_path() / (connection->remote_id + extension);
-        if (std::filesystem::is_regular_file(image)) {
-          connection->image_path = image;
-          break;
-        }
-      }
+    connection->image_path.clear();
+    if (preview_mode_ != RemotePreviewMode::Disabled) {
+      // The desktop cache uses JPEG for validated host wallpaper and PNG
+      // for video frames, including the legacy automatic screenshot fallback.
+      const auto* extension = preview_mode_ == RemotePreviewMode::Wallpaper ? ".jpg" : ".png";
+      const auto image = path.parent_path() / (connection->remote_id + extension);
+      if (std::filesystem::is_regular_file(image)) connection->image_path = image;
     }
     return true;
   } catch (const nlohmann::json::exception&) {
@@ -608,10 +607,10 @@ bool Thumbnail::ReadRecord(const std::filesystem::path& path,
   }
 }
 
-int Thumbnail::SetSavePreviews(bool enabled) {
+int Thumbnail::SetPreviewMode(RemotePreviewMode mode) {
   std::lock_guard lock(mutex_);
-  save_previews_ = enabled;
-  if (enabled) return 0;
+  preview_mode_ = mode;
+  if (mode != RemotePreviewMode::Disabled) return 0;
   // Migrate legacy filenames before removing their image contents, preserving
   // credentials, names and recency even when previews have never been enabled.
   std::vector<std::pair<std::string, RecentConnection>> connections;
@@ -624,7 +623,6 @@ int Thumbnail::SaveEncodedPreview(const std::string& remote_id, const std::strin
   const auto directory = std::filesystem::path(save_path_);
   try {
     private_file::Write(directory / (remote_id + (jpeg ? ".jpg" : ".png")), bytes);
-    std::filesystem::remove(directory / (remote_id + (jpeg ? ".png" : ".jpg")));
     return 0;
   } catch (const std::exception& error) {
     LOG_ERROR("Failed to persist recent preview: {}", error.what());
@@ -670,7 +668,7 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
   }
   if (!WriteRecord(connection)) return -1;
 
-  if (!save_previews_) {
+  if (preview_mode_ == RemotePreviewMode::Disabled) {
     for (const char* extension : {".jpg", ".png"}) {
       std::error_code error;
       std::filesystem::remove(std::filesystem::path(save_path_) / (remote_id + extension), error);
@@ -678,8 +676,12 @@ int Thumbnail::SaveToThumbnail(const char* nv12, int width, int height,
     }
     return 0;
   }
-  if (wallpaper_jpeg && !wallpaper_jpeg->empty())
+  // A close task may have been queued before the user changed this setting.
+  // Leave both the record and any earlier wallpaper intact on a cache miss.
+  if (preview_mode_ == RemotePreviewMode::Wallpaper) {
+    if (!wallpaper_jpeg || wallpaper_jpeg->empty()) return 0;
     return SaveEncodedPreview(remote_id, *wallpaper_jpeg, true);
+  }
   if (nv12 && width > 0 && height > 0) {
     const double scale = std::min(1.0, double(kPreviewMaxEdge) /
                                           std::max(width, height));
@@ -818,20 +820,18 @@ int Thumbnail::LoadThumbnailLocked(
       records.emplace(remote_id, connection);
     }
     auto& connection = records.at(remote_id);
-    if (save_previews_ && connection.image_path.empty()) {
+    if (preview_mode_ != RemotePreviewMode::Disabled && connection.image_path.empty()) {
       const auto image =
           std::filesystem::path(save_path_) / (remote_id + ".png");
       std::error_code error;
-      std::filesystem::copy_file(
-          path, image, std::filesystem::copy_options::overwrite_existing,
-          error);
+      std::filesystem::copy_file(path, image, std::filesystem::copy_options::skip_existing, error);
       if (error) {
-        // Keep the original preview available and retry migration next load.
-        connection.image_path = path;
+        if (preview_mode_ == RemotePreviewMode::Screenshot) connection.image_path = path;
         result = -1;
         continue;
       }
-      connection.image_path = image;
+      // Old filenames never held a verified wallpaper.
+      if (preview_mode_ == RemotePreviewMode::Screenshot) connection.image_path = image;
     }
     std::error_code error;
     std::filesystem::remove(path, error);
@@ -862,7 +862,7 @@ int Thumbnail::LoadThumbnailLocked(
     if (it != records.end())
       recent_connections.emplace_back(ConnectionKey(it->second), it->second);
   }
-  if (!save_previews_) {
+  if (preview_mode_ == RemotePreviewMode::Disabled) {
     for (const auto& path : FindThumbnailPath(save_path_)) {
       if (path.extension() == ".png" || path.extension() == ".jpg") {
         std::error_code error;

@@ -227,7 +227,7 @@ Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save**
 | Compare paths on reconnect | Compare the saved address and a verified physical LAN candidate when reconnecting to a saved device. Turn this off to use the saved address |
 | Network overlay | Choose whether new sessions show the overlay and save up to eight named layouts. You can still toggle its visibility within a session |
 | Default bitrate cap and pointer mode | New devices inherit these defaults. An individual device's saved choices take precedence. You can also toggle automatic stall compensation here |
-| Save remote screen previews | On by default. When disabled, the thumbnail area shows the remote device’s platform and existing previews are cleared; connection records and passwords are preserved |
+| Save remote screen previews | The default source is the remote wallpaper. If it does not finish loading, the device card keeps the previous wallpaper or shows a placeholder. Only screenshot mode saves video frames. Turning off previews clears both caches and preserves connection history and saved passwords. |
 | Privacy screen on connect | Automatically enable privacy when this computer is controlled remotely; the controller can toggle it from the session toolbar |
 | Self-Hosted Config | Click Edit to set the server address and signaling port, then enable the switch on the right |
 | Auto Start / Hide window at login | Choose whether the main window opens at login or stays in the tray. Open Farlink manually or from the tray to show it. Windows unattended boot access uses the service |

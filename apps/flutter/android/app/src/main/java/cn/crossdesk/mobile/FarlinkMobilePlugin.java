@@ -177,7 +177,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     ++previewGeneration;
                     if (viewer != null) viewer.refreshPreview();
                     if (!enabled) {
-                        for (Map<String, Object> record : recentDevices) record.remove("file");
+                        for (Map<String, Object> record : recentDevices) {
+                            record.remove("file");
+                            record.remove("wallpaper_file");
+                            record.remove("screenshot_file");
+                        }
                         persistDevices();
                         // This serial queue runs after any in-flight JPEG writer.
                         credentials.execute(() -> {
@@ -489,7 +493,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!Boolean.TRUE.equals(record.get("lan")) && !scope.equals(record.get("scope"))) continue;
             Map<String, Object> entry = new HashMap<>(record);
             entry.remove("scope");
-            File file = previewFile(entry.remove("file"));
+            // Legacy JPEGs have no source information. Never assume one is wallpaper.
+            File file = previewFile(record.get(previewSource + "_file"));
+            entry.remove("file");
+            entry.remove("wallpaper_file");
+            entry.remove("screenshot_file");
             entry.put("thumbnail_path", savePreviews && file != null && file.isFile() ? file.getAbsolutePath() : "");
             devices.add(entry);
         }
@@ -974,7 +982,6 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         byte[] wallpaper;
         int videoWidth, videoHeight;
         boolean copyPending, screenshotSaved, previewScheduled, finishing;
-        Bitmap fallbackFrame;
         long revision;
         final Runnable previewTick = () -> {
             previewScheduled = false;
@@ -1178,7 +1185,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             for (int i = 0; i < recentDevices.size(); ++i) {
                 Map<String, Object> previous = recentDevices.get(i);
                 if (!record.get("id").equals(previous.get("id")) || !record.get("scope").equals(previous.get("scope"))) continue;
-                for (String key : new String[]{"file", "host_name", "platform", "wake_mac"})
+                for (String key : new String[]{"file", "wallpaper_file", "screenshot_file",
+                        "host_name", "platform", "wake_mac"})
                     if (previous.containsKey(key)) record.putIfAbsent(key, previous.get(key));
                 if (record.containsKey("host_name")) record.put("display_name", record.get("host_name"));
                 recentDevices.remove(i);
@@ -1200,52 +1208,33 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             main.removeCallbacks(previewTick);
             ++revision;
             copyPending = screenshotSaved = previewScheduled = false;
-            if (fallbackFrame != null) fallbackFrame.recycle();
-            fallbackFrame = null;
             if (!savePreviews) { wallpaper = null; return; }
             if (!ready) return;
-            if (useWallpaper()) savePreview(wallpaper, null);
-            else schedulePreview();
+            if (previewSource.equals("screenshot")) schedulePreview();
+            else if (wallpaper != null) savePreview(wallpaper, null);
         }
 
-        boolean useWallpaper() { return wallpaper != null && previewSource.equals("wallpaper"); }
-
         void schedulePreview() {
-            if (!ready || !savePreviews || useWallpaper() || videoWidth <= 0 || videoHeight <= 0) return;
+            if (!ready || !savePreviews || !previewSource.equals("screenshot") ||
+                    videoWidth <= 0 || videoHeight <= 0) return;
             main.removeCallbacks(previewTick);
-            // Give the reliable wallpaper message a chance to arrive first.
-            previewScheduled = main.postDelayed(previewTick, previewSource.equals("wallpaper") ? 1800 : 300);
+            previewScheduled = main.postDelayed(previewTick, 300);
         }
 
         void capturePreview() {
-            if (!current() || !ready || !savePreviews || useWallpaper() || copyPending || session == null ||
-                    (!finishing && (screenshotSaved || fallbackFrame != null))) return;
+            if (!current() || !ready || !savePreviews || !previewSource.equals("screenshot") ||
+                    copyPending || session == null || (!finishing && screenshotSaved)) return;
             long request = revision;
             long generation = previewGeneration;
             copyPending = session.copyVideoPreview(videoWidth, videoHeight, bitmap -> {
                 if (request != revision || generation != previewGeneration || !savePreviews ||
-                        useWallpaper() || credentials.isShutdown()) {
+                        !previewSource.equals("screenshot") || credentials.isShutdown()) {
                     if (bitmap != null) bitmap.recycle();
                     return;
                 }
                 copyPending = false;
-                if (bitmap != null) {
-                    if (fallbackFrame != null) fallbackFrame.recycle();
-                    fallbackFrame = bitmap;
-                }
-                // Keep a fallback in memory until disconnect. A slow wallpaper
-                // transfer must never cause a screenshot to be written first.
-                // Match desktop behavior (12-08): when previewSource is "wallpaper",
-                // never overwrite the device card with a live video screenshot.
-                if (previewSource.equals("screenshot")) saveCapturedFrame();
+                if (bitmap != null) savePreview(null, bitmap);
             });
-            if (finishing && !copyPending && previewSource.equals("screenshot")) saveCapturedFrame();
-        }
-
-        void saveCapturedFrame() {
-            if (fallbackFrame == null) return;
-            savePreview(null, fallbackFrame);
-            fallbackFrame = null;
         }
 
         void savePreview(byte[] jpeg, Bitmap screenshot) {
@@ -1275,10 +1264,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         file.delete();
                         return;
                     }
-                    File old = previewFile(record.put("file", target.getName()));
+                    File old = previewFile(record.put(jpeg != null ? "wallpaper_file" : "screenshot_file",
+                            target.getName()));
+                    File legacy = previewFile(record.remove("file"));
                     screenshotSaved = jpeg == null;
                     persistDevices();
                     if (old != null) old.delete();
+                    if (legacy != null) legacy.delete();
                     publishPreviews();
                 });
             });
@@ -1441,7 +1433,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
             if (!ready) return;
             if (value.width > 0 && value.height > 0 && !screenshotSaved && !copyPending &&
-                    !previewScheduled && fallbackFrame == null && savePreviews && !useWallpaper()) capturePreview();
+                    !previewScheduled && savePreviews && previewSource.equals("screenshot")) capturePreview();
             Map<String, Object> stats = new java.util.HashMap<>();
             stats.put("fps", value.fps);
             stats.put("rtt_ms", Double.isFinite(value.rtt) ? value.rtt : null);

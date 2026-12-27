@@ -690,6 +690,19 @@ function setup_targets()
             "apps/desktop/src/common/private_file.cpp")
         add_packages("openssl3", "nlohmann_json")
 
+    target("remote_preview_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_deps("thumbnail")
+        add_packages("nlohmann_json", "openssl3", "libyuv")
+        add_includedirs("apps/desktop/src", "deps/submodules/minirtc/src/api", "libs/wire/include")
+        add_files("apps/desktop/tests/remote_preview_test.cpp",
+            "apps/desktop/src/network/lan/wake_on_lan.cpp")
+        if is_os("windows") then
+            add_syslinks("Advapi32", "Ws2_32", "Iphlpapi")
+        end
+
     target("paired_contacts_test")
         set_kind("binary")
         set_default(false)

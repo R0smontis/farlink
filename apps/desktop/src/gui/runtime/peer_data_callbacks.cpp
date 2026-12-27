@@ -279,16 +279,19 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->config_center_->IsSaveRemotePreviews() && !viewer->closing_) {
     bool matched = false;
     auto jpeg = wallpaper_preview::Parse({data, size}, &matched);
-    if (!matched) {
+    if (!matched && std::string_view(data, size).find(wallpaper_preview::kChunkType) !=
+                        std::string_view::npos) {
       std::lock_guard lock(viewer->video_frame_mutex_);
-      jpeg = viewer->wallpaper_assembler_.Feed({data, size}, &matched);
+      if (!viewer->closing_ && runtime->config_center_->IsSaveRemotePreviews())
+        jpeg = viewer->wallpaper_assembler_.Feed({data, size}, &matched);
     }
     if (matched) {
       if (!jpeg) return;
       std::lock_guard lock(viewer->video_frame_mutex_);
       if (viewer->closing_ || !runtime->config_center_->IsSaveRemotePreviews()) return;
       viewer->wallpaper_preview_ = std::move(jpeg);
-      if (runtime->config_center_->UseWallpaperPreview()) viewer->recent_connection_dirty_ = true;
+      if (runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Wallpaper)
+        viewer->recent_connection_dirty_ = true;
       return;
     }
   }

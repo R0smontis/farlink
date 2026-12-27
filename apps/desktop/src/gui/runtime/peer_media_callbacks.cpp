@@ -289,9 +289,9 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     {
       std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
       const auto now = std::chrono::steady_clock::now();
-      if (background_snapshot_only &&
-          (!runtime->config_center_->IsSaveRemotePreviews() ||
-           (runtime->config_center_->UseWallpaperPreview() && props->wallpaper_preview_))) {
+      const bool save_screenshot =
+          runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Screenshot;
+      if (background_snapshot_only && !save_screenshot) {
         props->streaming_ = true;
         return;
       }
@@ -350,9 +350,11 @@ void PeerEventHandler::OnReceiveVideoBuffer(
 
       props->front_frame_.swap(props->back_frame_);
       props->video_frame_timing_ = timing;
-      props->thumbnail_frame_ = props->front_frame_;
-      props->thumbnail_width_ = video_frame->width;
-      props->thumbnail_height_ = video_frame->height;
+      if (save_screenshot) {
+        props->thumbnail_frame_ = props->front_frame_;
+        props->thumbnail_width_ = video_frame->width;
+        props->thumbnail_height_ = video_frame->height;
+      }
       if (background_snapshot_only) {
         props->background_snapshot_time_ = now;
       }

@@ -658,14 +658,12 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         int native_snapshot_width = 0;
         int native_snapshot_height = 0;
         bool needs_native_snapshot = false;
-        {
+        if (runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Screenshot) {
           std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
           needs_native_snapshot =
-              (!props->thumbnail_frame_ || props->thumbnail_frame_->empty()) &&
-              !(runtime->config_center_->UseWallpaperPreview() && props->wallpaper_preview_);
+              !props->thumbnail_frame_ || props->thumbnail_frame_->empty();
         }
-        if (needs_native_snapshot &&
-            runtime->config_center_->IsSaveRemotePreviews()) {
+        if (needs_native_snapshot) {
           auto native_renderer = props->GetVideoRenderer();
           auto snapshot = std::make_shared<std::vector<unsigned char>>();
           if (native_renderer &&
@@ -693,6 +691,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           props->front_frame_.reset();
           props->back_frame_.reset();
           if (native_snapshot &&
+              runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Screenshot &&
               (!props->thumbnail_frame_ || props->thumbnail_frame_->empty())) {
             props->thumbnail_frame_ = std::move(native_snapshot);
             props->thumbnail_width_ = native_snapshot_width;

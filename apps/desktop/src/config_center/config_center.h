@@ -11,6 +11,8 @@
 #include <minirtc.h>
 #include <nlohmann/json_fwd.hpp>
 
+#include "common/remote_preview_mode.h"
+
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
@@ -230,8 +232,7 @@ class ConfigCenter {
   int SetHeadlessVirtualDisplay(bool enabled);
   int SetAccountAutoTrustEnabled(bool enabled);
   int SetAllowSameAccountControl(bool allowed);
-  int SetSaveRemotePreviews(bool enabled);
-  int SetRemotePreviewSource(const std::string& source);
+  int SetRemotePreviewSettings(bool enabled, const std::string& source);
   int SetPauseVideoWhenMinimized(bool enabled);
   int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
   // mode: 0 = send shortcuts to the remote session (swallow locally),
@@ -360,6 +361,11 @@ class ConfigCenter {
   bool AllowSameAccountControl() const { return allow_same_account_control_.load(); }
   bool IsSaveRemotePreviews() const;
   bool UseWallpaperPreview() const { return !remote_preview_screenshot_.load(); }
+  RemotePreviewMode GetRemotePreviewMode() const {
+    if (!IsSaveRemotePreviews()) return RemotePreviewMode::Disabled;
+    return UseWallpaperPreview() ? RemotePreviewMode::Wallpaper
+                                 : RemotePreviewMode::Screenshot;
+  }
   const char* GetRemotePreviewSource() const {
     return UseWallpaperPreview() ? "wallpaper" : "screenshot";
   }

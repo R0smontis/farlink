@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "common/remote_preview_mode.h"
 #include "remote_action.h"
 
 namespace crossdesk {
@@ -53,8 +54,8 @@ class Thumbnail {
   explicit Thumbnail(std::string save_path, unsigned char* aes128_key,
                      unsigned char* aes128_iv);
 
-  // Serialized with writes so disabling also clears any in-flight preview.
-  int SetSavePreviews(bool enabled);
+  // Serialized with writes, including queued disconnects from older sessions.
+  int SetPreviewMode(RemotePreviewMode mode);
 
   // Also records metadata without an image. Empty password means do not store
   // credentials (and clears any remembered password from a previous session).
@@ -129,7 +130,7 @@ class Thumbnail {
 
  private:
   mutable std::mutex mutex_;
-  bool save_previews_ = true;
+  RemotePreviewMode preview_mode_ = RemotePreviewMode::Wallpaper;
   std::string save_path_ = "thumbnails/";
 
   unsigned char aes128_key_[16];

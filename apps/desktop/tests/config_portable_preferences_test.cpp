@@ -61,6 +61,17 @@ void TestLocalDesktopPreferences(const fs::path& dir) {
   Expect(broken.SetNetworkProxy({}) == 0 && ConfigCenter(damaged.string()).GetNetworkProxy().IsValid(),
          "an unusable saved endpoint must be repairable");
   ConfigCenter writer(path);
+  using crossdesk::RemotePreviewMode;
+  Expect(writer.GetRemotePreviewMode() == RemotePreviewMode::Wallpaper &&
+         writer.SetRemotePreviewSettings(true, "screenshot") == 0 &&
+         ConfigCenter(path).GetRemotePreviewMode() == RemotePreviewMode::Screenshot &&
+         writer.SetRemotePreviewSettings(false, "screenshot") == 0 &&
+         ConfigCenter(path).GetRemotePreviewMode() == RemotePreviewMode::Disabled &&
+         writer.SetRemotePreviewSettings(true, "unsupported") != 0 &&
+         writer.GetRemotePreviewMode() == RemotePreviewMode::Disabled &&
+         writer.SetRemotePreviewSettings(true, "wallpaper") == 0 &&
+         ConfigCenter(path).GetRemotePreviewMode() == RemotePreviewMode::Wallpaper,
+         "preview source must be explicit, persistent and gated by the save toggle");
   auto frontend = writer.GetFrontendPreferences();
   Expect(!frontend.open_at_login && !frontend.clipboard_assist_detect,
          "new profiles must require a choice for login registration and clipboard recognition");

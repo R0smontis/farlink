@@ -1878,26 +1878,20 @@ int ConfigCenter::SetAllowSameAccountControl(bool allowed) {
   return 0;
 }
 
-int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
+int ConfigCenter::SetRemotePreviewSettings(bool enabled, const std::string& source) {
+  if (source != "wallpaper" && source != "screenshot") return -2;
   std::lock_guard lock(preferences_mutex_);
-  if (StoreValues({{"save_remote_previews", enabled ? "true" : "false"}}) != 0) {
-    return -1;
-  }
-  save_remote_previews_.store(enabled);
+  if (StoreValues({{"save_remote_previews", enabled ? "true" : "false"},
+                   {"remote_preview_source", source}}) != 0) return -1;
+  // A combined change must not briefly enable a previously selected screenshot.
+  if (!enabled) save_remote_previews_.store(false);
+  remote_preview_screenshot_.store(source == "screenshot");
+  if (enabled) save_remote_previews_.store(true);
   return 0;
 }
 
 bool ConfigCenter::IsSaveRemotePreviews() const {
   return save_remote_previews_.load();
-}
-
-int ConfigCenter::SetRemotePreviewSource(const std::string& source) {
-  if (source != "wallpaper" && source != "screenshot") return -2;
-  std::lock_guard lock(preferences_mutex_);
-  const SettingValue entry{"remote_preview_source", source};
-  if (StoreValuesLocked(&entry, 1) != 0) return -1;
-  remote_preview_screenshot_.store(source == "screenshot");
-  return 0;
 }
 
 int ConfigCenter::SetPauseVideoWhenMinimized(bool enabled) {

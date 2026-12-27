@@ -349,7 +349,8 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (!_savePreviews) [self clearPreviewFiles:nil];
 }
 - (void)clearPreviewFiles:(FlutterResult)result {
-  for (NSMutableDictionary *device in _previewDevices) [device removeObjectForKey:@"file"];
+  for (NSMutableDictionary *device in _previewDevices)
+    [device removeObjectsForKeys:@[@"file", @"wallpaper_file", @"screenshot_file"]];
   [NSUserDefaults.standardUserDefaults setObject:_previewDevices forKey:PreviewDevicesKey];
   dispatch_async(_previewQueue, ^{
     NSFileManager *files = NSFileManager.defaultManager;
@@ -371,8 +372,9 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   for (NSDictionary *record in _previewDevices) {
     if (![record[@"lan"] boolValue] && ![scope isEqualToString:record[@"scope"]]) continue;
     NSMutableDictionary *device = [record mutableCopy];
-    NSString *path = [self previewPath:Text(record, @"file")];
-    [device removeObjectsForKeys:@[@"scope", @"file"]];
+    // Older JPEGs may contain video frames even when wallpaper was selected.
+    NSString *path = [self previewPath:Text(record, [_previewSource stringByAppendingString:@"_file"])];
+    [device removeObjectsForKeys:@[@"scope", @"file", @"wallpaper_file", @"screenshot_file"]];
     device[@"thumbnail_path"] = _savePreviews && path && [NSFileManager.defaultManager fileExistsAtPath:path] ? path : @"";
     [devices addObject:device];
   }
@@ -388,7 +390,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   for (NSUInteger i = 0; i < _previewDevices.count; ++i) {
     NSDictionary *old = _previewDevices[i];
     if (![old[@"id"] isEqual:_previewDevice[@"id"]] || ![old[@"scope"] isEqual:_previewDevice[@"scope"]]) continue;
-    for (NSString *key in @[@"file", @"host_name", @"platform", @"wake_mac"]) {
+    for (NSString *key in @[@"file", @"wallpaper_file", @"screenshot_file", @"host_name", @"platform", @"wake_mac"]) {
       if (!_previewDevice[key] && old[key]) _previewDevice[key] = old[key];
     }
     if (_previewDevice[@"host_name"]) _previewDevice[@"display_name"] = _previewDevice[@"host_name"];
@@ -399,11 +401,12 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [self publishPreviews];
   [self refreshPreview];
 }
-- (BOOL)useWallpaper { return _wallpaper && [_previewSource isEqualToString:@"wallpaper"]; }
+- (BOOL)useWallpaper { return [_previewSource isEqualToString:@"wallpaper"]; }
 - (void)savePreview {
   if (!_savePreviews || !_connected || !_previewDevice) return;
-  NSData *wallpaper = [self useWallpaper] ? _wallpaper : nil;
-  CVPixelBufferRef frame = wallpaper ? nullptr : [_texture copyPixelBuffer];
+  BOOL screenshot = [_previewSource isEqualToString:@"screenshot"];
+  NSData *wallpaper = screenshot ? nil : _wallpaper;
+  CVPixelBufferRef frame = screenshot ? [_texture copyPixelBuffer] : nullptr;
   if (!wallpaper && !frame) return;
   NSUInteger generation = _previewGeneration;
   NSMutableDictionary *record = _previewDevice;
@@ -425,10 +428,14 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
           [files removeItemAtPath:path error:nil];
           return;
         }
-        NSString *previous = [self previewPath:Text(record, @"file")];
-        record[@"file"] = name;
+        NSString *key = screenshot ? @"screenshot_file" : @"wallpaper_file";
+        NSString *previous = [self previewPath:Text(record, key)];
+        NSString *legacy = [self previewPath:Text(record, @"file")];
+        [record removeObjectForKey:@"file"];
+        record[key] = name;
         [self publishPreviews];
         if (previous) [files removeItemAtPath:previous error:nil];
+        if (legacy) [files removeItemAtPath:legacy error:nil];
       });
     }
   });
@@ -438,9 +445,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (!_savePreviews) { _wallpaper = nil; return; }
   if (!_connected) return;
   if ([self useWallpaper]) { [self savePreview]; return; }
-  // The texture already owns the latest frame. Only commit a screenshot in
-  // wallpaper mode once disconnect confirms that no picture was delivered.
-  if (![_previewSource isEqualToString:@"screenshot"] || !_width || !_height) return;
+  if (!_width || !_height) return;
   _previewScheduled = YES;
   NSMutableDictionary *record = _previewDevice;
   NSUInteger generation = _previewGeneration;

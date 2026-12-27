@@ -598,23 +598,25 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   std::shared_ptr<std::vector<unsigned char>> frame_snapshot;
   int video_width = 0;
   int video_height = 0;
-  const bool save_preview = config_center_->IsSaveRemotePreviews();
+  const auto preview_mode = config_center_->GetRemotePreviewMode();
   std::shared_ptr<const std::string> wallpaper;
-  if (save_preview) {
+  if (preview_mode == RemotePreviewMode::Wallpaper) {
+    std::lock_guard lock(props->video_frame_mutex_);
+    wallpaper = props->wallpaper_preview_;
+  } else if (preview_mode == RemotePreviewMode::Screenshot) {
     std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
-    if (config_center_->UseWallpaperPreview()) wallpaper = props->wallpaper_preview_;
-    if (!wallpaper && props->front_frame_ && !props->front_frame_->empty()) {
+    if (props->front_frame_ && !props->front_frame_->empty()) {
       frame_snapshot = props->front_frame_;
       video_width = props->video_width_;
       video_height = props->video_height_;
-    } else if (!wallpaper && props->thumbnail_frame_ && !props->thumbnail_frame_->empty()) {
+    } else if (props->thumbnail_frame_ && !props->thumbnail_frame_->empty()) {
       frame_snapshot = props->thumbnail_frame_;
       video_width = props->thumbnail_width_;
       video_height = props->thumbnail_height_;
     }
   }
   auto native_renderer = props->GetVideoRenderer();
-  if (save_preview && !wallpaper && !frame_snapshot && native_renderer) {
+  if (preview_mode == RemotePreviewMode::Screenshot && !frame_snapshot && native_renderer) {
     auto native_snapshot = std::make_shared<std::vector<unsigned char>>();
     if (native_renderer->CopyLatestNv12(props->remote_id_,
                                         native_snapshot.get(), &video_width,
@@ -925,6 +927,7 @@ void GuiRuntime::ResetRemoteSessionResources(
     props->back_frame_.reset();
     props->thumbnail_frame_.reset();
     props->wallpaper_preview_.reset();
+    props->wallpaper_assembler_.Reset();
     props->thumbnail_width_ = 0;
     props->thumbnail_height_ = 0;
     props->background_snapshot_time_ = {};

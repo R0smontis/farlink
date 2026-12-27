@@ -959,7 +959,7 @@ void GuiRuntime::HandleRecentConnections() {
         wake_mac_address = props->recent_wake_mac_address_;
       }
       std::shared_ptr<const std::string> wallpaper;
-      if (config_center_->IsSaveRemotePreviews() && config_center_->UseWallpaperPreview()) {
+      if (config_center_->GetRemotePreviewMode() == RemotePreviewMode::Wallpaper) {
         std::lock_guard lock(props->video_frame_mutex_);
         wallpaper = props->wallpaper_preview_;
       }

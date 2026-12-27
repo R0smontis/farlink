@@ -527,7 +527,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     enable_self_hosted_ = config_center_->IsSelfHosted();
     enable_self_hosted_last_ = enable_self_hosted_;
     if (thumbnail_) {
-      thumbnail_->SetSavePreviews(config_center_->IsSaveRemotePreviews());
+      thumbnail_->SetPreviewMode(config_center_->GetRemotePreviewMode());
     }
     SyncPrivacyScreenSettings();
 #ifdef __APPLE__
@@ -2830,29 +2830,39 @@ class FarlinkCoreEngine : public GuiRuntime {
       CloseConnectionPeer();
       signal_rebuild_pending_ = true;
     }
-    if (const auto source = j.find("remote_preview_source"); source != j.end()) {
-      if (!source->is_string()) return -2;
-      const int rc = config_center_->SetRemotePreviewSource(source->get_ref<const std::string&>());
-      if (rc != 0) return rc;
-    }
-    if (const auto setting = j.find("save_remote_previews"); setting != j.end()) {
-      if (!setting->is_boolean()) return -2;
-      const bool enabled = setting->get<bool>();
-      if (config_center_->SetSaveRemotePreviews(enabled) != 0) return -1;
-      if (!enabled) {
-        for (auto& [_, recent] : recent_connections_) recent.image_path.clear();
-      }
-      if (thumbnail_ && thumbnail_->SetSavePreviews(enabled) != 0) return -1;
-    }
     if (j.contains("remote_preview_source") || j.contains("save_remote_previews")) {
+      if ((j.contains("remote_preview_source") && !j["remote_preview_source"].is_string()) ||
+          (j.contains("save_remote_previews") && !j["save_remote_previews"].is_boolean())) return -2;
+      const auto previous_preview_mode = config_center_->GetRemotePreviewMode();
+      const int rc = config_center_->SetRemotePreviewSettings(
+          j.value("save_remote_previews", config_center_->IsSaveRemotePreviews()),
+          j.value("remote_preview_source", std::string(config_center_->GetRemotePreviewSource())));
+      if (rc != 0) return rc;
+      const auto mode = config_center_->GetRemotePreviewMode();
+      if (mode != previous_preview_mode || mode == RemotePreviewMode::Disabled) {
+        // A reload may be deferred while an earlier connection is closing.
+        // Never publish paths from the previous mode in the meantime.
+        for (auto& [_, recent] : recent_connections_) recent.image_path.clear();
+        reload_recent_connections_ = true;
+      }
+      const int result = thumbnail_ ? thumbnail_->SetPreviewMode(mode) : 0;
       std::shared_lock lock(remote_sessions_mutex_);
       for (const auto& [_, session] : remote_sessions_) {
         if (!session || session->closing_) continue;
         std::lock_guard frame_lock(session->video_frame_mutex_);
-        if (!config_center_->IsSaveRemotePreviews()) session->wallpaper_preview_.reset();
-        else if (config_center_->UseWallpaperPreview() && session->wallpaper_preview_)
+        if (mode != RemotePreviewMode::Screenshot) {
+          session->thumbnail_frame_.reset();
+          session->thumbnail_width_ = session->thumbnail_height_ = 0;
+          session->background_snapshot_time_ = {};
+        }
+        if (mode == RemotePreviewMode::Disabled) {
+          session->wallpaper_preview_.reset();
+          session->wallpaper_assembler_.Reset();
+        } else if (mode == RemotePreviewMode::Wallpaper && session->wallpaper_preview_) {
           session->recent_connection_dirty_ = true;
+        }
       }
+      if (result != 0) return -1;
     }
     if (j.contains("privacy_on_connect") &&
         j["privacy_on_connect"].is_boolean()) {
