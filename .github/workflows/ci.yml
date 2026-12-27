@@ -502,7 +502,7 @@ jobs:
 
       - name: Test Android host input and session policy
         working-directory: apps/flutter/android
-        run: bash gradlew --console=plain :app:testReleaseUnitTest -Ptarget-platform=android-arm64
+        run: bash gradlew --console=plain :app:testDebugUnitTest -Ptarget-platform=android-arm64
 
   build-ios:
     name: CI iOS (Flutter + MiniRTC)
