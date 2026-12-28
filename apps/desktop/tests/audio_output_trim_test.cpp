@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "SDL3/SDL.h"
@@ -43,9 +44,21 @@ constexpr int kCapBytes = kAudioOutputQueueCapBytesMono;
 }  // namespace
 
 int main() {
-  SDL_SetHint("SDL_AUDIODRIVER", "dummy");
+  // SDL 3 renamed the hint. Do not let an inherited driver choice make a
+  // headless test probe ALSA, WASAPI or the operator's actual speakers.
+  if (!SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE)) {
+    std::fprintf(stderr, "Failed to select the SDL dummy audio driver\n");
+    return 2;
+  }
   if (!SDL_Init(SDL_INIT_AUDIO)) {
     std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+    return 2;
+  }
+
+  const char* driver = SDL_GetCurrentAudioDriver();
+  if (!driver || std::strcmp(driver, "dummy") != 0) {
+    std::fprintf(stderr, "Unexpected SDL driver: %s\n", driver ? driver : "none");
+    SDL_Quit();
     return 2;
   }
 
