@@ -60,7 +60,7 @@ The server listens on TCP port `9099` by default and creates `farlink-server.db`
 
 ## Desktop MCP
 
-Open **Settings → MCP** on the Windows or macOS controller to copy the Codex CLI command or JSON configuration. [Farlink MCP](apps/mcp/README.md) connects a local stdio client to an existing control window. The operator chooses the device, permission and duration and can pause or revoke access. Keyboard access can also interact with a terminal.
+Open **Settings → MCP** on the Windows or macOS controller to copy the Codex CLI command or JSON configuration. [Farlink MCP](apps/mcp/README.md) connects a local stdio client to an existing control window. The operator chooses the device, permission and duration and can pause or revoke access. Workspace adds remote UI inspection, app launch, optional file transfers and reviewed command jobs through an operator-selected OpenSSH profile. Keyboard access can also interact with a terminal.
 
 ## Build
 

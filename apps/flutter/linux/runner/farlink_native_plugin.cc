@@ -1,4 +1,5 @@
 #include "farlink_native_plugin.h"
+#include <gtk/gtk.h>
 
 #include <algorithm>
 #include <array>
@@ -392,7 +393,36 @@ void FarlinkNativePlugin::HandleMethodCall(FlMethodChannel*, FlMethodCall* call)
   const char* method = fl_method_call_get_name(call);
   FlValue* args = fl_method_call_get_args(call);
   g_autoptr(FlValue) response = nullptr;
-  if (g_strcmp0(method, "registerVideoTexture") == 0) {
+  if (g_strcmp0(method, "openAboutWindow") == 0) {
+    static GtkWidget* about = nullptr;
+    if (!about) {
+      std::string version;
+      ReadString(args, "version", &version);
+      about = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+      g_object_add_weak_pointer(G_OBJECT(about), reinterpret_cast<gpointer*>(&about));
+      gtk_window_set_title(GTK_WINDOW(about), "关于 Farlink");
+      gtk_window_set_resizable(GTK_WINDOW(about), FALSE);
+      gtk_window_set_position(GTK_WINDOW(about), GTK_WIN_POS_CENTER);
+      GtkWidget* column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+      gtk_container_set_border_width(GTK_CONTAINER(column), 28);
+      gtk_container_add(GTK_CONTAINER(about), column);
+      GtkWidget* title = gtk_label_new(nullptr);
+      gtk_label_set_markup(GTK_LABEL(title), "<span size='xx-large'><b>Farlink</b></span>");
+      gtk_container_add(GTK_CONTAINER(column), title);
+      gtk_container_add(GTK_CONTAINER(column), gtk_label_new(("V" + version).c_str()));
+      const char* entries[][2] = {
+        {"github.com/R0smontis/farlink", "https://github.com/R0smontis/farlink"},
+        {"使用指南", "https://github.com/R0smontis/farlink/blob/main/docs/USER_GUIDE.md"},
+        {"《隐私政策》", "https://github.com/R0smontis/farlink/blob/main/PRIVACY.md"},
+        {"《开源许可协议》", "https://github.com/R0smontis/farlink/blob/main/LICENSE"},
+        {"第三方版权声明", "https://github.com/R0smontis/minirtc/blob/main/THIRD_PARTY_NOTICES.md"}};
+      for (const auto& link : entries)
+        gtk_container_add(GTK_CONTAINER(column), gtk_link_button_new_with_label(link[1], link[0]));
+      gtk_widget_show_all(about);
+    }
+    gtk_window_present(GTK_WINDOW(about));
+    response = fl_value_new_int(-1);
+  } else if (g_strcmp0(method, "registerVideoTexture") == 0) {
     std::string remote_id;
     int64_t core_address = 0, setter_address = 0;
     if (ReadString(args, "remoteId", &remote_id) && remote_id.find('\0') == std::string::npos &&

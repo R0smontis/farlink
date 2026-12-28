@@ -777,6 +777,14 @@ class FarlinkCoreFfi {
   final _CreateDart _create;
   final _StartDart _start;
   final _TickDart _tick;
+  late final _StartDart? _pumpMicrophone =
+      _lib.providesSymbol('farlink_core_pump_microphone')
+          ? _lib.lookupFunction<_StartNative, _StartDart>('farlink_core_pump_microphone')
+          : null;
+  bool pumpMicrophone() {
+    final h = _handle;
+    return h != null && _pumpMicrophone?.call(h) == 1;
+  }
   final _DestroyDart _destroy;
   final _StateVersionDart _stateVersion;
   final _SnapshotDart _snapshotJson;

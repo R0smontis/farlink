@@ -22,6 +22,7 @@ struct ServerCapabilities {
   bool account_sync_v1 = false;
   bool auto_mesh_v1 = false;
   bool account_api = false;
+  bool display_invite_v1 = false;
   int presence_version = 1;
 };
 
@@ -396,6 +397,7 @@ inline ServerCapabilities ParseServerCapabilities(const nlohmann::json& login_re
       if (cap == "presence_v2") caps.presence_v2 = true;
       else if (cap == "account_sync_v1") caps.account_sync_v1 = true;
       else if (cap == "auto_mesh_v1") caps.auto_mesh_v1 = true;
+      else if (cap == "display_invite_v1") caps.display_invite_v1 = true;
     }
   }
   return caps;

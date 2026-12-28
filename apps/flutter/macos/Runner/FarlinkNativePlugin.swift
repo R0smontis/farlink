@@ -459,10 +459,9 @@ private final class FarlinkPQRenderer {
     return ref
   }
 
-  func draw(_ image: CVPixelBuffer, layer: CAMetalLayer, headroom: Float,
+  func draw(_ image: CVPixelBuffer, drawable: CAMetalDrawable, headroom: Float,
             finished: @escaping (Bool) -> Void) {
-    guard let drawable = layer.nextDrawable(),
-          let yRef = plane(image, 0, .r16Unorm), let uvRef = plane(image, 1, .rg16Unorm),
+    guard let yRef = plane(image, 0, .r16Unorm), let uvRef = plane(image, 1, .rg16Unorm),
           let y = CVMetalTextureGetTexture(yRef), let uv = CVMetalTextureGetTexture(uvRef),
           let buffer = queue.makeCommandBuffer() else { finished(false); return }
     let pass = MTLRenderPassDescriptor()
@@ -527,12 +526,19 @@ private final class FarlinkHdrView: NSView {
   }
 }
 
+private extension FarlinkFrameLayout {
+  init(_ image: CVPixelBuffer) {
+    self.init(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image),
+              format: CVPixelBufferGetPixelFormatType(image))
+  }
+}
+
 final class FarlinkVideoTexture: NSObject, FlutterTexture {
   private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
   private let hdrLock = NSLock()
   private let hdrQueue = DispatchQueue(label: "cn.farlink.video.pq", qos: .userInteractive)
-  private var hdrPending: CVPixelBuffer?
-  private var lastHdrImage: CVPixelBuffer?
+  private var hdrFrames = FarlinkFramePacer<CVPixelBuffer>()
+  private var hdrScheduled = false
   private var hdrLayer: CAMetalLayer?
   private weak var hdrView: FarlinkHdrView?
   private var hdrHeadroom: Float = 1
@@ -543,6 +549,9 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
   fileprivate func attachHdr(_ view: FarlinkHdrView) {
     hdrView = view
+    // The view is created on the HDR request, often several frames before
+    // negotiation completes. Compile on the serial render queue during it.
+    hdrQueue.async { [weak self] in _ = self?.renderer }
     _ = syncHdr(viewID: view.id)
   }
 
@@ -551,6 +560,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     hdrView = nil
     hdrLock.lock()
     hdrLayer = nil
+    hdrFrames.discardPending()
     hdrStatus = 0
     hdrLock.unlock()
   }
@@ -580,40 +590,58 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     // attached, or before EDR headroom became available.
     let redraw = replaced || resized || headroom != hdrHeadroom || hdrStatus == 0
     hdrHeadroom = headroom
-    if redraw, hdrPending == nil, let image = lastHdrImage { enqueueHdr(image) }
+    if redraw { hdrFrames.redrawIfIdle() }
+    scheduleHdr()
     return hdrStatus
   }
 
   private func submitHdr(_ image: CVPixelBuffer) {
     hdrLock.lock()
-    lastHdrImage = image
-    if hdrLayer != nil { enqueueHdr(image) }
+    if hdrFrames.latest == nil { mailbox.clearPending() }
+    hdrFrames.push(image, layout: FarlinkFrameLayout(image), at: ProcessInfo.processInfo.systemUptime)
+    scheduleHdr()
     hdrLock.unlock()
   }
 
   // Called under hdrLock. Coalesce queued frames, never wait for a drawable
   // or compile shaders on the decode or Flutter platform thread.
-  private func enqueueHdr(_ image: CVPixelBuffer) {
-    let schedule = hdrPending == nil
-    hdrPending = image
-    if schedule { hdrQueue.async { [weak self] in self?.displayHdr() } }
+  private func scheduleHdr() {
+    guard !hdrScheduled, hdrLayer != nil, hdrFrames.hasPending else { return }
+    hdrScheduled = true
+    hdrQueue.async { [weak self] in self?.displayHdr() }
   }
 
   private func displayHdr() {
     hdrSlots.wait()
     hdrLock.lock()
-    let image = hdrPending
-    hdrPending = nil
     let layer = hdrLayer
-    let headroom = hdrHeadroom
     hdrLock.unlock()
-    guard let image, let layer else { hdrSlots.signal(); return }
-    guard let renderer else {
-      hdrLock.lock(); hdrStatus = -1; hdrLock.unlock()
+    // Select the picture after Metal backpressure and shader compilation.
+    // Neither wait holds hdrLock or pins an increasingly stale picture.
+    let renderer = self.renderer
+    let drawable = layer?.nextDrawable()
+    hdrLock.lock()
+    hdrScheduled = false
+    guard let layer, hdrLayer === layer, hdrFrames.hasPending else {
+      scheduleHdr()
+      hdrLock.unlock()
       hdrSlots.signal()
       return
     }
-    renderer.draw(image, layer: layer, headroom: headroom) { [self] success in
+    guard let renderer, let drawable,
+          let image = hdrFrames.pull(at: ProcessInfo.processInfo.systemUptime) else {
+      // Do not count an unavailable drawable as a rendered picture. Leave
+      // its latest image available for the next submission or layout probe.
+      hdrFailures += 1
+      if renderer == nil || hdrFailures >= 3 { hdrStatus = -1 }
+      hdrLock.unlock()
+      hdrSlots.signal()
+      return
+    }
+    let headroom = hdrHeadroom
+    scheduleHdr()
+    hdrLock.unlock()
+    let finished: (Bool) -> Void = { [self] success in
       hdrLock.lock()
       // A completed present on the currently attached layer is authoritative;
       // composited drawables need not provide a presentation timestamp.
@@ -625,11 +653,19 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
       hdrLock.unlock()
       hdrSlots.signal()
     }
+    renderer.draw(image, drawable: drawable, headroom: headroom, finished: finished)
   }
 
   private weak var registry: FlutterTextureRegistry?
 
   var textureId: Int64? { mailbox.registeredID }
+
+  func pullStats() -> [String: Any]? {
+    let now = ProcessInfo.processInfo.systemUptime
+    hdrLock.lock()
+    defer { hdrLock.unlock() }
+    return hdrFrames.latest == nil ? mailbox.sample(at: now) : hdrFrames.sample(at: now)
+  }
 
   init(registry: FlutterTextureRegistry) {
     self.registry = registry
@@ -694,8 +730,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   func deactivate() -> Int64? {
     if let hdrView { detachHdr(hdrView) }
     hdrLock.lock()
-    hdrPending = nil
-    lastHdrImage = nil
+    hdrFrames = FarlinkFramePacer()
     hdrLock.unlock()
     return mailbox.deactivate()
   }
@@ -706,18 +741,22 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
   private func publish(_ buffer: CVPixelBuffer) {
     hdrLock.lock()
-    lastHdrImage = nil
-    hdrPending = nil
+    if hdrFrames.latest != nil { hdrFrames = FarlinkFramePacer() }
     hdrLock.unlock()
-    guard mailbox.publish(buffer) else { return }
-    DispatchQueue.main.async { [weak self] in
+    if mailbox.publish(buffer, layout: FarlinkFrameLayout(buffer)) { notifyVideoFrame() }
+  }
+
+  private func notifyVideoFrame() {
+    FarlinkPlatformRunLoop.perform { [weak self] in
       guard let self, let tid = self.mailbox.takeQueuedWake() else { return }
       self.registry?.textureFrameAvailable(tid)
     }
   }
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    guard let buffer = mailbox.snapshot() else { return nil }
+    let frame = mailbox.consume()
+    if frame.wake { notifyVideoFrame() }
+    guard let buffer = frame.image else { return nil }
     return Unmanaged.passRetained(buffer)
   }
 
@@ -725,13 +764,13 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
     .cacheIntermediates: false, .priorityRequestLow: true,
   ])
 
-  // Read the decoder's latest buffer without draining a wake or taking hdrPending.
+  // Read the decoder's latest buffer without consuming a queued picture.
   // The SDR mailbox may still contain an older image during HDR playback.
   fileprivate func captureJPEG(textureId: Int64, maxWidth: Int, maxHeight: Int)
     -> (bytes: Data, width: Int, height: Int)? {
     guard mailbox.registeredID == textureId else { return nil }
     hdrLock.lock()
-    let hdr = lastHdrImage
+    let hdr = hdrFrames.latest
     let frame = hdr ?? mailbox.snapshot()
     hdrLock.unlock()
     guard let frame else { return nil }
@@ -1095,6 +1134,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private var resizeChrome: CGFloat = 0
   private var lockWindowAspect = false
   private var sessionViewController: FlutterViewController?
+  private var aboutWindow: NSWindow?
   private var fileTransferWindow: FarlinkAuxiliaryWindow?
   private var sessionDrag: (core: UnsafeMutableRawPointer, invoke: FarlinkShellDragViewC)?
   private var savedNormalFrame: NSRect?
@@ -1212,6 +1252,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     }
     registrar.addMethodCallDelegate(instance, channel: channel)
     registrar.register(instance, withId: "cn.farlink.app/hdr")
+    ConnectionHistoryWindow.register(with: registrar.messenger)
+    registrar.register(HomeToolbarFactory(registrar.messenger), withId: HomeToolbarFactory.viewType)
     registrar.register(FarlinkGlassFactory(), withId: "cn.farlink.app/glass")
     return instance
   }
@@ -1334,6 +1376,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     switch call.method {
     case "isMainWindowKey":
       result(window?.isKeyWindow == true)
+    case "isSessionWindowOrdered":
+      guard let target = sessionWindow ?? window,
+            let vc = target.contentViewController as? FlutterViewController,
+            vc.attached(), let id = args["viewId"] as? NSNumber,
+            vc.viewIdentifier == id.int64Value else { result(false); return }
+      // isVisible means ordered on screen, even behind another window.
+      result(!NSApp.isHidden && target.isVisible && !target.isMiniaturized)
     case "showDeviceConfirmation":
       showDeviceConfirmation(args, result: result)
     case "showDeviceActionMenu":
@@ -1344,7 +1393,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         return
       }
       // Begin tracking after returning from Flutter's pointer-up dispatch.
-      DispatchQueue.main.async { [weak view] in
+      FarlinkPlatformRunLoop.perform { [weak view] in
         guard let view, view.window != nil else { result(nil); return }
         // NSMenuItem.target is weak. Keep the target alive through tracking.
         let handler = DeviceActionMenu()
@@ -1354,6 +1403,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         }
         result(selection)
       }
+    case "macHomeToolbarSupported":
+      result(true)
     case "macGlassSupported":
       result(FarlinkGlassFactory.supported)
     case "macInterfacePreference":
@@ -1404,6 +1455,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         return
       }
       result(videoTexture(tid)?.syncHdr(viewID: viewID) ?? -1)
+    case "videoPullStats":
+      guard let remoteId = args["remoteId"] as? String,
+            let id = (args["textureId"] as? NSNumber)?.int64Value else {
+        result(nil)
+        return
+      }
+      result(videoTexture(remoteId: remoteId, textureId: id)?.pullStats())
     case "captureRemoteFrame":
       captureRemoteFrame(args, result: result)
     case "registerVideoTexture":
@@ -1558,6 +1616,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       )
       result(viewId.map { NSNumber(value: $0) })
 
+    case "openAboutWindow":
+      result(openAboutWindow())
+    case "closeAboutWindow":
+      aboutWindow?.close()
+      result(nil)
     case "openFileTransferWindow":
       let title = args["title"] as? String ?? "Farlink"
       let width = (args["width"] as? NSNumber)?.doubleValue ?? 960
@@ -2387,6 +2450,36 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     return vc.viewIdentifier
   }
 
+  private func openAboutWindow() -> Int64? {
+    if let win = aboutWindow, let vc = win.contentViewController as? FlutterViewController {
+      focusWindow(win)
+      return vc.viewIdentifier
+    }
+    guard let main = mainViewController ?? (window?.contentViewController as? FlutterViewController),
+          main.attached(), main.viewIdentifier != 0 else { return nil }
+    let vc = FlutterViewController(engine: main.engine, nibName: nil, bundle: nil)
+    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 362),
+                       styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+    win.title = "关于 Farlink"
+    win.titleVisibility = .hidden
+    win.titlebarAppearsTransparent = true
+    win.titlebarSeparatorStyle = .none
+    win.isReleasedWhenClosed = false
+    win.isMovableByWindowBackground = true
+    win.tabbingMode = .disallowed
+    win.contentViewController = vc
+    // A new Flutter view initially has zero bounds. AppKit adopts those
+    // bounds on attachment unless we restore the intended content size.
+    win.setContentSize(NSSize(width: 280, height: 362))
+    win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+    win.standardWindowButton(.zoomButton)?.isHidden = true
+    win.delegate = self
+    win.center()
+    aboutWindow = win
+    focusWindow(win)
+    return vc.viewIdentifier
+  }
+
   private func openFileTransferWindow(
     title: String, width: Double, height: Double, origin: NSPoint?
   ) -> Int64? {
@@ -2556,6 +2649,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   func windowWillClose(_ notification: Notification) {
+    if let win = notification.object as? NSWindow, win === aboutWindow {
+      let id = (win.contentViewController as? FlutterViewController)?.viewIdentifier
+      aboutWindow = nil
+      detachViewController(from: win)
+      channel.invokeMethod("onAboutWindowClosed", arguments: id)
+      return
+    }
     guard let win = notification.object as? NSWindow, win === fileTransferWindow else { return }
     fileTransferWindow = nil
     detachViewController(from: win)

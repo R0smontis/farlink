@@ -54,6 +54,8 @@ Android 与鸿蒙移动端默认信令连接同样进行 TLS 证书校验。
 
 鸿蒙移动端使用系统 Asset Store 加密保存设备身份及您选择保存的访问密码，明确禁止凭据跨设备同步。设置和连接记录按服务器隔离。远程预览默认关闭，单独确认后从下一次连接起保存一张 640×360 预览；预览保存在应用私有缓存中，不上传，可随时清除，也可能被系统回收。关闭预览或撤回联网授权会清除预览。接收文件保存在应用私有目录，您可在会话中通过系统文件选择器导出。
 
+**桌面端 MCP 授权。** 在已连接的远控窗口中主动授权后，您选择的助手可能收到远端画面、会话指标、窗口和控件内容、应用名称、文件目录与传输记录。使用云端助手时，其服务商可能处理这些内容。可选的 OpenSSH 任务使用您在主控电脑上指定的配置独立连接，命令逐条确认，输出和退出码返回助手。Farlink 在内存中保留本次配对最近 50 条操作的时间、工具与结果。暂停或撤销会清除任务输出并停止本机 SSH 进程，无法撤回已发送的数据或保证远端后台任务停止。
+
 ### 五、移动端权限与授权选择
 
 **隐私授权。** iOS、Android 与鸿蒙移动端 首次使用，或从未提供此选择的旧版升级时，您需阅读本政策、主动勾选并点击同意后，客户端才会登记本机身份、连接信令服务和查询设备在线状态。拒绝后仍可查看设置、离线隐私政策和本地连接记录，远程连接功能暂不可用。未授权时，重新打开或从后台返回应用会再次提示。
@@ -62,7 +64,9 @@ Android 与鸿蒙移动端默认信令连接同样进行 TLS 证书校验。
 
 **系统权限与会话功能。** iOS 客户端作为控制端接收远程电脑的画面与音频，不采集本机屏幕、摄像头或麦克风。局域网访问权限用于连接本地网络中的设备，您可在系统设置中管理。发送文件通过系统文件选择器选择，不要求开放整个文件库。当前 iOS 界面不读取或发送本机剪贴板文本；远端发送的剪贴板文本可在会话中写入本机剪贴板。
 
-Android 客户端同样作为控制端接收远程画面与音频，不采集本机屏幕、摄像头或麦克风。发送及保存文件通过系统文件选择器完成，不要求开放整个文件库。剪贴板文本仅在您主动发送或复制远端文本时传输或写入本机，会话结束时清除应用内缓存的远端剪贴板文本。
+Android 作为控制端时接收远程画面与音频，不采集本机屏幕、摄像头或麦克风。发送及保存文件通过系统文件选择器完成，不要求开放整个文件库。剪贴板文本仅在您主动发送或复制远端文本时传输或写入本机，会话结束时清除应用内缓存的远端剪贴板文本。
+
+**Android 本机被控。** 只有在您开启本次被控、核对连接方并在本机确认后，才会向对方共享整个屏幕，包括通知。普通模式使用系统屏幕共享授权。可选的增强模式使用您授权的 Shizuku 服务创建显示镜像。默认仅观看。远程操作需要您另行开启辅助功能并在本次连接中勾选允许。两种模式均使用系统辅助功能按屏幕坐标发送触摸手势，不读取窗口内容。仅增强模式使用应用切换事件中的包名，为 Shizuku 基础按键指定接收应用。您可以在应用内或共享通知中停止，锁屏或断开也会结束共享。再次连接需重新确认。
 
 Android 远程会话优先使用系统画中画在切换应用后继续显示画面。画中画不可用时，通过前台服务和连接通知保持您已建立的远程连接；后台暂停本地画面渲染和音频播放，不申请悬浮窗权限。通知权限用于提供返回及断开入口，CPU 唤醒锁用于会话后台期间维持连接，返回前台或会话结束时释放。您可以在应用或连接通知中断开，移除应用任务也会结束会话及保活服务。
 
@@ -138,6 +142,8 @@ Default signaling connections on Android and HarmonyOS mobile also validate TLS 
 
 HarmonyOS mobile uses the system Asset Store to encrypt device identities and saved access passwords, with cross-device credential synchronization disabled. Settings and connection records are scoped to the server. Remote previews are off by default. After separate confirmation, one 640×360 preview is saved per connection starting with the next connection. Previews remain in private app cache, are never uploaded, can be cleared and may be reclaimed by the system. Disabling previews or withdrawing network consent clears them. Received files remain in private app storage and can be exported through the system document picker during the session.
 
+**Desktop MCP access.** If you grant access in a connected remote window, the selected assistant may receive remote images, session metrics, window and control contents, app names, directory listings and transfer details. A cloud assistant's provider may process these data. Optional OpenSSH jobs connect separately using a profile you choose on the controller. Each command requires confirmation. The assistant receives output and exit status. Farlink keeps the time, tool and result of up to 50 recent operations in memory. Pausing or revoking clears job output and stops local SSH processes. Data already sent cannot be recalled and remote background tasks may continue.
+
 ### 5. Mobile permissions and consent choices
 
 **Privacy authorization.** On first use of iOS, Android or HarmonyOS mobile, or when upgrading from a version without this choice, you must read this policy, actively select the checkbox and agree before the client registers a local identity, connects to signaling or queries device presence. If you decline, settings, the offline policy and local connection history remain available, while remote connections are unavailable. Without consent, reopening the app or returning from the background presents the notice again.
@@ -146,7 +152,9 @@ HarmonyOS mobile uses the system Asset Store to encrypt device identities and sa
 
 **System permissions and session features.** The iOS client receives remote computer screens and audio as a controller; it does not capture the local screen, camera or microphone. Local network access supports connections to devices on your network and can be managed in system settings. File sending uses the system document picker without requiring access to the entire file library. The current iOS interface does not read or send local clipboard text. Text sent by the remote device may be written to the local clipboard during a session.
 
-The Android client also receives remote screens and audio as a controller and does not capture the local screen, camera or microphone. Sending and saving files uses the system document picker without requiring access to the entire file library. Clipboard text is transmitted or written locally only when you explicitly send text or copy remote text. The app clears cached remote clipboard text when the session ends.
+When acting as a controller, the Android client receives remote screens and audio without capturing the local screen, camera or microphone. Sending and saving files uses the system document picker without requiring access to the entire file library. Clipboard text is transmitted or written locally only when you explicitly send text or copy remote text. The app clears cached remote clipboard text when the session ends.
+
+**Hosting on Android.** Sharing starts only after you enable hosting and approve the requester locally. It includes the entire screen and notifications. Standard mode uses Android screen sharing consent. Optional enhanced mode uses an authorized Shizuku service to mirror the display. The default is view-only. Remote control requires you to enable the accessibility service and explicitly allow control for this connection. Both modes use Android accessibility gestures at screen coordinates without reading window contents. Only enhanced mode uses package names from app change events to target basic keyboard input through Shizuku. Use the app or sharing notification to stop. Locking the screen or disconnecting ends sharing. Reconnecting requires fresh approval.
 
 Android remote sessions prefer system picture-in-picture to continue displaying video when you switch apps. If picture-in-picture is unavailable, a foreground service and connection notification maintain the remote connection you have established. Local video rendering and audio playback pause in the background; no overlay permission is requested. Notification permission provides return and disconnect actions. A CPU wake lock helps maintain the connection while the session is backgrounded and is released on foreground return or session end. You can disconnect in the app or its connection notification; removing the app task also ends the session and its foreground service.
 

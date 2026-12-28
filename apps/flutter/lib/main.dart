@@ -10,17 +10,21 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'core/connection_history.dart';
 import 'core/farlink_controller.dart';
 import 'core/farlink_models.dart';
 import 'theme/farlink_theme.dart';
 import 'ui/app_lock_host.dart';
 import 'ui/widgets/farlink_toast.dart';
 import 'ui/widgets/desktop_control_cursor.dart';
+import 'ui/dialogs/android_host_consent.dart';
 import 'ui/dialogs/file_transfer_dialog.dart';
 import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
 import 'ui/split_home/incoming_confirmation_prompt.dart';
 import 'ui/split_home/split_home_shell.dart';
+import 'ui/split_home/about_window.dart';
+import 'core/native_bridge.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -105,8 +109,11 @@ Widget _buildThemedShadApp(
       theme: buildFarlinkTheme(resolvedBrightness, accent: accentColor),
 
       builder: (_, child) {
-        final navigator = child ?? const SizedBox.shrink();
-        final content = home is StandaloneFileTransferHost
+        final routes = child ?? const SizedBox.shrink();
+        final navigator = Platform.isAndroid
+            ? AndroidConsentTheme(child: routes)
+            : routes;
+        final content = home is StandaloneFileTransferHost || home is FarlinkAboutPage
             ? navigator
             : FarlinkToastLayer(
                 sessionWindow: home is _FarlinkSessionHost,
@@ -128,7 +135,7 @@ Widget _buildThemedShadApp(
           ),
         );
       },
-      home: home,
+      home: Platform.isAndroid ? AndroidHostConsent(child: home) : home,
     ),
   );
 }
@@ -242,13 +249,24 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     with WidgetsBindingObserver {
   static const _mainMenu = MethodChannel('cn.farlink.app/main_menu');
   int? _mainViewId;
+  void _aboutChanged() { if (mounted) setState(() {}); }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    FarlinkNativeBridge.aboutView.addListener(_aboutChanged);
     if (Platform.isMacOS) {
+      ConnectionHistory.attach(ref);
       _mainMenu.setMethodCallHandler((call) async {
+        if (call.method == 'openAbout') {
+          if (mounted) {
+            await FarlinkNativeBridge.openAboutWindow(
+              ref.read(farlinkControllerProvider).snapshot.local.versionLabel,
+            );
+          }
+          return;
+        }
         if (call.method != 'openSettings') throw MissingPluginException();
         if (mounted && !ref.read(farlinkControllerProvider).appLocked) {
           ref.read(farlinkControllerProvider.notifier).openSettings();
@@ -259,7 +277,11 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
 
   @override
   void dispose() {
-    if (Platform.isMacOS) _mainMenu.setMethodCallHandler(null);
+    if (Platform.isMacOS) {
+      _mainMenu.setMethodCallHandler(null);
+      ConnectionHistory.dispose();
+    }
+    FarlinkNativeBridge.aboutView.removeListener(_aboutChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -278,8 +300,10 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     );
     final dispatcher = WidgetsBinding.instance.platformDispatcher;
     final views = dispatcher.views;
+    final aboutId = FarlinkNativeBridge.aboutView.value;
+    final aboutView = aboutId == null ? null : dispatcher.view(id: aboutId);
     final mainViewId = resolveMainViewId(
-      views: views.map(
+      views: views.where((v) => v.viewId != aboutId).map(
         (v) => (viewId: v.viewId, hasSize: v.physicalSize != Size.zero),
       ),
       implicitViewId: dispatcher.implicitView?.viewId,
@@ -309,6 +333,14 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
             key: ValueKey('main-view-${mainView.viewId}'),
             view: mainView,
             child: const FarlinkApp(popOutSessions: true),
+          ),
+        if (aboutView != null)
+          View(
+            key: ValueKey('about-view-${aboutView.viewId}'),
+            view: aboutView,
+            child: Consumer(builder: (context, ref, _) => _buildThemedShadApp(
+              context, ref, home: const FarlinkAboutPage(), enableAppLock: false,
+            )),
           ),
         if (sessionView != null)
           View(
@@ -372,11 +404,35 @@ class _FarlinkRootHost extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (hasSession, sessionViewId) = ref.watch(
+    final (hasSession, sessionViewId, preparingDisplay) = ref.watch(
       farlinkControllerProvider.select(
-        (value) => (value.activeSession != null, value.sessionViewId),
+        (value) => (value.activeSession != null, value.sessionViewId, value.preparingDisplay),
       ),
     );
+    if (preparingDisplay && hasSession) {
+      final controller = ref.read(farlinkControllerProvider.notifier);
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) unawaited(controller.disconnectActiveSession());
+        },
+        child: ColoredBox(
+          color: ShadTheme.of(context).colorScheme.background,
+          child: Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(LucideIcons.monitorSmartphone, size: 40),
+              const SizedBox(height: 18),
+              const Text('正在连接无线副屏…'),
+              const SizedBox(height: 16),
+              ShadButton.outline(
+                onPressed: () => controller.disconnectActiveSession(),
+                child: const Text('取消'),
+              ),
+            ]),
+          ),
+        ),
+      );
+    }
     final renderInlineSession =
         hasSession && (!popOutSessions || sessionViewId == null);
     ref.listen(

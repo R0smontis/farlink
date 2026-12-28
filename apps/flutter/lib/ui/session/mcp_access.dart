@@ -6,6 +6,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/mcp/agent_session.dart';
 import '../../core/mcp/pairing.dart';
+import '../../core/mcp/jobs.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 
@@ -53,6 +54,14 @@ class McpAccessState extends State<McpAccess> {
         if (ctrl.mounted) ctrl.releaseSessionInput();
       },
       confirmTerminal: _confirmTerminal,
+      workspaceCommand: ctrl.agentWorkspaceCommand,
+      sessionInfo: ctrl.agentSessionInfo,
+      confirmWorkspace: (title, details) => _confirmOperation(
+        title,
+        '当前远控设备为「${ctrl.agentTarget()?.name ?? ''}」。请核对下方内容。',
+        details,
+        '允许这一次',
+      ),
     )..addListener(_changed);
     _poll = Timer.periodic(
       const Duration(milliseconds: 1250),
@@ -131,12 +140,15 @@ class McpAccessState extends State<McpAccess> {
                 switch (mode) {
                   AgentPermission.view => true,
                   AgentPermission.control => session.mouse || session.keyboard,
-                  AgentPermission.terminal => session.keyboard,
+                  AgentPermission.terminal ||
+                  AgentPermission.workspace => session.keyboard,
                 },
           )
           .toList();
       var chosen = choices.last;
       var minutes = 15;
+      var files = false;
+      var sshAlias = '';
       final permitted = await showShadDialog<bool>(
         context: context,
         builder: (dialog) => StatefulBuilder(
@@ -163,7 +175,12 @@ class McpAccessState extends State<McpAccess> {
                   child: const Text('拒绝'),
                 ),
                 ShadButton(
-                  onPressed: () => Navigator.pop(dialog, true),
+                  onPressed:
+                      chosen == AgentPermission.workspace &&
+                          sshAlias.isNotEmpty &&
+                          !validSshAlias(sshAlias)
+                      ? null
+                      : () => Navigator.pop(dialog, true),
                   child: const Text('仅允许本次'),
                 ),
               ],
@@ -209,7 +226,13 @@ class McpAccessState extends State<McpAccess> {
                           option(
                             mode.label,
                             mode == chosen,
-                            () => update(() => chosen = mode),
+                            () => update(() {
+                              chosen = mode;
+                              if (mode != AgentPermission.workspace) {
+                                files = false;
+                                sshAlias = '';
+                              }
+                            }),
                           ),
                       ],
                     ),
@@ -221,7 +244,41 @@ class McpAccessState extends State<McpAccess> {
                         '允许 AI 查看画面、操作鼠标和键盘。键盘可向任意窗口输入，包括终端。请只授权可信的助手。',
                       AgentPermission.terminal =>
                         '允许 AI 查看画面和操作鼠标键盘。终端工具的每条命令都需单独确认。普通键盘操作同样能输入命令。',
+                      AgentPermission.workspace =>
+                        '包含键鼠和终端确认权限。AI 还可读取远端窗口、控件内容和应用列表，直接操作控件。内容可能发送到 AI 服务。',
                     }, style: TextStyle(color: t.textSecondary, fontSize: 13)),
+                    if (chosen == AgentPermission.workspace) ...[
+                      const SizedBox(height: 12),
+                      ShadCheckbox(
+                        value: files,
+                        onChanged: (value) => update(() => files = value),
+                        label: const Text('允许使用已授权的文件互传'),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '可查看远端目录和传输列表。创建目录、上传和下载需逐次确认。',
+                        style: TextStyle(color: t.textSecondary, fontSize: 12),
+                      ),
+                      const SizedBox(height: 12),
+                      ShadInput(
+                        key: const ValueKey('mcp-ssh-profile'),
+                        placeholder: const Text('可选 · 本机 OpenSSH 主机别名'),
+                        onChanged: (text) =>
+                            update(() => sshAlias = text.trim()),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        sshAlias.isNotEmpty && !validSshAlias(sshAlias)
+                            ? '仅填写主机别名，勿输入密码、参数或私钥。'
+                            : '留空关闭 SSH。请确认别名对应此设备，SSH 独立连接且使用配置中的账号权限。每条命令单独确认，输出会返回给 AI。',
+                        style: TextStyle(
+                          color: sshAlias.isNotEmpty && !validSshAlias(sshAlias)
+                              ? t.warning
+                              : t.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 14),
                     Wrap(
                       spacing: 6,
@@ -259,6 +316,8 @@ class McpAccessState extends State<McpAccess> {
           session.binding,
           chosen,
           Duration(minutes: minutes),
+          files: files,
+          sshAlias: sshAlias,
         );
         if (!ok && mounted) ctrl.emitToast('配对已过期或会话已变化，请重新申请', isError: true);
       }
@@ -270,7 +329,19 @@ class McpAccessState extends State<McpAccess> {
     }
   }
 
-  Future<bool> _confirmTerminal(String command) async {
+  Future<bool> _confirmTerminal(String command) => _confirmOperation(
+    '发送到远端终端？',
+    '请确认远端光标位于正确的终端中。允许后将输入以下内容并按回车。',
+    command,
+    '发送这一条',
+  );
+
+  Future<bool> _confirmOperation(
+    String title,
+    String detail,
+    String command,
+    String accept,
+  ) async {
     if (!mounted || _dialog || !widget.canPrompt()) return false;
     _dialog = true;
     widget.onDialog(true);
@@ -281,8 +352,8 @@ class McpAccessState extends State<McpAccess> {
             builder: (dialog) {
               _commandRoute = ModalRoute.of(dialog);
               return ShadDialog.alert(
-                title: const Text('发送到远端终端？'),
-                description: const Text('请确认远端光标位于正确的终端中。允许后将输入以下内容并按回车。'),
+                title: Text(title),
+                description: Text(detail),
                 actions: [
                   ShadButton.outline(
                     onPressed: () => Navigator.pop(dialog, false),
@@ -290,7 +361,7 @@ class McpAccessState extends State<McpAccess> {
                   ),
                   ShadButton(
                     onPressed: () => Navigator.pop(dialog, true),
-                    child: const Text('发送这一条'),
+                    child: Text(accept),
                   ),
                 ],
                 child: ConstrainedBox(
@@ -313,6 +384,59 @@ class McpAccessState extends State<McpAccess> {
     } finally {
       _commandRoute = null;
       timer.cancel();
+      if (mounted) {
+        _dialog = false;
+        widget.onDialog(false);
+      }
+    }
+  }
+
+  Future<void> _showAudit() async {
+    if (_dialog || !widget.canPrompt()) return;
+    _dialog = true;
+    widget.onDialog(true);
+    final rows = agent.audit.reversed.toList();
+    try {
+      await showShadDialog<void>(
+        context: context,
+        builder: (dialog) {
+          return ShadDialog(
+            title: const Text('本次 MCP 操作'),
+            description: const Text('最近 50 条记录。仅本次配对可见，不保存命令、路径、画面或输出。'),
+            actions: [
+              ShadButton.outline(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('关闭'),
+              ),
+            ],
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 260),
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final row in rows)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Text(
+                          [
+                            DateTime.parse(
+                              row['time'] as String,
+                            ).toLocal().toString().substring(11, 19),
+                            row['tool'],
+                            row['outcome'],
+                          ].join('   '),
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
       if (mounted) {
         _dialog = false;
         widget.onDialog(false);
@@ -385,6 +509,7 @@ class McpAccessState extends State<McpAccess> {
                 agent.paused ? agent.resume : agent.pause,
                 primary: true,
               ),
+              action('记录', () => unawaited(_showAudit())),
               action('撤销', agent.revoke),
             ] else if (agent.pending)
               const Padding(padding: EdgeInsets.all(6), child: Text('MCP 正在配对'))

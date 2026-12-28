@@ -352,6 +352,7 @@ std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand) {
 void GuiRuntime::BeginShutdown() {
   if (stopping_) return;
   stopping_ = true;
+  gamepad_host_.Stop();
   microphone_playback_allowed_ = false;
   WithdrawMicrophonePlayback();
   shutdown_report_at_ =

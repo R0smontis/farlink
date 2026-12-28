@@ -429,6 +429,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     std::unique_lock lock(connection_status_mutex_);
     connection_status_.erase(remote_id);
     incoming_sessions_.Remove(remote_id);
+    gamepad_host_.Release(remote_id);
 #ifdef _WIN32
     trackpad::Release(remote_id);
     devices_.SuperScreenOwnerDisconnected(remote_id);

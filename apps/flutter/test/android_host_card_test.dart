@@ -83,6 +83,124 @@ Future<void> _tap(WidgetTester tester, String text) async {
 }
 
 void main() {
+  testWidgets('resume needs an interrupted local grant and explicit approval', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    final paused = {
+      ..._state('viewing'),
+      'canResume': true,
+      'inputAvailable': true,
+    };
+    await _open(
+      tester,
+      handler: (call) async {
+        calls.add(call.method);
+        return paused;
+      },
+    );
+    expect(find.text('重新允许控制'), findsOneWidget);
+    expect(find.textContaining('重新连接并勾选'), findsNothing);
+    await _tap(tester, '重新允许控制');
+    expect(calls, ['status', 'resumeControl']);
+    expect(find.text('对方正在观看'), findsOneWidget);
+    for (final extra in [
+      {'watchRequested': true},
+      {'inputAvailable': false},
+      {'canResume': false},
+      {'phase': 'controlling'},
+    ]) {
+      await _changed(tester, {...paused, ...extra});
+      expect(find.text('重新允许控制'), findsNothing);
+    }
+    expect(find.text('停止被控'), findsOneWidget);
+  });
+
+  testWidgets('an input permission change cannot upgrade an active viewer', (
+    tester,
+  ) async {
+    const service = 'Farlink 测试版远程输入 / Preview input';
+    final calls = <String>[];
+    await _open(
+      tester,
+      size: const Size(360, 760),
+      handler: (call) async {
+        calls.add(call.method);
+        return {..._state('off'), 'inputLabel': service};
+      },
+    );
+    expect(find.textContaining(service), findsOneWidget);
+    await _changed(tester, {..._state('viewing'), 'inputLabel': service});
+    expect(find.textContaining(service), findsOneWidget);
+    expect(find.textContaining('请停止被控'), findsOneWidget);
+    await _changed(tester, {..._state('viewing'), 'inputAvailable': true});
+    expect(find.text('对方正在观看'), findsOneWidget);
+    expect(find.textContaining('重新连接并勾选'), findsOneWidget);
+    expect(find.text('对方正在控制'), findsNothing);
+    await _changed(tester, {..._state('viewing'), 'watchRequested': true});
+    expect(find.textContaining('选择了观看模式'), findsOneWidget);
+    expect(find.textContaining('请停止被控'), findsNothing);
+    expect(calls, ['status']);
+  });
+
+  testWidgets('Shizuku is opt-in and locked for the current invitation', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await _open(
+      tester,
+      size: const Size(370, 780),
+      handler: (call) async {
+        calls.add(call.method);
+        final enabled = call.method == 'enableEnhanced';
+        return {
+          ..._state(enabled ? 'waiting' : 'off'),
+          'enhanced': enabled,
+          'canEnhance': true,
+          'shizukuReady': true,
+        };
+      },
+    );
+    final toggle = find.byKey(const ValueKey('host-enhancement'));
+    expect(tester.widget<ShadSwitch>(toggle).value, isFalse);
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('最高 120 帧'), findsOneWidget);
+    await _tap(tester, '开启本次被控');
+    expect(calls.last, 'enableEnhanced');
+    expect(toggle, findsNothing);
+    expect(find.text('已选择 Shizuku 增强模式'), findsOneWidget);
+    await _tap(tester, '停止被控');
+    expect(tester.widget<ShadSwitch>(toggle).value, isFalse);
+  });
+
+  testWidgets('unavailable Shizuku never silently starts a different mode', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await _open(
+      tester,
+      handler: (call) async {
+        calls.add(call.method);
+        return {..._state('off'), 'canEnhance': true, 'shizukuReady': false};
+      },
+    );
+    final toggle = find.byKey(const ValueKey('host-enhancement'));
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无线调试'), findsOneWidget);
+    final start = find.ancestor(
+      of: find.text('开启本次被控'),
+      matching: find.byType(ShadButton),
+    );
+    expect(tester.widget<ShadButton>(start).enabled, isFalse);
+    expect(calls, ['status']);
+  });
+
   testWidgets(
     'Android tablet enables once and reveals only the requested password',
     (tester) async {
@@ -185,6 +303,14 @@ void main() {
       }.entries) {
         await _changed(tester, _state(phase.key));
         expect(find.text(phase.value), findsOneWidget);
+        expect(
+          find.textContaining('此页面不接受远程操作'),
+          phase.key == 'controlling' ? findsOneWidget : findsNothing,
+        );
+        expect(
+          find.textContaining('本次仅共享画面'),
+          phase.key == 'viewing' ? findsOneWidget : findsNothing,
+        );
         expect(find.text('停止被控'), findsOneWidget);
         expect(find.text('查看直连密码'), findsNothing);
       }

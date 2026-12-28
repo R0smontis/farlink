@@ -27,6 +27,9 @@ public final class HostProjectionService extends Service {
     interface Listener {
         /** Capture thread. Borrowed direct RGBA, valid only until this call returns. */
         void onFrame(long ticket, ByteBuffer rgba, int width, int height, int rowStride);
+        int onEncoded(long ticket, ByteBuffer data, HostCapturePlan plan, boolean enhanced,
+                long pts, int kind, long generation);
+        void onConfigured(long ticket, long requestId, int fps);
 
         /** Main thread, after the last frame has returned and capture has been released. */
         void onStopped(long ticket, String reason);
@@ -45,6 +48,7 @@ public final class HostProjectionService extends Service {
         final String id = UUID.randomUUID().toString();
         final AtomicReference<String> reason = new AtomicReference<>();
         final Runnable timeout = () -> stop("service_timeout");
+        final boolean enhanced;
         Intent grant;
         HostProjectionService owner; // Main thread only.
 
@@ -52,6 +56,7 @@ public final class HostProjectionService extends Service {
             this.ticket = ticket;
             this.listener = listener;
             this.grant = grant;
+            enhanced = grant == null;
         }
 
         void stop(String why) {
@@ -76,9 +81,20 @@ public final class HostProjectionService extends Service {
             MAIN.post(() -> listener.onStopped(ticket, "permission_denied"));
             return;
         }
-        Request next = new Request(ticket, listener, new Intent(data));
+        launch(context, new Request(ticket, listener, new Intent(data)));
+    }
+
+    static void startEnhanced(Context context, long ticket, Listener listener) {
+        if (!HostEnhancement.authorized()) {
+            MAIN.post(() -> listener.onStopped(ticket, "enhancement_unavailable"));
+            return;
+        }
+        launch(context, new Request(ticket, listener, null));
+    }
+
+    private static void launch(Context context, Request next) {
         if (!ACTIVE.compareAndSet(null, next)) {
-            MAIN.post(() -> listener.onStopped(ticket, "projection_busy"));
+            MAIN.post(() -> next.listener.onStopped(next.ticket, "projection_busy"));
             return;
         }
         MAIN.postDelayed(next.timeout, 10000);
@@ -94,6 +110,25 @@ public final class HostProjectionService extends Service {
             Log.w(TAG, "Cannot launch projection service", failure);
             next.stop("service_start_failed");
         }
+    }
+
+    static void settings(long ticket, int quality, int fps, long requestId) {
+        Request current = ACTIVE.get();
+        if (current == null || current.ticket != ticket || current.reason.get() != null ||
+                current.owner == null || quality < 0 || quality > 2
+                || (fps != 30 && fps != 60 && fps != 90 && fps != 120 && fps != 144)) return;
+        HostProjectionService service = current.owner;
+        HostProjectionCapture capture = service.capture;
+        if (capture != null) service.worker.post(() -> capture.settings(quality, fps, requestId));
+    }
+
+    // Only called from the main thread after the peer gate granted control.
+    static IHostMirror input(long ticket) {
+        Request current = ACTIVE.get();
+        if (current == null || !current.enhanced || current.ticket != ticket
+                || current.reason.get() != null || current.owner == null
+                || current.owner.capture == null) return null;
+        return current.owner.capture.input();
     }
 
     static void stop(long ticket) {
@@ -192,7 +227,10 @@ public final class HostProjectionService extends Service {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION, builder.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            int type = request.enhanced && Build.VERSION.SDK_INT >= 34
+                    ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            startForeground(NOTIFICATION, builder.build(), type);
         } else {
             startForeground(NOTIFICATION, builder.build());
         }

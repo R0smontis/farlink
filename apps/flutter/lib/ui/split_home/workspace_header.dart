@@ -21,6 +21,8 @@ import '../widgets/macos_surface.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/windows_fluent.dart';
 import 'home_devices_provider.dart';
+import 'about_window.dart';
+import 'macos_home_toolbar.dart';
 import 'status_detail_popover.dart';
 import 'windows_home_layout.dart';
 
@@ -31,6 +33,8 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   const WorkspaceHeader({
     super.key,
     this.onAddFavorite,
+    this.onDeviceInfo,
+    this.onShowUpdates,
     required this.onOpenAccount,
     required this.onRenameDevice,
     required this.onDeleteDevice,
@@ -38,7 +42,9 @@ class WorkspaceHeader extends ConsumerStatefulWidget {
   });
 
   final VoidCallback onOpenAccount;
+  final ValueChanged<DeviceEntry>? onDeviceInfo;
   final VoidCallback? onAddFavorite;
+  final VoidCallback? onShowUpdates;
   final void Function(DeviceEntry device) onRenameDevice;
   final void Function(DeviceEntry device) onDeleteDevice;
   final void Function(DeviceEntry device)? onEditPreferences;
@@ -54,6 +60,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
   final _deviceMoreCtrl = ShadPopoverController();
   bool _menuTracking = false;
   bool? _mainIsKey;
+  bool? _nativeToolbar;
 
   @override
   void initState() {
@@ -61,7 +68,20 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
     if (_useMacHeader) {
       WidgetsBinding.instance.addObserver(this);
       unawaited(_readInitialFocus());
+      unawaited(_probeToolbar());
     }
+  }
+
+  Future<void> _probeToolbar() async {
+    var supported = false;
+    try {
+      supported = await _native.invokeMethod<bool>('macHomeToolbarSupported') == true;
+    } on MissingPluginException {
+      // Older hosts keep the in-window Flutter controls.
+    } on PlatformException {
+      // The main window may already be closing.
+    }
+    if (mounted) setState(() => _nativeToolbar = supported);
   }
 
   // AppKit may have sent its first key-window notification before this
@@ -174,6 +194,12 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
     final macInk = isMac ? ink.withValues(alpha: strength) : null;
     final toolInk = isMac ? ink.withValues(alpha: .6 * strength) : null;
     final actionButtons = <Widget>[
+      if (!isMac || _nativeToolbar == false)
+        Semantics(label: '关于 Farlink', button: true, child: _CapsuleIconButton(
+          icon: HomeGlyph.about, color: toolInk,
+          onTap: () => unawaited(showFarlinkAbout(context,
+            ref.read(farlinkControllerProvider).snapshot.local.versionLabel)),
+        )),
       ShadPopover(
         controller: _statusPopoverCtrl,
         anchor: const ShadAnchorAuto(offset: Offset(0, 8)),
@@ -281,7 +307,15 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
       child: Row(
         children: [
           Expanded(child: pageTitle),
-          if (isMac)
+          if (isMac && _nativeToolbar == null)
+            const SizedBox(width: 168, height: 36)
+          else if (isMac && _nativeToolbar == true)
+            MacHomeToolbar(
+              onAccount: widget.onOpenAccount,
+              onDeviceInfo: widget.onDeviceInfo,
+              onShowUpdates: widget.onShowUpdates,
+            )
+          else if (isMac)
             MacGlassSurface(
               radius: 19,
               capsule: true,

@@ -13,7 +13,8 @@ struct MiniRtcPeer {
 
 extern "C" int MiniRtcSendReliableDataFrame(MiniRtcPeerPtr* peer, const char* data,
                                              size_t size, const char* stream) {
-  assert(stream == std::string_view(crossdesk::kKeyboardStream));
+  assert(stream == std::string_view(crossdesk::kKeyboardStream) ||
+         stream == std::string_view(crossdesk::kControlStream));
   ++peer->sends;
   peer->wire.assign(data, size);
   return peer->result;
@@ -143,6 +144,36 @@ void CheckAccess() {
   });
 }
 
+void CheckWorkspace() {
+  Session s;
+  Json desktop{{"op","agent_automation"},{"media_binding",7},
+               {"arguments", {{"operation","windows"}}}};
+  const auto request = s.Run(desktop);
+  assert(request.at("ok") == true);
+  const auto wire = Json::parse(s.transport.wire);
+  assert(wire.at("method") == "desktop" && wire.at("arguments").at("operation") == "windows");
+  assert(wire.at("id") > UINT32_MAX && wire.at("id") == request["request_id"]);
+  Json poll{{"op","agent_result"},{"media_binding",7},{"request_id",wire.at("id")}};
+  s.automation_results_.push_back("unrelated");
+  assert(s.Run(poll).at("pending") == true);
+  s.agent_automation_result_ = R"({"ok":true,"snapshot_id":"ui_123"})";
+  assert(s.Run(poll).at("snapshot_id") == "ui_123");
+  assert(s.automation_results_.size() == 1);
+  Reject(s, poll);
+  auto invalid = desktop;
+  invalid["arguments"]["operation"] = "shell";
+  Reject(s, invalid);
+  s.watch_only_ = true;
+  Reject(s, desktop);
+  Reject(s, Json{{"op","agent_files"},{"media_binding",7}});
+  s.watch_only_ = false;
+  s.Report(true, false);
+  Reject(s, desktop);
+  s.Report(true, true);
+  s.media_binding_ = 8;
+  Reject(s, desktop);
+}
+
 void CheckRequests() {
   Session s;
   for (auto request : {access, commit}) {
@@ -191,4 +222,5 @@ void CheckRequests() {
 int main() {
   CheckAccess();
   CheckRequests();
+  CheckWorkspace();
 }

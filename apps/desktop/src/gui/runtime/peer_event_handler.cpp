@@ -255,6 +255,24 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     runtime->password_change_result_uncertain_ = runtime->password_change_recovery_ &&
                                                 !runtime->password_change_succeeded_;
     runtime->password_change_result_ready_ = true;
+#ifdef __APPLE__
+  } else if (type == "display_invite_result") {
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      if (runtime->peer_events_.get() != handler || !runtime->signal_connected_.load()) return;
+    }
+    if (!j.contains("to") || !j["to"].is_string() || !j.contains("nonce") || !j["nonce"].is_string() ||
+        !j.contains("status") || !j["status"].is_string()) return;
+    const auto& status = j["status"].get_ref<const std::string&>();
+    if (status != "sent" && status != "offline" && status != "unavailable" && status != "rate_limited") return;
+    std::lock_guard lock(runtime->account_state_mutex_);
+    auto it = runtime->display_invitations_.find(j["to"].get_ref<const std::string&>());
+    if (it != runtime->display_invitations_.end() && it->second.nonce == j["nonce"].get_ref<const std::string&>() &&
+        it->second.generation == runtime->account_session_generation_ && handler->IsActive()) {
+      it->second.status = status;
+      runtime->account_ui_dirty_.store(true, std::memory_order_release);
+    }
+#endif
   } else if (type == "account_device_joined" ||
              type == "account_device_updated" ||
              type == "account_device_revoked") {
@@ -422,6 +440,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->media_binding_ = ++GuiRuntime::RemoteSession::next_media_binding_;
       runtime->StopSessionMicrophone(*props, false);
       props->host_true_color_ready_ = false;
+      props->gamepad_ticket_ = 0;
+      props->voice_route_ = 0;
       props->supports_microphone_playback_ = false;
       props->host_microphone_allowed_ = false;
       props->supports_settings_sync_ = false;
@@ -735,6 +755,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
       {
         std::unique_lock lock(runtime->connection_status_mutex_);
         replaced = runtime->incoming_sessions_.RetireReplaced(remote_id, controller_instance);
+        if (replaced) runtime->gamepad_host_.Release(remote_id);
 #ifdef _WIN32
         if (replaced) trackpad::Release(remote_id);
 #endif
@@ -750,6 +771,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         if (new_ticket) runtime->preview_subscriptions_.Remove(remote_id);
       } else {
         runtime->incoming_sessions_.Remove(remote_id);
+        runtime->gamepad_host_.Release(remote_id);
 #ifdef _WIN32
         trackpad::Release(remote_id);
 #endif
@@ -794,6 +816,7 @@ void GuiRuntime::UpdateControllerMedia(const std::string& remote_id, bool video,
     if (video == was_viewing) return;
     if (!video) {
       cursor_modes_.RemoveController(remote_id);
+      gamepad_host_.Release(remote_id);
 #ifdef _WIN32
       trackpad::Release(remote_id);
 #endif
@@ -955,7 +978,8 @@ void PeerEventHandler::OnNetStatusReport(
 }
 std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
     const std::vector<DisplayResolutionPreference>& preferences,
-    bool direct_controller, const std::vector<DisplayResolutionInfo>* resolutions, bool data_only) {
+    bool direct_controller, const std::vector<DisplayResolutionInfo>* resolutions, bool data_only,
+    const std::string& for_controller) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, kClientPlatform);
   std::snprintf(action.i.capture_method, sizeof(action.i.capture_method), "%s",
@@ -997,7 +1021,17 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
 #endif
   action.i.supports_display_mode_restore =
       owns_capture && interactive_desktop_ready && !action.display_resolutions.empty();
+  if (owns_capture && interactive_desktop_ready && !for_controller.empty() && pad::Available()) {
+    std::shared_lock lock(connection_status_mutex_);
+    auto row = incoming_sessions_.rows().find(for_controller);
+    if (row != incoming_sessions_.rows().end()) action.i.gamepad_ticket = row->second.ticket;
+  }
   action.i.supports_microphone_playback = owns_capture && MicrophonePlaybackSupported();
+#ifdef _WIN32
+  action.i.voice_route = unattended_host_ || !owns_capture ? 3 :
+      (MicrophonePlaybackUnavailable() ? 2 : 1);
+  action.i.supports_microphone_playback = action.i.voice_route == 1;
+#endif
   action.i.microphone_playback_allowed = action.i.supports_microphone_playback &&
       microphone_playback_allowed_.load();
   action.i.true_color_444_ready = owns_capture && HostTrueColorReady();
@@ -1090,7 +1124,7 @@ void GuiRuntime::AnnounceHostCapabilities(const std::string& id) {
   // frame on the host's link; cloud controllers receive the same capabilities
   // without the station address.
   const bool direct_controller = id.rfind("lan/", 0) == 0;
-  const auto message = BuildHostInformation(false, {}, direct_controller);
+  const auto message = BuildHostInformation(false, {}, direct_controller, nullptr, false, id);
   const int ret = SendControllerData(id, message.data(), message.size(), control_data_label_.c_str());
   if (ret != 0) LOG_WARN("Host information send failed, ret={}", ret);
 }

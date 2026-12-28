@@ -103,6 +103,8 @@ func (h *Hub) dispatch(c *Client, typeName string, msg map[string]any) {
 		h.handlePresenceSubscribe(c, msg)
 	case "presence_unsubscribe":
 		h.handlePresenceUnsubscribe(c, msg)
+	case "display_invite":
+		h.handleDisplayInvite(c, msg)
 	case "join_transmission":
 		h.handleJoinTransmission(c, msg)
 	case "user_leave_transmission":
@@ -150,7 +152,7 @@ func splitIDPassword(raw string) (id, password string, hasAt bool) {
 }
 
 func serverCapabilities() []string {
-	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1"}
+	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "display_invite_v1"}
 }
 
 func (h *Hub) handleLogin(c *Client, msg map[string]any) {

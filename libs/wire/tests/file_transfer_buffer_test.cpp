@@ -135,6 +135,45 @@ static bool BrowserPauseRoundTrip() {
   return ok;
 }
 
+static bool BrowserIsolatedResults(const fs::path& dir) {
+  FileBrowser* client = nullptr;
+  // Exercise the regular two-way channel, including serialized wire IDs.
+  FileBrowser host([&](const auto& peer, const auto& packet) {
+    client->Handle(peer, FileBrowser::Json::parse(packet.dump()));
+    return true;
+  }, {}, {});
+  FileBrowser viewer([&](const auto& peer, const auto& packet) {
+    host.Handle(peer, FileBrowser::Json::parse(packet.dump()));
+    return true;
+  }, {}, {});
+  client = &viewer;
+  const auto utf8 = dir.u8string();
+  const std::string path(utf8.begin(), utf8.end());
+  const auto agent = viewer.List("authorized", path, false);
+  const auto normal = viewer.List("authorized", path, false);
+  bool found = false, isolated = true;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    for (const auto& event : viewer.TakeEvents("authorized", agent)) {
+      if (event.id == agent) isolated = false;
+      if (event.id == normal && event.result.value("ok", false)) found = true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  FileBrowser::Json response;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!viewer.TakeResult("other", agent).is_null()) isolated = false;
+    response = viewer.TakeResult("authorized", agent);
+    if (!response.is_null()) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  isolated = isolated && viewer.TakeResult("authorized", agent).is_null();
+  viewer.Stop();
+  host.Stop();
+  return found && isolated && response.is_object() && response.value("ok", false) &&
+         response.contains("entries");
+}
+
 static bool BrowserNavigationDuringPreview(const fs::path& dir) {
   // Hold a system preview job on its worker. Listing a different directory
   // must still finish. Disconnect before completion must discard its reply.
@@ -244,7 +283,7 @@ int main() {
   const bool ok = sent && received && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
       RoundTrip(dir, 17 * kFileChunkSize + 33) && AwaitFinalAck(dir) &&
       PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip() &&
-      BrowserNavigationDuringPreview(dir) && BrowserFolderPaths(dir);
+      BrowserNavigationDuringPreview(dir) && BrowserIsolatedResults(dir) && BrowserFolderPaths(dir);
   fs::remove_all(dir);
   if (!ok) std::cerr << "File packet reuse or inline ACK regression\n";
   return ok ? 0 : 1;

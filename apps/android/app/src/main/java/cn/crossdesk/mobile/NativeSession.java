@@ -55,6 +55,7 @@ final class NativeSession implements AutoCloseable {
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
         default void presence(JSONObject message) { }
+        default void displayInvite(JSONObject invite) { }
         default void passwordRejected(String reason) { ended(reason); }
         default void connectionState(int state) { status(L10n.tr("正在建立安全连接…")); }
     }
@@ -67,16 +68,18 @@ final class NativeSession implements AutoCloseable {
     private final RemoteResolutionStore resolutionStore;
     private final String host, scope;
     private final String customCaPath;
-    private final boolean direct;
+    private final boolean direct, accountTrustOnly;
     private final String remote;
     private String password, identity = "", localDeviceId = "";
+    private volatile String publicDeviceId = "";
     private final String appVersion = BuildConfig.RELEASE_VERSION;
     private final int port;
     private long handle;
     private volatile long activeHandle;
     private final Object surfaceLock = new Object();
     private volatile long surfaceGeneration;
-    private boolean signalReady, joining, started;
+    private volatile boolean signalReady;
+    private boolean joining, started;
     private String connectionMode = "auto";
     void setConnectionMode(String mode) { connectionMode = mode; }
     private volatile boolean connected, supportsTextInput;
@@ -110,6 +113,13 @@ final class NativeSession implements AutoCloseable {
         this(context, host, port, remote, password, null, listener);
     }
     NativeSession(Context context, String host, int port, String remote, String password, String customCaPath, Listener listener) {
+        this(context, host, port, remote, password, customCaPath, false, listener);
+    }
+    NativeSession(Context context, String host, int port, String remote, String password, String customCaPath,
+                  boolean accountTrustOnly, Listener listener) {
+        if (accountTrustOnly && (remote.isEmpty() || remote.contains(":") || remote.contains("@") || !password.isEmpty()))
+            throw new IllegalArgumentException("Device trust requires a device ID and no password");
+        this.accountTrustOnly = accountTrustOnly;
         this.context = context.getApplicationContext(); this.listener = listener;
         this.host = host; this.port = port; this.remote = remote; this.password = password;
         File trusted = host.isEmpty() ? null : trustedCertFile(this.context, host, port);
@@ -135,7 +145,7 @@ final class NativeSession implements AutoCloseable {
                 File logs = new File(context.getNoBackupFilesDir(), "logs");
                 if (!logs.isDirectory() && !logs.mkdirs()) throw new IllegalStateException("Log directory unavailable");
                 refreshLocalInterfaces(context);
-                handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly);
+                handle = nCreate(this, host, port, identity, logs.getAbsolutePath(), certificates, trustKey(context), controllerOnly, controllerLabel(context));
                 if (handle == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
                 synchronized (surfaceLock) {
                     if (closed) { nDestroy(handle); handle = 0; return; }
@@ -152,6 +162,9 @@ final class NativeSession implements AutoCloseable {
         if (!direct && !remote.isEmpty() && !deviceId.isEmpty()) execute(() -> join(deviceId));
     }
     boolean isClosed() { return closed; }
+    boolean identityOnline(String id) {
+        return remote.isEmpty() && !closed && signalReady && !id.isEmpty() && id.equals(publicDeviceId);
+    }
     // Called only on RTC, shared by every foreground/background session and UI export.
     // This key belongs to the installation, not to a signaling server or login ID.
     private static String trustKey(Context context) throws Exception {
@@ -169,11 +182,35 @@ final class NativeSession implements AutoCloseable {
             throw new IllegalStateException("Device signing identity marker unavailable");
         return seed;
     }
+    // Labels shared with the host must be valid UTF-8 even when Android's
+    // device name contains emoji. Pass standard UTF-8 bytes through JNI.
+    static byte[] controllerLabel(Context context) {
+        String name = null;
+        try {
+            name = android.provider.Settings.Global.getString(context.getContentResolver(),
+                    android.provider.Settings.Global.DEVICE_NAME);
+        } catch (SecurityException ignored) { }
+        if (name == null || name.trim().isEmpty()) name = android.os.Build.MODEL;
+        if (name == null || name.trim().isEmpty()) name = "Android";
+        StringBuilder clean = new StringBuilder();
+        int bytes = 0;
+        for (int i = 0; i < name.length();) {
+            int cp = name.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) continue;
+            bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+            if (bytes > 63) break;
+            clean.appendCodePoint(cp);
+        }
+        String label = clean.toString().trim();
+        return (label.isEmpty() ? "Android" : label).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
     static void pairingInfo(Context context, String deviceId, java.util.function.Consumer<JSONObject> completed) {
         Context app = context.getApplicationContext();
         RTC.execute(() -> {
             JSONObject info = null;
-            try { info = new JSONObject(nTrustInfo(trustKey(app), deviceId.split("@", 2)[0])); }
+            try { info = new JSONObject(nTrustInfo(trustKey(app), deviceId.split("@", 2)[0], controllerLabel(app))); }
             catch (Exception ignored) { }
             JSONObject result = info;
             new Handler(Looper.getMainLooper()).post(() -> completed.accept(result));
@@ -195,6 +232,7 @@ final class NativeSession implements AutoCloseable {
         int state = signalState;
         // Only expose the public device ID, never the identity's @password suffix.
         String deviceId = identity.split("@", 2)[0];
+        publicDeviceId = deviceId;
         ui(() -> listener.signaling(state, deviceId));
     }
     private File exportTrust() throws Exception {
@@ -349,7 +387,7 @@ final class NativeSession implements AutoCloseable {
         if (handle == 0 || joining) return;
         joining = true;
         refreshLocalInterfaces(context);
-        if (!nConnect(handle, deviceId, remote, password, connectionMode)) fail(L10n.tr("无法发起远程连接"));
+        if (!nConnect(handle, deviceId, remote, password, connectionMode, accountTrustOnly)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -357,10 +395,12 @@ final class NativeSession implements AutoCloseable {
         // Capture the surface identity on the render callback, before this
         // event can queue behind a Surface replacement on the RTC executor.
         final long renderGeneration = type == 5 ? surfaceGeneration : 0;
+        final Listener inviteTarget = type == 12 ? listener : null;
         execute(() -> {
             String value = new String(bytes, StandardCharsets.UTF_8);
             try {
                 if (type == 3) {
+                    if (!remote.isEmpty()) return;
                     if (value.contains("@")) {
                         identity = value;
                         secrets.put(scope, identity);
@@ -369,6 +409,18 @@ final class NativeSession implements AutoCloseable {
                 }
                 if (type == 6) { ui(() -> listener.clipboard(value)); return; }
                 JSONObject event = new JSONObject(value);
+                if (type == 12) {
+                    long generation = event.getLong("generation");
+                    JSONObject invite = event.getJSONObject("invite");
+                    String id = publicDeviceId;
+                    if (!identityOnline(id) || generation != signalGeneration ||
+                            !id.equals(invite.opt("to"))) return;
+                    ui(() -> {
+                        if (identityOnline(id) && generation == signalGeneration &&
+                                inviteTarget == listener) inviteTarget.displayInvite(invite);
+                    });
+                    return;
+                }
                 if (type == 11) {
                     if (handle != 0) nRejectHost(handle, event.getString("id"), event.getLong("instance"));
                     return;
@@ -413,7 +465,7 @@ final class NativeSession implements AutoCloseable {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         connected = true; main.removeCallbacks(timeout);
                         if (watchOnly) nWatchOnly(handle, true);
-                        nReady(handle, appVersion, dataOnly ? null :
+                        nReady(handle, appVersion, dataOnly ? null : accountTrustOnly ? new byte[0] :
                                 resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8));
                         if (!dataOnly) {
                             audio = new AudioPlayer();
@@ -435,7 +487,7 @@ final class NativeSession implements AutoCloseable {
                     }
                 } else if (type == 4) {
                     if ("desktop_wallpaper_preview".equals(event.optString("type"))) {
-                        if (!context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                        if (accountTrustOnly || !context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                                 .getBoolean("save_remote_previews", true)) return;
                         byte[] jpeg = wallpaperJpeg(event);
                         if (jpeg != null) ui(() -> listener.wallpaperPreview(jpeg));
@@ -550,7 +602,7 @@ final class NativeSession implements AutoCloseable {
     // Both MediaCodec and the software renderer submit to this Surface. Read
     // back only a card-sized copy, never the Flutter window or its controls.
     boolean copyVideoPreview(int width, int height, Consumer<Bitmap> completed) {
-        if (width <= 0 || height <= 0 || closed || !connected) return false;
+        if (accountTrustOnly || width <= 0 || height <= 0 || closed || !connected) return false;
         synchronized (surfaceLock) {
             if (surface == null || !surface.isValid()) return false;
             double scale = Math.min(1.0, Math.min(1280.0 / width, 720.0 / height));
@@ -595,6 +647,13 @@ final class NativeSession implements AutoCloseable {
         }
     }
     void pointer(float x, float y, int flag, int wheel) { execute(() -> { if (connected) nPointer(handle, x, y, flag, wheel); }); }
+    void gamepad(long ticket, int slot, boolean attached, int buttons, int lt, int rt,
+                 int lx, int ly, int rx, int ry) {
+        execute(() -> {
+            if (connected && !dataOnly && (!watchOnly || !attached))
+                nGamepad(handle, ticket, slot, attached, buttons, lt, rt, lx, ly, rx, ry);
+        });
+    }
     void key(int code, boolean down) { execute(() -> { if (connected) nKey(handle, code, down); }); }
     void chord(int code,int[] modifiers) {
         if(closed||!connected)return;
@@ -709,15 +768,17 @@ final class NativeSession implements AutoCloseable {
             documents.close();
         });
     }
-    private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly);
+    private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly, byte[] label);
     private static native String nInspectServerCertificate(String host, int port, String customCaPath);
     private static native String nGenerateTrustKey();
-    private static native String nTrustInfo(String seed, String deviceId);
+    private static native String nTrustInfo(String seed, String deviceId, byte[] label);
     private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
-    private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode);
+    private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode, boolean accountTrustOnly);
     private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel);
+    private static native void nGamepad(long handle, long ticket, int slot, boolean attached,
+            int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     private static native void nKey(long handle, int code, boolean down);
     private static native void nText(long handle,byte[] text);
     private static native void nControl(long handle, int type, int value);

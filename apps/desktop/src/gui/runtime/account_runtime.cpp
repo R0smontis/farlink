@@ -3,6 +3,7 @@
  */
 
 #include "runtime/account_runtime.h"
+#include "display_invite.h"
 
 #include "runtime/gui_runtime.h"
 
@@ -209,6 +210,51 @@ bool AccountRuntime::RenameDevice(const std::string& device_id, const std::strin
     runtime_.account_device_feed_.NoteChange();
     runtime_.account_sync_requested_ = true;
   }, error);
+}
+
+// Servers before display_invite_v1 forward account changes to online identities.
+// Publish only on our own row. Read-modify-write the current metadata, remove
+// the transient envelope afterwards, and never send a credential in it.
+bool AccountRuntime::PostDisplayInvite(const nlohmann::json& invite) {
+  bool sent = false;
+  const auto id = invite.at("from").get<std::string>();
+  const auto peer = invite.at("to").get<std::string>();
+  const auto issued = invite.at("time").get<int64_t>();
+  const bool ok = Perform([&](const AccountEndpoint& endpoint, const std::string& token) {
+    auto list = AccountSyncClient::ListDevices(endpoint, token);
+    if (!list.error.Ok()) return list;
+    const AccountDevice* self = nullptr;
+    const AccountDevice* target = nullptr;
+    for (const auto& d : list.devices) {
+      if (!d.auto_trust_enabled) continue;
+      if (d.device_id == id && d.public_key == invite.at("from_key").get_ref<const std::string&>()) self = &d;
+      if (d.device_id == peer && d.public_key == invite.at("to_key").get_ref<const std::string&>()) target = &d;
+    }
+    if (!self || !target || !target->online || !runtime_.IncomingAssistanceAllowed() ||
+        !runtime_.AllowAccountTrust() || !runtime_.trusted_devices_->Contains(target->public_key, true) ||
+        mobile_controller::DisplayInviteNow() > issued + 15) return list;
+    auto info = self->device_info_json.empty() ? nlohmann::json::object() :
+        nlohmann::json::parse(self->device_info_json, nullptr, false);
+    if (!info.is_object()) return list;
+    info["display_invite"] = invite;
+    AccountDevicePatch patch;
+    patch.device_info_json = info.dump();
+    if (patch.device_info_json->size() > 4096) return list;
+    auto result = AccountSyncClient::UpdateDevice(endpoint, token, id, patch);
+    if (!result.error.Ok()) {
+      list.error = std::move(result.error);
+      return list;
+    }
+    if (result.device.public_key != self->public_key ||
+        result.device.device_info_json != *patch.device_info_json) return list;
+    sent = true;
+    info.erase("display_invite");
+    patch.device_info_json = info.dump();
+    // The next normal metadata sync also removes the envelope if interrupted.
+    AccountSyncClient::UpdateDevice(endpoint, token, id, patch);
+    return list;
+  }, [](AccountSession&, AccountDevicesResult&) {}, nullptr);
+  return ok && sent;
 }
 
 bool AccountRuntime::UpdateDeviceQuickLaunch(const std::string& device_id,

@@ -128,7 +128,7 @@ for (const protocol of [version, '2025-06-18', '2025-03-26', '2024-11-05', 'unkn
     assert.equal(response.protocolVersion, protocol === 'unknown' ? version : protocol);
     assert.deepEqual(response.capabilities, { tools: {} });
     const { tools } = (await f.rpc('tools/list')).result;
-    assert.equal(tools.length, 6);
+    assert.equal(tools.length, 13);
     assert.ok(tools.every(tool => tool.inputSchema.additionalProperties === false));
     assert.deepEqual((await f.rpc('ping', {}, 'ping')).result, {});
     assert.equal((await f.rpc('unavailable')).error.code, -32601);
@@ -233,6 +233,62 @@ check('exact socket arguments, JPEG passthrough, frame and operation binding, bu
   peer.socket.end();
   assert.equal(decode(await pending).error, 'disconnected');
   assert.equal(decode(await f.call('status')).state, 'idle');
+});
+
+check('workspace permission cannot survive a downgrade', async t => {
+  const f = fixture(t);
+  await f.init();
+  const peer = await f.authorize(await f.request('workspace'), { granted: 'terminal' });
+  for (const [name, args] of [
+    ['inspect', { kind: 'tree' }], ['files', { action: 'list' }],
+    ['exec', { command: 'status', operation_id: 'exec-task' }], ['job', { action: 'list' }]
+  ]) assert.equal(decode(await f.call(name, args)).error, 'permission_denied');
+  const status = f.call('session');
+  assert.deepEqual(await peer.next(), { id: 1, tool: 'farlink_session', args: {} });
+  peer.write({ id: 1, ok: true, data: { workspace: false } });
+  assert.equal(decode(await status).workspace, false);
+});
+
+check('workspace rejects mixed fields and client-provided connection options', async t => {
+  const f = fixture(t);
+  await f.init();
+  const op = { operation_id: 'example-01' };
+  const ref = { snapshot_id: 'snapshot1', element_id: 3 };
+  for (const [name, args] of [
+    ['inspect', { kind: 'tree', element_id: 1 }],
+    ['inspect', { kind: 'apps', ...ref }],
+    ['inspect', { kind: 'windows', max_depth: 1 }],
+    ['element', { action: 'press', ...op, ...ref, value: 'x' }],
+    ['element', { action: 'set_value', ...op, ...ref }],
+    ['launch', { ...op, application: '/app' }],
+    ['files', { action: 'upload', path: '/file', ...op }],
+    ['files', { action: 'list', local: true }],
+    ['files', { action: 'mkdir', path: '/', name: '../dir', ...op }],
+    ['exec', { ...op, command: 'status', host: 'other' }],
+    ['exec', { ...op, command: 'a\u202eb' }],
+    ['exec', { ...op, command: 'a\nb' }],
+    ['exec', { ...op, command: 'status', timeout_ms: 300001 }],
+    ['job', { action: 'cancel', job_id: 'example1' }],
+    ['job', { action: 'get', job_id: 'example1', ...op }]
+  ]) assert.equal((await f.call(name, args)).error.code, -32602);
+});
+
+check('workspace commands default to bounded waits and share replay protection across tools', async t => {
+  const f = fixture(t);
+  await f.init();
+  const peer = await f.authorize(await f.request('workspace'));
+  const args = { operation_id: 'example-01', command: 'status' };
+  const submitted = f.call('exec', args);
+  assert.deepEqual(await peer.next(), {
+    id: 1, tool: 'farlink_exec', args: { ...args, timeout_ms: 60000, wait_ms: 1000 }
+  });
+  peer.write({ id: 1, ok: false, error: 'operation_declined' });
+  assert.equal(decode(await submitted).error, 'operation_declined');
+  for (const [tool, next] of [
+    ['exec', args], ['action', click], ['launch', { app_id: 'example1' }],
+    ['files', { action: 'download', path: '/file', destination: '/tmp' }],
+    ['job', { action: 'cancel', job_id: 'example1' }]
+  ]) assert.equal(decode(await f.call(tool, { ...next, operation_id: args.operation_id })).error, 'duplicate_operation');
 });
 
 check('schema validation precedes routing', async t => {

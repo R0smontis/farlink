@@ -15,6 +15,7 @@ final class GitHubReleasePage {
             + "|<(script|style)\\b[^>]*>.*?(?:</\\1>|\\z)");
     private static final Pattern SECTION = Pattern.compile("(?i)<section\\s+([^<>]+)>");
     private static final Pattern LINK = Pattern.compile("(?i)<a\\s+([^<>]+)>");
+    private static final Pattern TIME = Pattern.compile("(?i)<relative-time\\s+([^<>]+)>");
     private static final Pattern ATTRIBUTE = Pattern.compile(
             "\\G\\s*([\\w:.-]++)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|[^\\s>]+))?(?=\\s|/?$)");
     private static final Pattern DRAFT = Pattern.compile("(?i)>\\s*Draft\\s*</span>");
@@ -72,10 +73,13 @@ final class GitHubReleasePage {
             int body = header.indexOf("markdown-body");
             if (body >= 0) header = header.substring(0, body);
             if (DRAFT.matcher(header).find()) continue;
+            Matcher time = TIME.matcher(header);
+            String published = time.find() ? attribute(time, "datetime") : "";
             Matcher links = LINK.matcher(header);
             while (links.find()) {
                 if (!(TAG + tag).equals(path(links))) continue;
                 releases.put(new JSONObject().put("tag_name", tag)
+                        .put("published_at", published)
                         .put("html_url", ORIGIN + TAG + tag).put("draft", false)
                         .put("prerelease", PRE_RELEASE.matcher(header).find()));
                 break;

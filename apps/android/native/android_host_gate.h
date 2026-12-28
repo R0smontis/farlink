@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,14 @@
 #include "stream_names.h"
 
 namespace crossdesk::android_host {
+
+// NV12 requires even dimensions. Cap the pixel budget in both orientations
+// and check the last *visible* row before allocating or reading the image.
+inline bool ValidProjectionFrame(int64_t capacity, int w, int h, int stride) {
+  return w >= 2 && h >= 2 && w <= 3840 && h <= 3840 && (w <= 2160 || h <= 2160) &&
+         !((w | h) & 1) && stride >= w * 4 && stride <= 65536 &&
+         capacity >= int64_t(h - 1) * stride + w * 4;
+}
 
 // A single request occupies one explicit wait. Never transfer the grant to
 // another peer, even if its public device ID is identical after a reconnect.
@@ -31,6 +40,7 @@ class Gate {
     Peer peer;
     bool ready = false, watch = false, closed = false;
     std::vector<Input> events;
+    std::optional<VideoSettings> video;
   };
 
   bool Connect(bool lan, uint64_t token, const std::string& label) {
@@ -63,13 +73,29 @@ class Gate {
   }
   State Take() {
     std::lock_guard lock(mutex_);
-    State copy{state_.peer, state_.ready, state_.watch, state_.closed, {}};
+    State copy{state_.peer, state_.ready, state_.watch, state_.closed, {}, state_.video};
+    state_.video.reset();
     copy.events.swap(state_.events);
     return copy;
   }
+  // Video can continue while the Activity processes the preceding event.
+  // Do not drain input, advance permissions or admit a peer from that path.
+  Peer StreamingPeer() {
+    std::lock_guard lock(mutex_);
+    return streaming_ && state_.ready && !state_.closed ? state_.peer : Peer{};
+  }
   bool OpenInput(bool allowed) {
     std::lock_guard lock(mutex_);
-    input_ = allowed && state_.ready && !state_.watch && !state_.closed;
+    // The first frame fixes the maximum permission for this invitation.
+    // A later local re-confirmation can only restore a suspended grant.
+    if (!state_.ready || state_.closed) return false;
+    if (!streaming_) {
+      streaming_ = true;
+      control_permitted_ = allowed && !state_.watch;
+    }
+    const bool next = control_permitted_ && allowed && !state_.watch;
+    if (!next || next != input_) state_.events.clear();
+    input_ = next;
     return input_;
   }
   void Receive(bool lan, uint64_t token, std::string_view stream, std::string_view data) {
@@ -82,7 +108,7 @@ class Gate {
     if (control) {
       using nlohmann::json;
       // Do not accept power, files, clipboard, shell or any other desktop
-      // command on this endpoint. Only read the controller's session intent.
+      // command on this endpoint. Read only session intent and video settings.
       const auto msg = json::parse(data.begin(), data.end(), nullptr, false);
       if (!msg.is_object()) return;
       const auto type = msg.find("type");
@@ -91,6 +117,12 @@ class Gate {
         state_.watch = true;
         input_ = false;
         state_.events.clear();
+      } else if (streaming_ && data.size() <= 1024 && type->is_number_integer() &&
+                 *type == static_cast<int>(video_settings)) {
+        RemoteAction request{};
+        if (request.from_json(std::string(data)) && request.type == video_settings) {
+          state_.video = request.vs;
+        }
       } else if (*type == static_cast<int>(host_infomation)) {
         const auto info = msg.find("host_info");
         if (info == msg.end() || !info->is_object() ||
@@ -144,6 +176,8 @@ class Gate {
   }
   void CloseLocked() {
     state_.closed = true;
+    streaming_ = false;
+    state_.video.reset();
     input_ = false;
     state_.events.clear();
   }
@@ -153,5 +187,7 @@ class Gate {
   std::mutex mutex_;
   State state_;
   bool input_ = false;
+  bool control_permitted_ = false;
+  bool streaming_ = false;
 };
 }  // namespace crossdesk::android_host

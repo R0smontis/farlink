@@ -26,7 +26,7 @@ class FarlinkNativePlugin final {
   FarlinkNativePlugin& operator=(const FarlinkNativePlugin&) = delete;
 
  private:
-  enum class WindowKind { kSession, kFileTransfer };
+  enum class WindowKind { kSession, kFileTransfer, kAbout };
   class AuxiliaryWindow;
   class PointerState;
   struct VideoRegistration;
@@ -60,6 +60,7 @@ class FarlinkNativePlugin final {
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
   std::unique_ptr<AuxiliaryWindow> session_window_;
   std::unique_ptr<AuxiliaryWindow> file_transfer_window_;
+  std::unique_ptr<AuxiliaryWindow> about_window_;
   std::unique_ptr<PointerState> pointer_;
   std::optional<RECT> saved_pre_session_rect_;
   std::optional<RECT> saved_inline_small_rect_;

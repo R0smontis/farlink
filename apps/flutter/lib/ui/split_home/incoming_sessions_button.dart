@@ -4,9 +4,36 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/incoming_session.dart';
+import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/device_confirmation.dart';
 import '../widgets/home_icon.dart';
+
+String incomingLabel(IncomingSession row, AccountDeviceEntry? device) {
+  final alias = device?.alias.trim() ?? '';
+  if (alias.isNotEmpty) return alias;
+  final name = row.displayName.trim();
+  if (name != row.remoteId && name != row.deviceId && !isGenericPlaceholderDeviceName(name)) {
+    return name;
+  }
+  final stored = device?.name.trim() ?? '';
+  if (stored != row.deviceId && !isGenericPlaceholderDeviceName(stored)) return stored;
+  if (row.platform == 'android' || device?.platform == 'android' ||
+      name.toLowerCase().contains('android')) {
+    return 'Android 设备';
+  }
+  return row.deviceId.startsWith('lan/') ? '局域网设备' : row.deviceId;
+}
+
+String _label(WidgetRef ref, IncomingSession row) {
+  final a = ref.read(farlinkControllerProvider).snapshot.account;
+  return incomingLabel(
+    row,
+    a.signedIn
+        ? a.devices.where((d) => d.deviceId == row.deviceId).firstOrNull
+        : null,
+  );
+}
 
 class IncomingSessionsButton extends ConsumerWidget {
   const IncomingSessionsButton({super.key});
@@ -24,14 +51,18 @@ class IncomingSessionsButton extends ConsumerWidget {
       child: ShadButton.outline(
         foregroundColor: FarlinkTokens.of(context).brandBlue,
         leading: const HomeIcon(HomeGlyph.session, size: 16),
-        onPressed: () => showShadDialog<void>(
-          context: context,
-          builder: (_) => const _IncomingSessionsDialog(),
-        ),
+        onPressed: () => showIncomingSessions(context),
         child: Text('本机被控中 · $count'),
       ),
     );
   }
+}
+
+void showIncomingSessions(BuildContext context) {
+  showShadDialog<void>(
+    context: context,
+    builder: (_) => const _IncomingSessionsDialog(),
+  );
 }
 
 class _IncomingSessionsDialog extends ConsumerWidget {
@@ -84,7 +115,7 @@ class _IncomingSessionsDialog extends ConsumerWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  row.displayName,
+                                  _label(ref, row),
                                   overflow: TextOverflow.ellipsis,
                                   maxLines: 1,
                                 ),
@@ -123,7 +154,7 @@ Future<void> confirmIncomingDisconnect(
   List<IncomingSession> targets,
 ) async {
   final message = targets.length == 1
-      ? '断开与 ${targets.single.displayName} 的连接？'
+      ? '断开与 ${_label(ref, targets.single)} 的连接？'
       : '断开这 ${targets.length} 个连接？';
   final ok = await showDeviceConfirmation(
     context: context,

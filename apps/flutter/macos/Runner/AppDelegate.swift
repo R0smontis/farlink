@@ -45,6 +45,12 @@ class AppDelegate: FlutterAppDelegate {
     NSApp.activate(ignoringOtherApps: true)
   }
 
+  @IBAction func showAbout(_ sender: NSMenuItem) {
+    guard let controller = mainFlutterWindow?.contentViewController as? FlutterViewController else { return }
+    FlutterMethodChannel(name: "cn.farlink.app/main_menu", binaryMessenger: controller.engine.binaryMessenger)
+      .invokeMethod("openAbout", arguments: nil)
+  }
+
   @IBAction func showSettings(_ sender: NSMenuItem) {
     showMainWindow()
     guard let controller = mainFlutterWindow?.contentViewController as? FlutterViewController else {

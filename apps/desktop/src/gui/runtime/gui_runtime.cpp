@@ -351,6 +351,8 @@ GuiRuntime::~GuiRuntime() {
     automation_closing_ = true;
     automation_tasks_.clear();
   }
+  // Worker admission callbacks require the live controller and input state.
+  desktop_automation_.Stop();
   DrainAccountTasks();
   remote_input_.Stop();
 #if _WIN32

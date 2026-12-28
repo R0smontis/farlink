@@ -10,6 +10,7 @@
 #ifndef CROSSDESK_AUDIO_OUTPUT_TRIM_H_
 #define CROSSDESK_AUDIO_OUTPUT_TRIM_H_
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -33,6 +34,20 @@ constexpr int kAudioOutputQueueCapBytesMono =
     kAudioOutputSampleRate * 2 * kAudioOutputQueueCapMs / 1000;
 constexpr int kAudioOutputQueueCapBytesStereo =
     kAudioOutputSampleRate * 2 * 2 * kAudioOutputQueueCapMs / 1000;
+
+// Start an empty output after an idle gap with one 10 ms period of
+// headroom. A device callback can otherwise consume an entire first frame
+// immediately. Do not continuously insert silence when running at low delay.
+inline bool PutRemoteAudio(SDL_AudioStream* stream, const void* pcm, int bytes,
+                           uint64_t now_ms, uint64_t& last_ms) {
+  if ((!last_ms || now_ms - last_ms >= 70) && SDL_GetAudioStreamQueued(stream) == 0 &&
+      (bytes == kAudioOutputMonoFrameBytes || bytes == kAudioOutputStereoFrameBytes)) {
+    static constexpr std::array<uint8_t, kAudioOutputStereoFrameBytes> silence{};
+    if (!SDL_PutAudioStreamData(stream, silence.data(), bytes)) return false;
+  }
+  last_ms = now_ms ? now_ms : 1;
+  return SDL_PutAudioStreamData(stream, pcm, bytes);
+}
 
 // Enforce the playback queue cap on a bound audio stream by discarding the
 // oldest queued audio. The channel count selects the per-frame byte count

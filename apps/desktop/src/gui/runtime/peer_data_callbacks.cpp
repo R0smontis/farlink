@@ -215,6 +215,7 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   if (!session || session->closing) return true;
   std::lock_guard lock(early_data_mutex_);
   if (session->authorized) return false;
+  if (pad::Match(data, size)) return true;
   // Keep bounded reliable metadata until the manager commits Connected. Mouse,
   // keyboard, clipboard and files never enter this pre-authorization queue.
   if (std::string_view(label, label_size) != owner_.control_data_label_)
@@ -373,6 +374,25 @@ void PeerEventHandler::OnReceiveDataBuffer(
     runtime->transfers_.HandleAck(data, size, handler, remote_id);
     return;
   }
+  if (pad::Match(data, size)) {
+    pad::Frame frame;
+    if (viewer || source_id != runtime->control_data_label_ ||
+        (runtime->managed_host_frontend_ && !handler->IsDirect()) ||
+        !pad::Decode(data, size, frame) || !runtime->IsAuthorizedController(remote_id) ||
+        runtime->ControllerEvents(remote_id).get() != handler) return;
+    if (runtime->devices_.IsHostScreenLocked() || runtime->remote_input_.InputPaused()
+#ifdef _WIN32
+        || (runtime->unattended_host_ && !IsCurrentSessionUserDesktopActive())
+#endif
+    ) {
+      runtime->gamepad_host_.Release(remote_id);
+      return;
+    }
+    std::unique_lock admission(runtime->connection_status_mutex_);
+    if (runtime->incoming_sessions_.AcceptGamepad(remote_id, frame.ticket, frame.slot, frame.sequence))
+      runtime->gamepad_host_.Push(remote_id, frame);
+    return;
+  }
   // Zero-allocation binary input frames are distinguished by their FIN1
   // magic, which can never begin a JSON object. They only carry input kinds,
   // so they bypass every JSON-only branch below and feed the dispatcher
@@ -453,6 +473,14 @@ void PeerEventHandler::OnReceiveDataBuffer(
         }
         auto text = entry.dump();
         std::lock_guard lock(viewer->automation_results_mutex_);
+        const auto id = entry.at("request_id").get<uint64_t>();
+        if (id > UINT32_MAX) {
+          if (id == viewer->agent_automation_id_ &&
+              viewer->agent_automation_binding_ == viewer->media_binding_.load() &&
+              viewer->agent_automation_result_.empty() && text.size() <= 64 * 1024)
+            viewer->agent_automation_result_ = std::move(text);
+          return;
+        }
         auto& results = viewer->automation_results_;
         if (results.size() >= gui_detail::RemoteSession::kMaxAutomationResults) results.pop_front();
         results.push_back(std::move(text));
@@ -463,7 +491,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (json_str.find("\"automation\"") != std::string::npos) {
     const auto request = nlohmann::json::parse(json_str, nullptr, false);
     if (request.is_object() && request.value("type", nlohmann::json{}) == "automation") {
-      if (source_id == runtime->control_data_label_ && runtime->IsAuthorizedController(remote_id))
+      if (!viewer && source_id == runtime->control_data_label_ &&
+          runtime->ControllerEvents(remote_id).get() == handler &&
+          runtime->IsAuthorizedController(remote_id))
         runtime->HandleAutomation(remote_id, request);
       return;
     }
@@ -1248,6 +1278,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // hosts omit this capability and retain their existing video behavior.
       if (props && source_id == props->control_data_label_) {
         if (props->peer_events_.get() == handler) {
+          props->gamepad_ticket_ = remote_action.i.gamepad_ticket;
+          props->voice_route_ = remote_action.i.voice_route;
           props->supports_microphone_playback_ = remote_action.i.supports_microphone_playback;
           props->host_microphone_allowed_ = remote_action.i.microphone_playback_allowed;
           props->host_true_color_ready_ = remote_action.i.true_color_444_ready;

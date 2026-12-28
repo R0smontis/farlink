@@ -35,6 +35,14 @@ int main() {
   Check(!runtime.microphone_playback_.stream && runtime.replies.empty(),
         "unauthorized controller cannot reserve output or queue PCM");
   runtime.authorized.insert(id);
+  runtime.video = false;
+  runtime.HandleMicrophoneRequest(id, first.get(), request);
+  runtime.video = true;
+  runtime.watch_only = true;
+  runtime.HandleMicrophoneRequest(id, first.get(), request);
+  Check(runtime.replies.empty() && !runtime.microphone_playback_.stream,
+        "data-only and watch-only requests cannot start a voice stream");
+  runtime.watch_only = false;
   runtime.HandleMicrophoneRequest(id, first.get(), request);
   Check(runtime.replies.back().reply == MicrophoneReply::not_allowed &&
         !runtime.microphone_playback_.stream, "encryption route required before playback");
@@ -48,8 +56,13 @@ int main() {
   }
   bool played = false;
   for (const auto& reply : runtime.replies) played |= reply.reply == MicrophoneReply::playing;
+#ifdef _WIN32
+  Check(played && !runtime.SuppressSystemAudioForVoice(),
+        "virtual microphone must not suppress ordinary system audio");
+#else
   Check(played && runtime.SuppressSystemAudioForVoice(),
         "playing acknowledgement requires observed SDL queue consumption and suppresses echo");
+#endif
   Check(runtime.microphone_playback_.stream && runtime.microphone_playback_.last_queued > 0,
         "known silent PCM reached the output queue");
   SDL_Delay(120);

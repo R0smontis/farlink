@@ -45,7 +45,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    buildFeatures { buildConfig = true }
+    buildFeatures {
+        buildConfig = true
+        aidl = true
+    }
 
     defaultConfig {
         applicationId = "cn.farlink.farlink_app"
@@ -65,6 +68,7 @@ android {
             ?.takeIf { it.isNotBlank() } ?: flutter.versionName
         require(releaseVersion.matches(Regex("[0-9A-Za-z.+-]+")))
         buildConfigField("String", "RELEASE_VERSION", "\"$releaseVersion\"")
+        manifestPlaceholders["farlinkReleaseVersion"] = releaseVersion
     }
 
     buildTypes {
@@ -99,6 +103,15 @@ android {
     packaging.jniLibs.excludes += setOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
 }
 
+// Independently installed preview builds must be identifiable in system
+// Accessibility settings, where the service name can be the only visible label.
+androidComponents.onVariants { variant ->
+    variant.manifestPlaceholders.put("farlinkInputLabel", variant.applicationId.map { id ->
+        if (id == "cn.farlink.farlink_app") "@string/farlink_host_input_label"
+        else "@string/farlink_host_input_preview_label"
+    })
+}
+
 buildViewerNative.configure {
     environment("ANDROID_HOME", androidComponents.sdkComponents.sdkDirectory.get().asFile.absolutePath)
 }
@@ -118,6 +131,8 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core:1.13.1")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

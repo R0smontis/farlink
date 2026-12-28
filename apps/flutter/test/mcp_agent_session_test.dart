@@ -26,6 +26,61 @@ class _Fixture {
   Completer<void>? capturing;
   Completer<void>? captureGate;
   Completer<void>? startedDrag;
+  Completer<void>? reviewing, reviewGate, listing;
+  final requests = <_Json>[];
+  final launches = <List<String>>[];
+  bool fileConsent = false;
+  bool holdListing = false;
+  _Json? desktop;
+  int nextId = 1 << 32;
+
+  _Json backend(AgentBinding binding, _Json command) {
+    expect(binding, target.binding);
+    requests.add(command);
+    switch (command['op']) {
+      case 'agent_automation':
+        desktop = command['arguments'] as _Json;
+        return {'ok': true, 'request_id': ++nextId};
+      case 'agent_result':
+        expect(command['request_id'], nextId);
+        return {
+          'ok': true,
+          'request_id': nextId,
+          if (desktop!['operation'] == 'list_installed_apps') ...{
+            'apps': [
+              {'name': 'Notes', 'path': '/apps/Notes.app'},
+            ],
+            'total': 1,
+          } else ...{
+            'snapshot_id': 'ui_123',
+            'elements': [
+              {'element_id': 0, 'name': 'Open', 'extra': 'untrusted'},
+              {
+                'element_id': 1,
+                'secure': true,
+                'value': 'secret',
+                'name': 'private',
+              },
+            ],
+          },
+        };
+      case 'agent_files':
+        if (!fileConsent) return {'ok': false, 'error': 'consent_required'};
+        if (command['action'] == 'list') listing?.complete();
+        if (command['action'] == 'result') {
+          return {
+            'ok': true,
+            if (holdListing) 'pending': true,
+            'entries': ['file.txt'],
+          };
+        }
+        return {'ok': true, 'id': 32, 'tasks': []};
+      case 'agent_discard':
+        return {'ok': true};
+      default:
+        throw StateError('unknown command');
+    }
+  }
 
   AgentTarget get target => (
     binding: (
@@ -64,6 +119,22 @@ class _Fixture {
       return true;
     },
     releaseInput: () => resets++,
+    workspaceCommand: backend,
+    confirmWorkspace: (title, detail) async {
+      reviews.add('$title $detail');
+      reviewing?.complete();
+      await reviewGate?.future;
+      return approve;
+    },
+    sessionInfo: () => {'encrypted': true, 'rtt_ms': 18},
+    sshStart: (binary, args) {
+      launches.add([binary, ...args]);
+      // No connection or shell. The fixture never evaluates the reviewed text.
+      return Process.start('node', [
+        '-e',
+        "process.stdout.write('ok');process.stderr.write('diagnostic');process.exitCode=7;",
+      ]);
+    },
     confirmTerminal: (command) async {
       reviews.add(command);
       return approve;
@@ -149,13 +220,26 @@ class _Fixture {
     ),
   );
 
-  Future<void> grant(AgentPermission mode) async {
-    final response = await call('request_access', {'mode': 'terminal'});
+  Future<void> grant(
+    AgentPermission mode, {
+    bool files = false,
+    String alias = '',
+  }) async {
+    final response = await call('request_access', {
+      'mode': mode == AgentPermission.workspace ? 'workspace' : 'terminal',
+    });
     final req = (await pending()).single;
     expect(req.code, response['code']);
     expect(req.client, 'Farlink Test');
     expect(
-      await agent.pair(req, target.binding, mode, const Duration(minutes: 5)),
+      await agent.pair(
+        req,
+        target.binding,
+        mode,
+        const Duration(minutes: 5),
+        files: files,
+        sshAlias: alias,
+      ),
       isTrue,
     );
     expect((await call('status'))['mode'], mode.name);
@@ -332,6 +416,208 @@ void main() {
           expect(f.agent.paired, isFalse);
         },
       );
+      test(
+        'workspace handles are single use and protected elements stay opaque',
+        () async {
+          await f.grant(AgentPermission.workspace);
+          final state = await f.call('session');
+          expect(state['workspace'], true);
+          expect(state['ssh'], false);
+          expect(state['rtt_ms'], 18);
+          expect(
+            (await f.call('exec', {
+              'command': 'status',
+              'operation_id': 'denied-01',
+            }))['error'],
+            'ssh_not_granted',
+          );
+          expect(
+            (await f.call('files', {'action': 'list'}))['error'],
+            'files_not_granted',
+          );
+          final tree = await f.call('inspect', {'kind': 'tree'});
+          expect(tree['snapshot_id'], isNot('ui_123'));
+          expect(tree['elements'], [
+            {'element_id': 0, 'name': 'Open'},
+            {'element_id': 1, 'role': 'protected', 'secure': true},
+          ]);
+          Future<_Json> press(int index, String op) => f.call('element', {
+            'action': 'press',
+            'snapshot_id': tree['snapshot_id'],
+            'element_id': index,
+            'operation_id': op,
+          });
+          expect((await press(1, 'secure-01'))['error'], 'stale_snapshot');
+          expect((await press(0, 'button-01'))['applied'], true);
+          expect(f.desktop, {
+            'operation': 'press',
+            'snapshot_id': 'ui_123',
+            'element_id': 0,
+          });
+          expect((await press(0, 'button-01'))['error'], 'duplicate_operation');
+          expect((await press(0, 'button-02'))['error'], 'stale_snapshot');
+          expect(jsonEncode(f.agent.audit), isNot(contains('secret')));
+        },
+      );
+
+      test(
+        'application discovery issues opaque ids and requires a separate review',
+        () async {
+          await f.grant(AgentPermission.workspace);
+          Future<_Json> apps() => f.call('inspect', {'kind': 'apps'});
+          Future<_Json> launch(_Json page, String op) => f.call('launch', {
+            'app_id': page['apps'][0]['app_id'],
+            'operation_id': op,
+          });
+          final page = await apps();
+          expect(jsonEncode(page), isNot(contains('/apps/Notes.app')));
+          expect(
+            (await launch(page, 'launch-01'))['error'],
+            'operation_declined',
+          );
+          expect(f.desktop!['operation'], 'list_installed_apps');
+          f.approve = true;
+          expect((await launch(page, 'launch-02'))['error'], 'unknown_app');
+          expect((await launch(await apps(), 'launch-03'))['launched'], true);
+          expect(f.desktop, {
+            'operation': 'launch',
+            'application': '/apps/Notes.app',
+          });
+          expect(f.reviews.last, contains('/apps/Notes.app'));
+        },
+      );
+
+      test(
+        'file tools respect existing consent, page requests, copy review and pause',
+        () async {
+          await f.grant(AgentPermission.workspace, files: true);
+          expect((await f.call('session'))['file_window_authorized'], false);
+          expect(
+            (await f.call('files', {'action': 'list'}))['error'],
+            'consent_required',
+          );
+          f.fileConsent = true;
+          final page = await f.call('files', {'action': 'list', 'limit': 8});
+          expect(page['entries'], ['file.txt']);
+          expect(f.requests.last['request_id'], 32);
+          expect(f.requests.last['limit'], 8);
+          final upload = <String, dynamic>{
+            'action': 'upload',
+            'path': Platform.isWindows ? r'C:\temp\file.txt' : '/tmp/file.txt',
+            'destination': '/shared',
+            'operation_id': 'upload-01',
+          };
+          expect(
+            (await f.call('files', upload))['error'],
+            'operation_declined',
+          );
+          expect(f.requests.where((m) => m['action'] == 'upload'), isEmpty);
+          f.approve = true;
+          expect(
+            (await f.call('files', {
+              ...upload,
+              'operation_id': 'upload-02',
+            }))['submitted'],
+            true,
+          );
+          expect(f.requests.last['action'], 'upload');
+          expect(
+            (await f.call('files', {'action': 'transfers'}))['tasks'],
+            isEmpty,
+          );
+          f.listing = Completer<void>();
+          f.holdListing = true;
+          final pending = f.call('files', {'action': 'list'});
+          await f.listing!.future.timeout(const Duration(seconds: 3));
+          f.agent.pause();
+          f.agent.resume();
+          expect((await pending)['error'], 'access_revoked');
+          expect(f.requests.last, {'op': 'agent_discard', 'request_id': 32});
+        },
+      );
+
+      test(
+        'an approval arriving after takeover never starts a command',
+        () async {
+          await f.grant(AgentPermission.workspace, alias: 'unit');
+          f.approve = true;
+          f.reviewing = Completer<void>();
+          f.reviewGate = Completer<void>();
+          final command = f.call('exec', {
+            'command': 'status',
+            'operation_id': 'review-01',
+          });
+          await f.reviewing!.future.timeout(const Duration(seconds: 3));
+          f.agent.pause();
+          f.agent.resume();
+          f.reviewGate!.complete();
+          expect((await command)['error'], 'access_revoked');
+          expect(f.launches, isEmpty);
+        },
+      );
+
+      test(
+        'replacing a media binding during review prevents execution',
+        () async {
+          await f.grant(AgentPermission.workspace, alias: 'unit');
+          f.approve = true;
+          f.reviewing = Completer<void>();
+          f.reviewGate = Completer<void>();
+          final command = f.call('exec', {
+            'command': 'status',
+            'operation_id': 'review-02',
+          });
+          await f.reviewing!.future.timeout(const Duration(seconds: 3));
+          f.media++;
+          f.agent.recheck();
+          f.reviewGate!.complete();
+          expect((await command)['error'], 'disconnected');
+          expect(f.launches, isEmpty);
+        },
+      );
+
+      test(
+        'only reviewed SSH work can return output, discarded on pause',
+        () async {
+          await f.grant(AgentPermission.workspace, alias: 'unit');
+          Future<_Json> submit(String op) => f.call('exec', {
+            'operation_id': op,
+            'command': 'echo example',
+            'wait_ms': 3000,
+          });
+          expect((await submit('command-01'))['error'], 'operation_declined');
+          expect(f.launches, isEmpty);
+          f.approve = true;
+          final reply = await submit('command-02');
+          expect(reply['state'], 'finished');
+          expect(reply['stdout'], 'ok');
+          expect(reply['stderr'], 'diagnostic');
+          expect(reply['exit_code'], 7);
+          final args = f.launches.single;
+          expect(
+            args.first,
+            Platform.isWindows
+                ? endsWith(r'\System32\OpenSSH\ssh.exe')
+                : '/usr/bin/ssh',
+          );
+          expect(args.sublist(args.length - 3), ['--', 'unit', 'echo example']);
+          expect(
+            args,
+            containsAll([
+              'StrictHostKeyChecking=yes',
+              'BatchMode=yes',
+              'ClearAllForwardings=yes',
+            ]),
+          );
+          final query = {'action': 'get', 'job_id': reply['job_id']};
+          expect((await f.call('job', query))['exit_code'], 7);
+          expect(jsonEncode(f.agent.audit), isNot(contains('example')));
+          f.agent.pause();
+          f.agent.resume();
+          expect((await f.call('job', query))['error'], 'unknown_job');
+        },
+      );
+
       test('releases the button if local input interrupts a drag', () async {
         await f.grant(AgentPermission.control);
         final frame = await f.call('screenshot');

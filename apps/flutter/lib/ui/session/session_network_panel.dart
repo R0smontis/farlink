@@ -24,6 +24,7 @@ typedef _NetworkReadout = ({
   int fps,
   int? receiveFps,
   int? rasterFps,
+  VideoPullStats? pullStats,
   double? playoutWaitMs,
   double? decodeTimeMs,
   int targetFps,
@@ -66,7 +67,8 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     height: session.height,
     fps: session.fps,
     receiveFps: session.network.receiveFps,
-    rasterFps: session.network.rasterFps,
+    rasterFps: state.videoPullStats?.fps ?? session.network.rasterFps,
+    pullStats: state.videoPullStats,
     playoutWaitMs: session.network.playoutWaitMs,
     decodeTimeMs: session.network.decodeTimeMs,
     targetFps: session.targetFps,
@@ -226,6 +228,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       '输出格式: ${s.videoFormat}',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax',
       '帧率: ${formatVideoRates(s.receiveFps, s.fps, s.rasterFps, s.playoutWaitMs)} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${formatBitrateBps(s.videoBitrateBps, empty: '未知')}',
+      if (s.pullStats case final stats?) formatVideoPullStats(stats),
     ].join('\n');
     Clipboard.setData(ClipboardData(text: lines));
   }
@@ -674,6 +677,12 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                               ? '${s.fps} fps' : '—'),
                           if (s.rasterFps case final fps?)
                             metricRow('渲染取帧', '$fps fps'),
+                          if (s.pullStats?.waitMs case final wait?)
+                            metricRow('平均等待取帧', '${wait.toStringAsFixed(1)} ms'),
+                          if (s.pullStats?.maxGapMs case final gap?)
+                            metricRow('最长取帧间隔', '${gap.toStringAsFixed(1)} ms'),
+                          if (s.pullStats case final stats?)
+                            metricRow('取帧前跳过', '${stats.skipped} 帧'),
                           if (s.playoutWaitMs case final wait?)
                             metricRow('解码前排队', '${wait.toStringAsFixed(1)} ms',
                                 valueColor: latencyWarning(wait)),

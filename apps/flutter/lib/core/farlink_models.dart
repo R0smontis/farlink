@@ -248,11 +248,16 @@ bool isGenericPlaceholderDeviceName(String? value) {
       lower == 'localhost' ||
       lower == 'localhost.localdomain' ||
       lower == 'unknown' ||
-      lower == 'android';
+      lower == 'android' ||
+      lower == 'crossdesk android' ||
+      lower == 'crossdesk for android' ||
+      lower == 'farlink android' ||
+      lower == 'farlink for android';
 }
 
 class AccountDeviceEntry {
   const AccountDeviceEntry({
+    this.displayInvitePending = false,
     required this.deviceId,
     required this.name,
     this.alias = '',
@@ -273,6 +278,7 @@ class AccountDeviceEntry {
   });
 
   final String deviceId;
+  final bool displayInvitePending;
   final String name;
   final String alias;
   final String hostName;
@@ -302,6 +308,7 @@ class AccountDeviceEntry {
         ? hostName
         : '';
     return AccountDeviceEntry(
+      displayInvitePending: j['display_invite_pending'] == true,
       deviceId: j['device_id'] as String? ?? '',
       name: resolvedName,
       alias: alias,
@@ -1032,6 +1039,19 @@ class RemoteSessionState {
     );
   }
 }
+
+typedef VideoPullStats = ({
+  int fps,
+  int skipped,
+  double? waitMs,
+  double? maxGapMs,
+});
+
+String formatVideoPullStats(VideoPullStats stats) => [
+  if (stats.waitMs case final wait?) '平均等待取帧 ${wait.toStringAsFixed(1)} ms',
+  if (stats.maxGapMs case final gap?) '最长取帧间隔 ${gap.toStringAsFixed(1)} ms',
+  '取帧前跳过 ${stats.skipped} 帧',
+].join(' / ');
 
 class SessionNetworkStats {
   const SessionNetworkStats({

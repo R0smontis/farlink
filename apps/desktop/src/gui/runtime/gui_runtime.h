@@ -33,6 +33,7 @@
 #include "features/file_transfer/file_transfer_manager.h"
 #include "features/port_forward/port_forward_controller.h"
 #include "features/input/keyboard_controller.h"
+#include "features/input/gamepad_host.h"
 #include "features/input/remote_input_dispatcher.h"
 #include "features/settings/settings_manager.h"
 #include "network/lan/lan_session_manager.h"
@@ -176,6 +177,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   void WithdrawMicrophonePlayback(const std::string& id = {}, PeerEventHandler* source = nullptr);
   void SetMicrophonePlaybackAllowed(bool enabled);
   bool MicrophonePlaybackSupported() const;
+  bool CanReceiveVoice(const std::string& id) {
+    std::shared_lock lock(connection_status_mutex_);
+    return incoming_sessions_.WantsVideo(id) && !incoming_sessions_.WatchOnly(id);
+  }
   bool SuppressSystemAudioForVoice() const;
   const char* MicrophonePlaybackUnavailable() const;
   static const char* MicrophoneInputUnavailable(bool may_request = false);
@@ -473,6 +478,17 @@ class GuiRuntime : protected gui_detail::GuiState {
 
   mutable std::mutex server_capabilities_mutex_;
   ServerCapabilities server_capabilities_;
+#ifdef __APPLE__
+  // The host identity peer is the only source of invite delivery replies.
+  // Kept separate from account metadata so it never persists across logins.
+  struct DisplayInvitation {
+    std::string nonce;
+    uint64_t generation;
+    std::chrono::steady_clock::time_point deadline;
+    std::string status;
+  };
+  std::map<std::string, DisplayInvitation> display_invitations_; // account_state_mutex_
+#endif
   std::unique_ptr<AccountSessionStore> account_session_store_;
   mutable std::mutex account_state_mutex_;
   std::optional<AccountSession> account_session_;
@@ -657,7 +673,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::string BuildHostInformation(bool advertise_trust = false,
       const std::vector<DisplayResolutionPreference>& preferences = {},
       bool direct_controller = false,
-      const std::vector<DisplayResolutionInfo>* resolutions = nullptr, bool data_only = false);
+      const std::vector<DisplayResolutionInfo>* resolutions = nullptr, bool data_only = false,
+      const std::string& for_controller = {});
   void AnnounceHostCapabilities(const std::string& id);
   bool ShellDragScreenPoint(const std::string& remote, int display, float x, float y,
                             shell_drag::Point& point);
@@ -729,6 +746,7 @@ class GuiRuntime : protected gui_detail::GuiState {
     std::weak_ptr<PeerEventHandler> source;
     uint64_t generation;
     SessionVirtualDisplayCommand command;
+    DisplayResolutionState::Clock::time_point capture_deadline{};
   };
   bool SessionVirtualControllerActive(const PendingSessionVirtualDisplay& request);
   void SendSessionVirtualResult(const PendingSessionVirtualDisplay& request,
@@ -790,6 +808,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   settings_sync::Clock::time_point next_settings_offer_{};
   // One input and one output per runtime. Capture can open only after the
   // authorized peer has reserved a real playback device for the request.
+  pad::Host gamepad_host_;
   std::mutex microphone_mutex_;
   struct MicrophoneCapture {
     std::weak_ptr<RemoteSession> session;
@@ -800,6 +819,7 @@ class GuiRuntime : protected gui_detail::GuiState {
     bool sent_probe = false;
     bool receiver_played = false;
     bool sent_capture = false;
+    uint64_t next_probe_ms = 0;
   } microphone_capture_;
   uint32_t microphone_next_request_ = 0;
   struct MicrophonePlayback {
@@ -809,6 +829,10 @@ class GuiRuntime : protected gui_detail::GuiState {
     uint32_t request = 0;
     uint64_t deadline_ms = 0, last_report_ms = 0;
     int last_queued = 0;
+#ifdef _WIN32
+    uint32_t destination = 0;
+    uint64_t next_check_ms = 0;
+#endif
   } microphone_playback_;
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
   std::atomic<bool> microphone_playback_allowed_{false};

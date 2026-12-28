@@ -98,7 +98,8 @@ void DesktopAutomation::Worker() {
     json result;
     std::string error;
     try {
-      result = Execute(job.owner, job.request);
+      if (job.allowed && !job.allowed()) error = "REQUEST_EXPIRED";
+      else result = Execute(job.owner, job.request);
     } catch (const std::exception& failure) {
       const std::string code = failure.what();
       error = !code.empty() && code.size() <= 64 &&
@@ -115,11 +116,12 @@ void DesktopAutomation::Worker() {
     }
   }
 }
-bool DesktopAutomation::Submit(const std::string& owner, const json& request, Completion done) {
+bool DesktopAutomation::Submit(const std::string& owner, const json& request, Completion done,
+                               std::function<bool()> allowed) {
   std::lock_guard lock(workers_mutex_);
   if (stopping_ || jobs_.size() + completed_.size() >= 128) return false;
   EnsureWorkers();
-  jobs_.push_back({owner, request, std::move(done)});
+  jobs_.push_back({owner, request, std::move(done), std::move(allowed)});
   workers_ready_.notify_one();
   return true;
 }
@@ -137,7 +139,8 @@ void DesktopAutomation::PollCompleted() {
     }
   }
 }
-DesktopAutomation::~DesktopAutomation() {
+DesktopAutomation::~DesktopAutomation() { Stop(); }
+void DesktopAutomation::Stop() {
   {
     std::lock_guard lock(workers_mutex_);
     stopping_ = true;

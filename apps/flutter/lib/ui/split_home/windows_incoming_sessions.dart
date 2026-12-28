@@ -105,7 +105,7 @@ class WindowsIncomingPage extends ConsumerWidget {
     final own = <IncomingSession>[];
     final others = <IncomingSession>[];
     for (final row in rows) {
-      (known.containsKey(row.remoteId) ? own : others).add(row);
+      (known.containsKey(row.deviceId) ? own : others).add(row);
     }
     final t = FarlinkTokens.of(context);
     final oldest = rows.fold<int>(
@@ -126,7 +126,7 @@ class WindowsIncomingPage extends ConsumerWidget {
             _IncomingRow(
               key: ValueKey((row.remoteId, row.ticket)),
               row: row,
-              device: known[row.remoteId],
+              device: known[row.deviceId],
             ),
         ],
       ),
@@ -283,8 +283,8 @@ class _IncomingRow extends ConsumerWidget {
           PlatformRoundedTile(
             device: DeviceEntry(
               id: row.remoteId,
-              displayName: row.displayName,
-              platform: device?.platform ?? 'unknown',
+              displayName: incomingLabel(row, device),
+              platform: device?.platform ?? row.platform,
             ),
             active: true,
             size: 40,
@@ -296,7 +296,7 @@ class _IncomingRow extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  row.displayName,
+                  incomingLabel(row, device),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontSize: 14, color: t.textPrimary),

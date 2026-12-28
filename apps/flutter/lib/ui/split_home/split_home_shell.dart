@@ -33,10 +33,12 @@ import 'device_tools.dart';
 import '../widgets/macos_surface.dart';
 import 'favorites_page.dart';
 import 'macos_favorite_picker.dart';
+import 'macos_incoming_sessions.dart';
 import 'mobile_home_shell.dart';
 import 'remote_assist_page.dart';
 import 'partner_target.dart';
 import 'settings_page.dart';
+import 'about_window.dart';
 import 'split_home_sidebar.dart';
 import 'workspace_header.dart';
 import 'windows_home_layout.dart';
@@ -1352,9 +1354,24 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     ref.read(farlinkControllerProvider.notifier).openSettings(tab: initialTab);
   }
 
+  // A one-shot anchor works both when Settings is new and when another
+  // tab is already open. Normal visits retain the user's scroll position.
+  GlobalKey? _updateAnchor;
+
+  void _revealUpdates() {
+    final target = GlobalKey();
+    setState(() => _updateAnchor = target);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _updateAnchor != target) return;
+      _updateAnchor = null;
+      final row = target.currentContext;
+      if (row != null) Scrollable.ensureVisible(row, alignment: .2);
+    });
+  }
+
   void _openAboutDialog() {
     final local = ref.read(farlinkControllerProvider).snapshot.local;
-    showFarlinkAboutDialog(context, local);
+    unawaited(showFarlinkAbout(context, local.versionLabel));
   }
 
   void _maybeShowErrorDialog(ConnectErrorReport? error) {
@@ -1421,7 +1438,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final compact = MediaQuery.sizeOf(context).width < 720;
-    if (WindowsHome.enabled && _showIncoming) {
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    if ((mac || WindowsHome.enabled) && _showIncoming) {
       ref.listen(
         farlinkControllerProvider.select(
           (s) => s.snapshot.incomingSessions.any((row) => !row.dataOnly),
@@ -1488,7 +1506,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final sidebar = SplitHomeSidebar(
       onOpenSettings: () => _openSettingsDialog(),
       onOpenDevice: (device) => unawaited(_connectDevice(device)),
-      incomingBanner: WindowsHome.enabled
+      incomingBanner: mac
+          ? MacIncomingCard(onOpen: () => setState(() => _showIncoming = true))
+          : WindowsHome.enabled
           ? WindowsIncomingCard(onOpen: () => setState(() => _showIncoming = true))
           : null,
     );
@@ -1550,7 +1570,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
           onShowDeviceInfo: (d) => _showDeviceInfoDialog(d, false),
         );
       case HomeSection.settings:
-        body = SettingsPage(initialTab: state.settingsTab);
+        body = SettingsPage(initialTab: state.settingsTab, updateAnchor: _updateAnchor);
     }
 
     final workspace = Expanded(
@@ -1561,6 +1581,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         child: Column(
           children: [
             WorkspaceHeader(
+              onShowUpdates: _revealUpdates,
+              onDeviceInfo: (device) => _showDeviceInfoDialog(device, false),
               onAddFavorite: _openAddFavoriteDialog,
               onOpenAccount: _openAccountDialog,
               onRenameDevice: _renameDevice,
@@ -1592,6 +1614,12 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
 
     final home = Row(children: [sidebar, workspace]);
+    if (mac) {
+      return Stack(fit: StackFit.expand, children: [
+        Offstage(offstage: _showIncoming,child: home),
+        if (_showIncoming) MacIncomingPage(onClose: () => setState(() => _showIncoming = false)),
+      ]);
+    }
     if (!WindowsHome.enabled) return home;
     // Keep the underlying page mounted so collapsing the panel restores the
     // selected device, scroll position and any unfinished settings edits.

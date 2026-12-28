@@ -85,7 +85,7 @@ Future<void> _tap(WidgetTester tester) async {
 
 void main() {
   testWidgets(
-    'settings show the reported version and expose switch states without extra text',
+    'settings keep the update toggle without a duplicate about entry',
     (tester) async {
       final core = _PreviewCore()
         ..publish(true, preferences: {'automatic_update_checks': false});
@@ -95,18 +95,7 @@ void main() {
       expect(find.text('关'), findsNothing);
       expect(tester.widget<ShadSwitch>(_switch).value, isTrue);
       expect(find.text('检查更新'), findsNothing);
-      final about = find.text('关于 Farlink');
-      expect(about, findsOneWidget);
-      expect(find.text('版本 2.4.6-dev'), findsOneWidget);
-      await tester.ensureVisible(about);
-      await tester.pumpAndSettle();
-      await tester.tap(about);
-      await tester.pumpAndSettle();
-      expect(find.text('版本 2.4.6-dev · Windows'), findsOneWidget);
-      expect(find.text('信令服务未连接'), findsOneWidget);
-      await tester.tap(find.text('关闭'));
-      await tester.pumpAndSettle();
-      expect(find.text('版本 2.4.6-dev · Windows'), findsNothing);
+      expect(find.text('关于 Farlink'), findsNothing);
       expect(core.checks, 0);
     },
   );

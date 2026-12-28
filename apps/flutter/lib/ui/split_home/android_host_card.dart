@@ -30,6 +30,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
   late final StreamSubscription<Map<String, dynamic>> _changes;
   Map<String, dynamic>? _status;
   String? _pending, _failure;
+  bool _enhanced = false;
   int _request = 0;
   int _reveal = 0;
   ({bool lan, String password})? _credential;
@@ -87,6 +88,11 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
     setState(() {
       final previous = _status;
       _status = status;
+      if (_enabled ||
+          previous?['enabled'] == true ||
+          status['canEnhance'] != true) {
+        _enhanced = status['enhanced'] == true;
+      }
       _pending = null;
       _failure = null;
       if (!_waiting ||
@@ -240,6 +246,21 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
     final peer = _status?['peer'] as String? ?? '';
     final error = _failure ?? _status?['error'] as String? ?? '';
     final inputAvailable = _status?['inputAvailable'] == true;
+    final inputLabel = _status?['inputLabel'] as String? ?? 'Farlink 远程输入';
+    final watchRequested = _status?['watchRequested'] == true;
+    final canResume =
+        _enabled &&
+        _status?['phase'] == 'viewing' &&
+        _status?['canResume'] == true &&
+        !watchRequested &&
+        inputAvailable;
+    final viewHint = watchRequested
+        ? '本次仅共享画面。对方选择了观看模式。'
+        : inputAvailable
+        ? '本次仅共享画面。需要控制时，请重新连接并勾选允许操作。'
+        : '本次仅共享画面。请停止被控，开启「$inputLabel」后重新连接。';
+    final canEnhance = _status?['canEnhance'] == true;
+    final ready = _status?['shizukuReady'] == true;
     final hint = s.text(13, color: s.secondary).copyWith(height: 1.42);
     return Container(
       margin: const EdgeInsets.only(top: 12),
@@ -266,12 +287,49 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
           const SizedBox(height: 10),
           if (!_enabled || _waiting)
             Text('仅等待本次连接，需在此设备确认和授权屏幕共享，默认仅观看', style: hint),
+          if (!_enabled && canEnhance) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: Text('Shizuku 增强模式', style: s.text(15))),
+                ShadSwitch(
+                  key: const ValueKey('host-enhancement'),
+                  enabled: _pending == null,
+                  value: _enhanced,
+                  onChanged: (value) => setState(() => _enhanced = value),
+                ),
+              ],
+            ),
+            Text(
+              !_enhanced
+                  ? '普通模式使用系统屏幕共享，最高 60 帧。'
+                  : ready
+                  ? '连接时需授权 Shizuku 共享整个屏幕，最高 120 帧。'
+                  : '请用无线调试启动 Shizuku 13 或更新版本，返回后再开启被控。',
+              style: hint,
+            ),
+          ],
+          if (_enabled && _enhanced) Text('已选择 Shizuku 增强模式', style: hint),
           if (_waiting)
             Text('等待期间请保持 Farlink 在前台', style: s.text(13, color: s.blue)),
           if (_enabled && !_waiting && peer.isNotEmpty)
             Text('连接方  $peer', style: hint),
+          if (_status?['phase'] == 'controlling')
+            Text('此页面不接受远程操作，请返回桌面或切到要操作的应用。', style: hint),
+          if (_status?['phase'] == 'viewing' && !canResume)
+            Text(viewHint, style: hint),
           if (error.isNotEmpty)
             Text(error, style: s.text(13, color: s.tokens.danger)),
+          if (canResume) ...[
+            const SizedBox(height: 14),
+            ShadButton(
+              height: 46,
+              enabled: _pending == null && widget.active,
+              backgroundColor: s.blue,
+              onPressed: () => _run('resumeControl'),
+              child: const Text('重新允许控制'),
+            ),
+          ],
           const SizedBox(height: 14),
           if (_enabled)
             ShadButton.destructive(
@@ -283,9 +341,15 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
           else
             ShadButton(
               height: 46,
-              enabled: _pending == null,
+              enabled: _pending == null && (!_enhanced || ready),
               backgroundColor: s.blue,
-              onPressed: () => _run(_status == null ? 'status' : 'enable'),
+              onPressed: () => _run(
+                _status == null
+                    ? 'status'
+                    : _enhanced
+                    ? 'enableEnhanced'
+                    : 'enable',
+              ),
               child: Text(_status == null ? '重试' : '开启本次被控'),
             ),
           if (_waiting) ...[_address(s, lan: false), _address(s, lan: true)],
@@ -300,7 +364,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
                 crossAxisAlignment: WrapCrossAlignment.center,
                 alignment: WrapAlignment.spaceBetween,
                 children: [
-                  Text('允许对方操作需开启辅助功能', style: hint),
+                  Text('当前仅可观看。允许操作需开启「$inputLabel」。', style: hint),
                   _AndroidLink('设置辅助功能（可选）', () {
                     if (_pending == null) unawaited(_run('inputSettings'));
                   }),

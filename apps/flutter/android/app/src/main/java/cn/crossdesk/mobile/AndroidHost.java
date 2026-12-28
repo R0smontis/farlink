@@ -2,8 +2,8 @@ package cn.crossdesk.mobile;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.KeyguardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -14,8 +14,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
-import android.view.WindowManager;
-import android.widget.CheckBox;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
@@ -42,15 +40,22 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     private NativeSession signal;
     private String id = "", lan = "", peer = "", phase = "off", error = "";
     private boolean connected, foreground = true, control, disposed;
+    private boolean returnHome, enhanced, watchRequested;
+    private boolean interrupted, suspending;
+    private final Runnable inputChanged = this::inputChanged;
+    private final String inputLabel;
     private long ticket;
     private int permissionRequest, captureRequest;
-    private AlertDialog prompt;
+    private final HostConsentPrompt prompt;
     private HostTransport live;
     private final Runnable timeout = () -> stop("本次等待已超时，请重新开启被控");
 
     AndroidHost(Context context, BinaryMessenger messenger, BooleanSupplier available) {
         this.context = context;
         this.available = available;
+        inputLabel = inputServiceLabel(context);
+        prompt = new HostConsentPrompt(messenger);
+        HostInputService.observe(inputChanged);
         channel = new MethodChannel(messenger, "cn.farlink.app/host");
         channel.setMethodCallHandler(this);
     }
@@ -58,6 +63,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     void attach(ActivityPluginBinding next) {
         if (binding != null) {
             stop("");
+            prompt.detach();
             binding.removeActivityResultListener(this);
             binding.removeRequestPermissionsResultListener(this);
         }
@@ -70,6 +76,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
 
     void dispose() {
         disposed = true;
+        HostInputService.unobserve(inputChanged);
         channel.setMethodCallHandler(null);
         attach(null);
         signal = null;
@@ -87,8 +94,25 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
 
     void foreground(boolean value) {
         foreground = value;
+        HostInputService.hostVisible(ticket, value);
+        if (!value) returnHome = false;
+        if (!value && interrupted) prompt.dismiss();
         if (!value && (phase.equals("waiting") || phase.equals("prompt"))) stop("");
         else if (value) changed();
+    }
+
+    void windowFocused() {
+        if (!returnHome || !control || !phase.equals("controlling") || !local()) return;
+        returnHome = false;
+        // The host screen must stay protected, including its Stop button.
+        // Leave it once, only after consent and a successfully started input service.
+        try {
+            binding.getActivity().startActivity(new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (RuntimeException unavailable) {
+            error = "请在手机上返回桌面或切换到要操作的应用";
+            changed();
+        }
     }
 
     private boolean unlocked() {
@@ -102,8 +126,73 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         return foreground && unlocked() && binding.getActivity().hasWindowFocus();
     }
 
+    private static String inputServiceLabel(Context context) {
+        PackageManager pm = context.getPackageManager();
+        try {
+            return pm.getServiceInfo(new ComponentName(context, HostInputService.class), 0)
+                    .loadLabel(pm).toString();
+        } catch (PackageManager.NameNotFoundException e) {
+            return context.getApplicationInfo().loadLabel(pm).toString();
+        }
+    }
+
+    // Different installations (preview and release) have independent grants.
+    // A late bind updates the UI but must never upgrade an existing viewer.
+    private void inputChanged() {
+        if (disposed) return;
+        if (control && phase.equals("controlling") && !HostInputService.active(ticket)) {
+            control = returnHome = false;
+            interrupted = suspending = true;
+            live.setControl(false);
+            phase = "viewing";
+            error = "远程输入服务已中断，本次已切换到仅观看";
+        }
+        if (interrupted && !HostInputService.available()) prompt.dismiss();
+        changed();
+    }
+
+    private boolean canResume() {
+        return active() && interrupted && !suspending && !watchRequested && !control
+                && phase.equals("viewing") && HostInputService.available();
+    }
+
+    private void askResume() {
+        if (!local() || !canResume() || prompt.showing()) return;
+        long current = ticket;
+        prompt.show(binding.getActivity(), mapOf("resume", true, "peer", peer), choice -> {
+            if (!choice.equals("control") || ticket != current || !local() || !canResume()) return;
+            // Wait for the RTC thread's acknowledgement before starting input.
+            interrupted = false;
+            control = true;
+            error = "";
+            live.setControl(true);
+            changed();
+        });
+    }
+
+    private void openInputSettings() {
+        Activity activity = binding.getActivity();
+        if (active()) stop("");
+        ComponentName component = new ComponentName(activity, HostInputService.class);
+        // Some Android builds only expose the general accessibility settings.
+        try {
+            activity.startActivity(new Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS")
+                    .putExtra(Intent.EXTRA_COMPONENT_NAME, component.flattenToString()));
+        } catch (RuntimeException unavailable) {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (RuntimeException failure) {
+                error = "请在系统辅助功能设置中启用「" + inputLabel + "」";
+                changed();
+            }
+        }
+    }
+
     private Map<String, Object> status() {
-        return mapOf("enabled", active(), "phase", phase, "inputAvailable", HostInputService.available(),
+        return mapOf("enhanced", enhanced && active(), "canEnhance", Build.VERSION.SDK_INT >= 34,
+                "shizukuReady", HostEnhancement.available(), "enabled", active(), "phase", phase,
+                "inputAvailable", HostInputService.available(), "inputLabel", inputLabel,
+                "watchRequested", watchRequested, "canResume", canResume(),
                 "deviceId", id, "signalConnected", connected, "lanEndpoint", lan, "peer", peer,
                 "error", error);
     }
@@ -115,10 +204,16 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result reply) {
         switch (call.method) {
             case "status": break;
+            case "enableEnhanced":
             case "enable":
                 if (active()) break;
                 if (!local() || !available.getAsBoolean()) {
                     error = "请先结束其他连接，并在前台开启本次被控";
+                    break;
+                }
+                enhanced = "enableEnhanced".equals(call.method);
+                if (enhanced && !HostEnhancement.available()) {
+                    error = "请先启动 Shizuku 13 或更高版本，或使用普通模式";
                     break;
                 }
                 error = "";
@@ -130,6 +225,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 main.postDelayed(timeout, 10 * 60_000);
                 break;
             case "stop": stop("", true); break;
+            case "resumeControl": askResume(); break;
             case "credential":
                 if (local() && phase.equals("waiting") && call.argument("lan") instanceof Boolean isLan) {
                     HostTransport owner = live;
@@ -138,14 +234,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 } else reply.success(null);
                 return;
             case "inputSettings":
-                if (local() && (!active() || phase.equals("waiting"))) {
-                    if (active()) stop("");
-                    try {
-                        binding.getActivity().startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                    } catch (RuntimeException e) {
-                        error = "请在系统辅助功能设置中启用 Farlink 远程操作";
-                    }
-                }
+                if (local() && (!active() || phase.equals("waiting"))) openInputSettings();
                 break;
             default: reply.notImplemented(); return;
         }
@@ -163,33 +252,50 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
             return;
         }
         if (event.has("lan")) lan = event.optString("lan");
+        if (event.optBoolean("watch")) {
+            watchRequested = true;
+            if (interrupted) {
+                interrupted = suspending = false;
+                prompt.dismiss();
+                error = "";
+            }
+            control = false;
+            live.setControl(false);
+        }
         if (event.has("peer")) {
             if (!phase.equals("waiting") || !local()) { stop(""); return; }
             peer = event.optString("peer");
             phase = "prompt";
             main.removeCallbacks(timeout);
             main.postDelayed(timeout, 60_000);
-            ask(event.optBoolean("watch"));
+            ask(watchRequested);
         }
         if (event.has("control")) {
             main.removeCallbacks(timeout);
-            control = control && event.optBoolean("control") && HostInputService.available();
-            if (control && !HostInputService.begin(ticket)) {
+            if (!event.optBoolean("control")) suspending = false;
+            control = control && !watchRequested && event.optBoolean("control");
+            if (control && !HostInputService.begin(ticket, foreground)) {
                 control = false;
-                live.setControl(false);
+                interrupted = suspending = true;
+                error = "远程输入未就绪，本次仅共享画面";
             }
-            if (!control) HostInputService.end(ticket);
+            if (!control) {
+                live.setControl(false);
+                HostInputService.end(ticket);
+            }
             phase = control ? "controlling" : "viewing";
+            returnHome = control && foreground;
+            windowFocused();
         }
-        if (event.has("lan") || event.has("peer") || event.has("control")) changed();
+        if (event.has("lan") || event.has("peer") || event.has("control") || event.has("watch")) changed();
+        JSONArray settings = event.optJSONArray("video");
+        if (settings != null && settings.length() == 3 && (phase.equals("viewing") || phase.equals("controlling")))
+            HostProjectionService.settings(ticket, settings.optInt(0), settings.optInt(1), settings.optLong(2));
         JSONArray inputs = event.optJSONArray("input");
         if (!control || inputs == null || !phase.equals("controlling")) return;
         if (!unlocked()) { stop("", true); return; }
-        if (!HostInputService.available()) {
-            control = false;
-            live.setControl(false);
-            phase = "viewing";
-            changed();
+        if (!HostInputService.active(ticket)) {
+            inputChanged();
             return;
         }
         for (int i = 0; i < inputs.length(); i++) {
@@ -203,30 +309,33 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     }
 
     private void ask(boolean watch) {
-        Activity activity = binding.getActivity();
         long current = ticket;
-        CheckBox allow = new CheckBox(activity);
-        allow.setText("允许对方操作本机（仅限本次）");
-        allow.setFilterTouchesWhenObscured(true);
-        AlertDialog.Builder builder = new AlertDialog.Builder(activity)
-                .setTitle("允许对方观看本机屏幕？")
-                .setMessage("连接方  " + peer + "\n对方将看到屏幕上的内容和通知。请只向可信任的人共享，随时可从通知栏停止。")
-                .setNegativeButton("拒绝", (d, which) -> stop(""))
-                .setPositiveButton("继续", (d, which) -> {
-                    if (ticket != current || !phase.equals("prompt")) return;
-                    prompt = null;
-                    if (!foreground || !unlocked()) { stop(""); return; }
-                    phase = "authorizing";
-                    control = !watch && allow.isChecked() && HostInputService.available();
-                    changed();
-                    authorize();
-                }).setOnCancelListener(d -> { if (ticket == current) stop(""); });
-        if (!watch && HostInputService.available()) builder.setView(allow);
-        prompt = builder.create();
-        prompt.setCanceledOnTouchOutside(false);
-        prompt.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        prompt.show();
-        prompt.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+        boolean canControl = !watch && HostInputService.available();
+        prompt.show(binding.getActivity(), mapOf(
+                "peer", peer, "enhanced", enhanced, "watch", watch,
+                "canControl", canControl, "inputLabel", inputLabel), choice -> {
+            if (ticket != current || !phase.equals("prompt")) return;
+            if (!local()) { stop(""); return; }
+            if ("settings".equals(choice) && !canControl && !watchRequested) {
+                openInputSettings();
+                return;
+            }
+            if ("control".equals(choice) && canControl && !watchRequested) {
+                if (!HostInputService.available()) {
+                    stop("远程输入服务已中断，请检查辅助功能后重新连接");
+                    return;
+                }
+                control = true;
+            } else if ("view".equals(choice)) {
+                control = false;
+            } else {
+                stop("");
+                return;
+            }
+            phase = "authorizing";
+            changed();
+            authorize();
+        });
     }
 
     private void authorize() {
@@ -238,6 +347,18 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                     Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 permissionRequest = request;
                 activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, request);
+                return;
+            }
+            if (enhanced) {
+                long current = ticket;
+                HostEnhancement.request(request, granted -> main.post(() -> {
+                    if (current != ticket || !phase.equals("authorizing")) return;
+                    if (!granted || !unlocked()) {
+                        stop("未获 Shizuku 授权，可使用普通模式");
+                        return;
+                    }
+                    startCapture(null);
+                }));
                 return;
             }
             MediaProjectionManager manager = activity.getSystemService(MediaProjectionManager.class);
@@ -264,9 +385,21 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
             stop("未授权屏幕共享");
             return true;
         }
+        startCapture(data);
+        return true;
+    }
+
+    private void startCapture(Intent data) {
         HostTransport owner = live;
         owner.setControl(control);
-        HostProjectionService.start(context, resultCode, data, ticket, new HostProjectionService.Listener() {
+        HostProjectionService.Listener listener = new HostProjectionService.Listener() {
+            @Override public int onEncoded(long target, ByteBuffer bytes, HostCapturePlan plan,
+                    boolean enhanced, long pts, int kind, long generation) {
+                return owner.encoded(bytes, plan, enhanced, pts, kind, generation);
+            }
+            @Override public void onConfigured(long target, long requestId, int fps) {
+                owner.configured(requestId, fps);
+            }
             @Override public void onFrame(long target, ByteBuffer rgba, int w, int h, int stride) {
                 owner.frame(rgba, w, h, stride);
             }
@@ -275,12 +408,14 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 switch (reason) {
                     case "notification_stop", "stopped", "screen_locked", "projection_stopped" ->
                             stop("", true);
+                    case "enhancement_unavailable" -> stop("Shizuku 增强模式不可用，请重新授权或改用普通模式");
                     case "notifications_disabled" -> stop("请允许 Farlink 显示共享屏幕通知");
                     default -> stop("屏幕共享已停止，请确认共享整个屏幕后重试");
                 }
             }
-        });
-        return true;
+        };
+        if (enhanced) HostProjectionService.startEnhanced(context, ticket, listener);
+        else HostProjectionService.start(context, Activity.RESULT_OK, data, ticket, listener);
     }
 
     void stop(String reason) {
@@ -293,6 +428,9 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         long previous = ticket;
         ticket = 0;
         control = false;
+        returnHome = false;
+        watchRequested = false;
+        interrupted = suspending = false;
         captureRequest = permissionRequest = 0;
         phase = "off";
         peer = lan = "";
@@ -301,10 +439,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         live.close(localStop);
         live = null;
         HostProjectionService.stop(previous);
-        if (prompt != null) {
-            prompt.dismiss();
-            prompt = null;
-        }
+        prompt.dismiss();
         changed();
     }
 }

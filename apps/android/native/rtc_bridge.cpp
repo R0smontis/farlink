@@ -3,6 +3,7 @@
 #include <libyuv.h>
 #include <minirtc.h>
 #include <remote_action.h>
+#include <gamepad_wire.h>
 #include <stream_names.h>
 #include <display_stream_id.h>
 #include <nlohmann/json.hpp>
@@ -17,6 +18,7 @@
 #include <vector>
 #include "android_host.h"
 #include "controller_protocol.h"
+#include "display_invite.h"
 #include "lan_identity.h"
 #include "mobile_direct_connection.h"
 #include "../../../libs/controller/include/mobile_device_trust.h"
@@ -47,6 +49,13 @@ std::string String(JNIEnv* env, jstring value) {
   if (bytes) env->ReleaseStringUTFChars(value, bytes);
   return result;
 }
+std::string ControllerLabel(JNIEnv* env, jbyteArray label) {
+  const auto size = label ? env->GetArrayLength(label) : 0;
+  if (size < 1 || size > 63) return "Android";
+  std::string value(size, 0);
+  env->GetByteArrayRegion(label, 0, size, reinterpret_cast<jbyte*>(value.data()));
+  return value;
+}
 struct Session;
 using android_controller::VideoPicture;
 void RenderVideo(Session* s, VideoPicture picture);
@@ -61,11 +70,12 @@ struct Session {
   std::shared_ptr<android_host::Gate> incoming;
   MiniRtcPeerPtr* controller = nullptr;
   CallbackContext identity_context{this, false}, controller_context{this, true};
-  std::string host, log_path, custom_ca_path, identity_login, controller_login, remote;
+  std::string host, log_path, custom_ca_path, identity_login, controller_login, remote, controller_label;
   std::string client_info;
   std::unique_ptr<mobile_controller::DeviceTrustIdentity> trust;
   int port;
   std::atomic<bool> stopping{false};
+  bool account_trust_only = false;
   std::atomic<uint32_t> expected_file{0};
   std::atomic<uint32_t> sending_file{0};
   std::atomic<uint64_t> signal_generation{0};
@@ -86,6 +96,8 @@ struct Session {
   std::set<int> pressed_keys;
   unsigned pressed_buttons = 0;
   std::atomic<bool> supports_mouse_side_buttons{false};
+  std::atomic<uint64_t> gamepad_ticket{0};
+  uint32_t gamepad_sequence = 0;
   float pointer_x = .5f, pointer_y = .5f;
   std::mutex wallpaper_chunk_mutex;
   uint64_t wallpaper_chunk_id = 0;
@@ -206,6 +218,13 @@ void SignalMessage(const char* data, size_t size, void* user) {
   if (type == "presence" || type == "presence_update") {
     message["generation"] = generation;
     ctx->owner->Event(9, message);
+  } else if (type == "display_invite" || type == "account_device_updated") {
+    auto* s = ctx->owner;
+    if (!s->identity || !s->trust || s->signal_status != MiniRtcSignalConnected ||
+        s->signal_generation != generation) return;
+    auto invite = mobile_controller::VerifiedDisplayInvite(message, s->trust->PublicKey());
+    if (invite && s->signal_status == MiniRtcSignalConnected && s->signal_generation == generation)
+      s->Event(12, {{"generation", generation}, {"invite", *invite}});
   }
 }
 void Connection(MiniRtcConnectionStatus status, const char* id, size_t size, void* user) {
@@ -266,6 +285,9 @@ void Data(const char* data, size_t size, const char* id, size_t id_size,
       ctx->owner->Event(2, {{"status", MiniRtcConnectionClosed}, {"reason", "RemoteClosed"}});
       return;
     }
+    if (ctx->owner->account_trust_only && message.is_object() &&
+        (message.value("type", json{}) == "desktop_wallpaper_preview" ||
+         message.value("type", json{}) == "desktop_wallpaper_preview_chunk")) return;
     if (message.is_object() && message.value("type", json{}) == "desktop_wallpaper_preview") {
       ctx->owner->Event(4, data, size);
       return;
@@ -334,14 +356,21 @@ void Data(const char* data, size_t size, const char* id, size_t id_size,
     }
     if (auto proof = ctx->owner->trust->ChallengeResponse(std::string_view(data, size),
             ctx->owner->controller_login.size() > 2
-                ? ctx->owner->controller_login.substr(2) : "android", "CrossDesk Android")) {
+                ? ctx->owner->controller_login.substr(2) : "android", ctx->owner->controller_label)) {
       ctx->owner->Send(kControlStream, *proof);
       return;
     }
+    // RemoteAction serializes restored only for request zero. Never turn a
+    // contradictory restoration into a completion of a pending local command.
+    const auto vd = message.find("virtual_display");
+    if (vd != message.end() && vd->is_object() && vd->value("restored", json{}) == true &&
+        vd->value("request_id", json{}) != 0) return;
     RemoteAction action{};
     if (action.from_json(std::string(data, size))) {
-      if (action.type == ControlType::host_infomation)
+      if (action.type == ControlType::host_infomation) {
         ctx->owner->supports_mouse_side_buttons = action.i.supports_mouse_side_buttons;
+        ctx->owner->gamepad_ticket = action.i.gamepad_ticket;
+      }
       const auto message = action.to_json();
       ctx->owner->Event(4, message.data(), message.size());
       FreeRemoteAction(action);
@@ -370,7 +399,8 @@ void Video(const MiniRtcVideoFrame* frame, const char*, size_t,
   if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !frame || !stream) return;
   auto* s = ctx->owner;
   const auto generation = s->video_generation.load();
-  if (!s->surface_ready || std::string(stream, stream_size) != MakeDisplayStreamId(s->display.load())) return;
+  const auto slot = s->display.load();
+  if (!s->surface_ready || slot < 0 || std::string_view(stream, stream_size) != MakeDisplayStreamId(slot)) return;
   auto picture = VideoPicture::RetainOrCopy(*frame, generation);
   if (picture) s->renderer.Submit(std::move(*picture));
 }
@@ -427,8 +457,8 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.turn_mode = MiniRtcTurnAutoUdpTcp;
   p.enable_srtp = true;
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
-  p.video_quality = MiniRtcVideoQualityMedium;
-  p.video_frame_rate = controller ? 60 : 30;
+  p.video_quality = controller ? MiniRtcVideoQualityMedium : MiniRtcVideoQualityHigh;
+  p.video_frame_rate = 60;
   p.video_degradation_preference = MiniRtcVideoDegradationPreference::MaintainResolution;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
@@ -468,14 +498,14 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nGenerateTrustKey)(JNIEnv* env, 
   } catch (const std::exception&) { return nullptr; }
 }
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nTrustInfo)(
-    JNIEnv* env, jclass, jstring key, jstring device_id) {
+    JNIEnv* env, jclass, jstring key, jstring device_id, jbyteArray label) {
   try {
     auto seed = String(env, key);
     // Clean the temporary JNI copy even when key validation fails.
     struct Clean { std::string& value; ~Clean() { mobile_controller::DeviceTrustIdentity::ClearSecret(value); } } clean{seed};
     mobile_controller::DeviceTrustIdentity trust(seed);
-    const auto info = json{{"pairing", trust.PairingInfo(String(env, device_id), "CrossDesk Android")},
-                           {"fingerprint", trust.Fingerprint()}}.dump();
+    const auto info = json{{"pairing", trust.PairingInfo(String(env, device_id), ControllerLabel(env, label))},
+                           {"fingerprint", trust.Fingerprint()}}.dump(-1, ' ', true);
     return env->NewStringUTF(info.c_str());
   } catch (const std::exception&) { return nullptr; }
 }
@@ -501,9 +531,10 @@ extern "C" JNIEXPORT jbyteArray JNICALL JNI_METHOD(nSignAccountBind)(
 }
 extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
     JNIEnv* env, jclass, jobject owner, jstring host, jint port, jstring identity,
-    jstring log_path, jstring certificates, jstring trust_key, jboolean controller_only) {
+    jstring log_path, jstring certificates, jstring trust_key, jboolean controller_only, jbyteArray label) {
   try {
     auto s = std::make_unique<Session>();
+    s->controller_label = ControllerLabel(env, label);
     s->owner = env->NewGlobalRef(owner);
     if (!s->owner || env->ExceptionCheck()) {
       if (env->ExceptionCheck()) env->ExceptionClear();
@@ -597,13 +628,20 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(directEndpoint)(JNIEnv* env, jcl
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
     JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password,
-    jstring connection_mode) {
+    jstring connection_mode, jboolean account_trust_only) {
   auto* s = From(handle);
   if (!s || s->stopping || s->controller) return false;
   s->controller_login = "C-" + String(env, identity);
   s->remote = String(env, remote);
   auto params = Parameters(s, true);
   const auto mode = String(env, connection_mode);
+  s->account_trust_only = account_trust_only;
+  // Wait for an explicit selection of the newly created screen. A connection
+  // may already be delivering the host's primary display at this point.
+  if (s->account_trust_only) s->display = -1;
+  if (s->account_trust_only &&
+      (s->remote.empty() || s->remote.find_first_of(":@") != std::string::npos ||
+       mode == "direct" || (password && env->GetStringLength(password) != 0))) return false;
   if (mode == "p2p" || mode == "direct") params.turn_mode = MiniRtcTurnDisabled;
   else if (mode == "relay") params.turn_mode = MiniRtcTurnForceUdp;
   else if (mode != "auto") return false;
@@ -624,7 +662,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
         },
         [s](const std::string& nonce) {
           const auto device_id = s->controller_login.size() > 2 ? s->controller_login : "android";
-          return s->trust->ProveTrust(nonce, device_id, "CrossDesk Android");
+          return s->trust->ProveTrust(nonce, device_id, s->controller_label);
         });
   }
   if (MiniRtcInit(s->controller) != 0) return false;
@@ -633,7 +671,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jstring app_version, jbyteArray preferences) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
-  auto action = MakeHostInformation("CrossDesk Android", {}, true, String(env, app_version), HostPlatform::Android);
+  auto action = MakeHostInformation(s->controller_label, {}, true, String(env, app_version), HostPlatform::Android);
   action.i.data_only = preferences == nullptr;
   action.i.supports_video_codec_status = true;
   action.i.supports_high_fps = true;
@@ -662,6 +700,19 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
   }
   s->pressed_buttons = UpdateMouseButtons(s->pressed_buttons, flag);
   s->Send(kMouseStream, action.to_json());
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nGamepad)(
+    JNIEnv*, jclass, jlong handle, jlong ticket, jint slot, jboolean attached, jint buttons,
+    jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
+  auto* s = From(handle);
+  if (!s || s->stopping || !s->controller || ticket <= 0 ||
+      static_cast<uint64_t>(ticket) != s->gamepad_ticket || slot < 0 ||
+      static_cast<unsigned>(slot) >= pad::kSlots || (buttons & ~pad::kButtons)) return;
+  pad::State state{static_cast<uint16_t>(buttons), static_cast<uint8_t>(lt), static_cast<uint8_t>(rt),
+      static_cast<int16_t>(lx), static_cast<int16_t>(ly), static_cast<int16_t>(rx), static_cast<int16_t>(ry)};
+  const auto packet = pad::Encode({static_cast<uint64_t>(ticket), ++s->gamepad_sequence,
+      static_cast<uint8_t>(slot), attached != 0, state});
+  MiniRtcSendReliableDataFrame(s->controller, packet.data(), packet.size(), kControlStream);
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nKey)(JNIEnv*, jclass, jlong handle, jint key, jboolean down) {
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
@@ -808,8 +859,9 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSurface)(JNIEnv* env, jclass, jlon
   auto* s = From(handle);
   if (!s || s->stopping) return;
   s->Surface(env, surface);
-  if (surface && s->surface_ready && s->controller)
-    MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(s->display.load()).c_str());
+  const auto slot = s->display.load();
+  if (surface && s->surface_ready && s->controller && slot >= 0)
+    MiniRtcRequestVideoKeyFrame(s->controller, MakeDisplayStreamId(slot).c_str());
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDetachSurface)(JNIEnv* env, jclass, jlong handle) {
   auto* s = From(handle);
@@ -860,13 +912,31 @@ extern "C" JNIEXPORT jlong JNICALL HOST_METHOD(nStart)(
   } catch (...) { return 0; }
 }
 extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nTick)(
-    JNIEnv* env, jclass, jlong host, jlong handle, jboolean control) {
+    JNIEnv* env, jclass, jlong host, jlong handle, jboolean control, jboolean video_only) {
   try {
     auto* s = From(handle);
-    auto update = reinterpret_cast<AndroidHost*>(host)->Tick(s ? s->identity : nullptr, control);
+    auto update = reinterpret_cast<AndroidHost*>(host)->Tick(s ? s->identity : nullptr, control, video_only);
     if (update.is_null()) return nullptr;
     return env->NewStringUTF(update.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace).c_str());
   } catch (...) { return env->NewStringUTF("{\"end\":\"failed\"}"); }
+}
+extern "C" JNIEXPORT jint JNICALL HOST_METHOD(nNextTickUs)(JNIEnv*, jclass, jlong host) {
+  return reinterpret_cast<AndroidHost*>(host)->NextTickUs();
+}
+extern "C" JNIEXPORT void JNICALL HOST_METHOD(nConfigured)(
+    JNIEnv*, jclass, jlong host, jlong request_id, jint fps) {
+  if (host && request_id >= 0 && request_id <= UINT32_MAX)
+    reinterpret_cast<AndroidHost*>(host)->Configured(static_cast<uint32_t>(request_id), fps);
+}
+extern "C" JNIEXPORT jint JNICALL HOST_METHOD(nEncoded)(
+    JNIEnv* env, jclass, jlong host, jobject buffer, jint w, jint h, jint fps,
+    jboolean enhanced, jlong captured_us, jint kind, jlong generation) {
+  if (!host || !buffer || generation <= 0) return -1;
+  try {
+    return reinterpret_cast<AndroidHost*>(host)->surface.Push(
+        static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer)),
+        env->GetDirectBufferCapacity(buffer), w, h, fps, enhanced, captured_us, kind, generation);
+  } catch (...) { return -1; }
 }
 extern "C" JNIEXPORT jboolean JNICALL HOST_METHOD(nFrame)(
     JNIEnv* env, jclass, jlong host, jobject buffer, jint w, jint h, jint stride) {

@@ -1089,6 +1089,7 @@ int SessionDeviceManager::DestroyAudioOutput() {
   for (const auto& [_, stream] : output_streams_)
     SDL_DestroyAudioStream(stream);
   output_streams_.clear();
+  output_last_pcm_ms_.clear();
   if (output_device_) {
     SDL_CloseAudioDevice(output_device_);
     output_device_ = 0;
@@ -1101,6 +1102,7 @@ void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
   if (found == output_streams_.end()) return;
   SDL_DestroyAudioStream(found->second);
   output_streams_.erase(found);
+  output_last_pcm_ms_.erase(remote_id);
   output_stream_dropped_bytes_.erase(remote_id);
   output_stream_gains_.erase(remote_id);
   // An open SDL playback device can keep the Windows audio driver active even
@@ -1138,6 +1140,7 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
       LOG_WARN("Audio channel count changed for {}; rebuilding stream",
                remote_id);
       ClearAudio(remote_id);
+      if (InitializeAudioOutput() != 0) return;
       found = output_streams_.end();
     }
   }
@@ -1165,7 +1168,8 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
     }
   }
   SDL_AudioStream* stream = found->second;
-  if (!SDL_PutAudioStreamData(stream, data, static_cast<int>(size))) {
+  if (!PutRemoteAudio(stream, data, static_cast<int>(size), SDL_GetTicks(),
+                      output_last_pcm_ms_[remote_id])) {
     LOG_ERROR("Failed to push audio data: {}", SDL_GetError());
     ClearAudio(remote_id);
     return;

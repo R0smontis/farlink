@@ -4,12 +4,21 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:label="Farlink"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:networkSecurityConfig="@xml/network_security_config">
+        <meta-data android:name="cn.farlink.releaseVersion" android:value="${farlinkReleaseVersion}" />
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:multiprocess="false"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -22,12 +31,15 @@
         <service
             android:name="cn.crossdesk.mobile.HostProjectionService"
             android:exported="false"
-            android:foregroundServiceType="mediaProjection"
-            android:stopWithTask="true" />
+            android:foregroundServiceType="mediaProjection|specialUse"
+            android:stopWithTask="true">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-confirmed Shizuku display mirroring for one attended remote session, stopped from the notification or on screen lock" />
+        </service>
         <service
             android:name="cn.crossdesk.mobile.HostInputService"
             android:exported="true"
-            android:label="@string/farlink_host_input_label"
+            android:label="${farlinkInputLabel}"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

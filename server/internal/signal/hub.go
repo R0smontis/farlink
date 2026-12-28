@@ -54,6 +54,10 @@ func (c *Client) sendJSON(v any) error {
 func (c *Client) sendRaw(data []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeRawLocked(data)
+}
+
+func (c *Client) writeRawLocked(data []byte) error {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	return c.conn.WriteMessage(websocket.TextMessage, data)
 }
@@ -116,6 +120,8 @@ type Hub struct {
 	sessions map[string]*activeSession
 	// routeGenerations keyed by hostID + "|" + guestID
 	routeGen map[string]string
+
+	displayInvites displayInviteLimiter
 
 	routerMu sync.RWMutex
 	routers  map[string]*routerClient

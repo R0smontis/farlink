@@ -54,10 +54,12 @@ class DesktopAutomation {
  public:
   using Completion = std::function<void(nlohmann::json result, std::string error)>;
   ~DesktopAutomation();
+  void Stop();
   nlohmann::json Execute(const std::string& owner, const nlohmann::json& request);
   // Runs list/launch operations on the shared worker pool; the completion runs
   // only when PollCompleted is called on the owning thread.
-  bool Submit(const std::string& owner, const nlohmann::json& request, Completion done);
+  bool Submit(const std::string& owner, const nlohmann::json& request, Completion done,
+              std::function<bool()> allowed = {});
   void PollCompleted();
  private:
   struct Snapshot {
@@ -69,6 +71,7 @@ class DesktopAutomation {
     std::string owner;
     nlohmann::json request;
     Completion done;
+    std::function<bool()> allowed;
   };
   struct Completed {
     Completion done;

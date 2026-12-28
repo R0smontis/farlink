@@ -793,6 +793,32 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _elapsed = ValueNotifier(Duration.zero);
   final _connectedClock = Stopwatch();
   Timer? _clockTick;
+  bool _checkingCoveredWindow = false;
+
+  // AppKit can occlude all windows while Flutter still draws external
+  // textures. Keep the layout and HUD in step with the picture without
+  // pretending to have focus or running animations at the video frame rate.
+  Future<void> _refreshCoveredWindow() async {
+    final binding = WidgetsBinding.instance;
+    if (defaultTargetPlatform != TargetPlatform.macOS ||
+        !mounted ||
+        binding.lifecycleState != AppLifecycleState.hidden ||
+        _checkingCoveredWindow) {
+      return;
+    }
+    _checkingCoveredWindow = true;
+    try {
+      final viewId = View.of(context).viewId;
+      if (await FarlinkNativeBridge.isSessionWindowOrdered(viewId) &&
+          mounted &&
+          binding.lifecycleState == AppLifecycleState.hidden &&
+          View.of(context).viewId == viewId) {
+        binding.scheduleForcedFrame();
+      }
+    } finally {
+      _checkingCoveredWindow = false;
+    }
+  }
   bool _hadNonZeroMediaTraffic = false;
   int _mediaStallSeconds = 0;
 
@@ -839,6 +865,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _connectedClock.start();
       _clockTick = Timer.periodic(const Duration(seconds: 1), (_) {
         _elapsed.value = _connectedClock.elapsed;
+        if (defaultTargetPlatform == TargetPlatform.macOS) {
+          unawaited(_controller.refreshVideoPullStats());
+          unawaited(_refreshCoveredWindow());
+        }
         _checkMediaHealthTick();
         if (defaultTargetPlatform == TargetPlatform.macOS &&
             mounted &&
@@ -1613,6 +1643,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final session = state.session;
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      ref.listen(
+        farlinkControllerProvider.select((value) {
+          final current = value.activeSession;
+          return (current?.remoteId, current?.width, current?.height);
+        }),
+        (_, _) => unawaited(_refreshCoveredWindow()),
+      );
+    }
     // Stop forwarding native deltas and clear the core's click routing now,
     // before the next frame or a delayed native unlock acknowledgement.
     ref.listen(

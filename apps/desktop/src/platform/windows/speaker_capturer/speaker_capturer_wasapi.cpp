@@ -1,8 +1,12 @@
 #include "speaker_capturer_wasapi.h"
 
 #include <mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propsys.h>
+#include "gui/features/devices/virtual_microphone.h"
 #include <objbase.h>
 
+#include <algorithm>
 #include <atomic>
 #include <string>
 #include <utility>
@@ -34,6 +38,18 @@ std::wstring QueryDefaultRenderEndpointId() {
         result = id;
         CoTaskMemFree(id);
       }
+      // Never distribute remote voice to viewers if Windows switches the
+      // system default to the cable during installation or hot-plug.
+      IPropertyStore* properties = nullptr;
+      if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
+        PROPVARIANT name{};
+        if (SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) &&
+            name.vt == VT_LPWSTR && name.pwszVal &&
+            voice::CableEndpoint(std::wstring_view(name.pwszVal), false))
+          result.clear();
+        PropVariantClear(&name);
+        properties->Release();
+      }
       device->Release();
     }
     enumerator->Release();
@@ -48,6 +64,31 @@ std::wstring QueryDefaultRenderEndpointId() {
 // a device belonging to another capturer or reuse already released storage.
 class SpeakerCapturerWasapi::Impl {
  public:
+  // WASAPI loopback can stop producing samples when the last render
+  // client exits. Keep just this endpoint ticking while sharing audio.
+  ma_device clock_device{};
+  bool clock_initialized = false;
+  ma_device_id endpoint{};
+  void StopClock() {
+    if (clock_initialized) ma_device_uninit(&clock_device);
+    clock_initialized = false;
+  }
+  void StartClock() {
+    if (clock_initialized) return;
+    auto config = ma_device_config_init(ma_device_type_playback);
+    config.playback.pDeviceID = &endpoint;
+    config.periodSizeInMilliseconds = 10;
+    config.dataCallback = [](ma_device* d, void* out, const void*, ma_uint32 frames) {
+      ma_silence_pcm_frames(out, frames, d->playback.format, d->playback.channels);
+    };
+    if (ma_device_init(device.pContext, &config, &clock_device) == MA_SUCCESS) {
+      clock_initialized = true;
+      if (ma_device_start(&clock_device) == MA_SUCCESS) return;
+      StopClock();
+    }
+    LOG_WARN("WASAPI silence clock unavailable; using ordinary loopback");
+  }
+
   ma_device device{};
   bool initialized = false;
   std::atomic<bool> invalidated{false};
@@ -65,8 +106,6 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
   if (impl_->initialized) return 0;
   impl_->callback = std::move(cb);
   ma_device_config config = ma_device_config_init(ma_device_type_loopback);
-  config.capture.pDeviceID =
-      nullptr;  // Resolve the current default each attempt.
   config.capture.format = ma_format_s16;
   // Stereo capture: desktop audio is overwhelmingly stereo content, and the
   // encoder negotiates per-peer mono downmix internally, so one capture
@@ -110,6 +149,12 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
     LOG_INFO("WASAPI default render endpoint unavailable; deferring loopback capture");
     return -1;
   }
+  // Pin both clients to the same endpoint, even while Windows is
+  // reassigning the default. IsRunning handles a subsequent rebind.
+  if (impl_->bound_endpoint_id.size() >= std::size(impl_->endpoint.wasapi)) return -1;
+  std::copy_n(impl_->bound_endpoint_id.c_str(), impl_->bound_endpoint_id.size() + 1,
+              impl_->endpoint.wasapi);
+  config.capture.pDeviceID = &impl_->endpoint;
   ma_backend backends[] = {ma_backend_wasapi};
   const ma_result result =
       ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
@@ -126,6 +171,7 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
 int SpeakerCapturerWasapi::Start() {
   if (!impl_->initialized) return -1;
   if (IsRunning()) return 0;
+  impl_->StartClock();
   const ma_result result = ma_device_start(&impl_->device);
   if (result != MA_SUCCESS) {
     LOG_ERROR("Failed to start WASAPI loopback device: {}",
@@ -137,7 +183,8 @@ int SpeakerCapturerWasapi::Start() {
 }
 
 int SpeakerCapturerWasapi::Stop() {
-  if (!impl_->initialized || !IsRunning()) return 0;
+  impl_->StopClock();
+  if (!impl_->initialized || !ma_device_is_started(&impl_->device)) return 0;
   const ma_result result = ma_device_stop(&impl_->device);
   if (result != MA_SUCCESS) {
     LOG_WARN("Failed to stop WASAPI loopback device: {}",
@@ -148,6 +195,7 @@ int SpeakerCapturerWasapi::Stop() {
 }
 
 int SpeakerCapturerWasapi::Destroy() {
+  impl_->StopClock();
   if (impl_->initialized) {
     // ma_device_uninit also stops and drains the device callback thread.
     ma_device_uninit(&impl_->device);

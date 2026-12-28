@@ -39,6 +39,7 @@
 #include "config_center.h"
 #include "core_video_bridge.h"
 #include "features/input/keyboard_platform_support.h"
+#include "features/input/gamepad_sender.h"
 #include "display_sources_snapshot.h"
 #include "features/file_transfer/shell_drag_controller.h"
 #include "features/settings/bitrate_cap_preset.h"
@@ -57,6 +58,7 @@
 #include "privacy_report_snapshot.h"
 #ifdef __APPLE__
 #include "platform/macos/virtual_display/mac_headless_display_options.h"
+#include "display_invite.h"
 #endif
 #include "rd_log.h"
 #include "local_preferences_patch.h"
@@ -293,7 +295,8 @@ nlohmann::json ParseSessionToolCommand(const std::string& request) {
   if (!command.is_object() || !command.contains("op") || !command["op"].is_string()) return {};
   // Annotation points and JSON escapes in a text commit can exceed 4 KiB.
   const auto& op = command["op"];
-  if (request.size() > 4096 && op != "send_annotation" && op != "session_text") return {};
+  if (request.size() > 4096 && op != "send_annotation" && op != "session_text" &&
+      !((op == "agent_automation" || op == "agent_files") && request.size() <= 16384)) return {};
   return command;
 }
 
@@ -333,7 +336,8 @@ std::string AgentSessionTool(const nlohmann::json& command, auto& session) {
     action.text = text->get_ref<const std::string&>();
     message = action.to_json();
     if (message.empty()) return fail("invalid_request");
-  } else if (command["op"] != "check_agent_access") {
+  } else if (command["op"] != "check_agent_access" && command["op"] != "agent_automation" &&
+             command["op"] != "agent_result" && command["op"] != "agent_files") {
     return fail("invalid_request");
   }
 
@@ -373,6 +377,44 @@ std::string AgentSessionTool(const nlohmann::json& command, auto& session) {
   const bool mouse = control && session.enable_mouse_control_ && !session.mouse_label_.empty();
   // A transport callback can retire the binding without replacing the map entry.
   if (expected != session.media_binding_.load()) return fail("session_replaced");
+  if (command["op"] == "agent_automation" || command["op"] == "agent_result") {
+    if (!keyboard || session.control_data_label_.empty()) return fail("session_not_allowed");
+    if (command["op"] == "agent_result") {
+      const auto id = command.find("request_id");
+      if (id == command.end() || !id->is_number_unsigned() || *id <= UINT32_MAX)
+        return fail("invalid_request");
+      std::lock_guard lock(session.automation_results_mutex_);
+      if (*id != session.agent_automation_id_ || expected != session.agent_automation_binding_)
+        return fail("session_replaced");
+      if (session.agent_automation_result_.empty()) return R"({"ok":true,"pending":true})";
+      session.agent_automation_id_ = 0;
+      return std::exchange(session.agent_automation_result_, std::string{});
+    }
+    auto args = command.value("arguments", Json{});
+    if (!args.is_object()) return fail("invalid_request");
+    const auto action = args.value("operation", Json{});
+    if (action == "list_installed_apps") {
+      args["include_icons"] = false;
+    } else if (action != "tree" && action != "windows" && action != "activate" &&
+               action != "focus" && action != "press" && action != "set_value" && action != "launch") {
+      return fail("unsupported");
+    }
+    static std::atomic<uint64_t> next_id{UINT32_MAX};
+    const auto id = ++next_id;
+    const auto wire = Json{{"type", "automation"}, {"method", "desktop"}, {"version", 1},
+        {"id", id}, {"arguments", std::move(args)}}.dump();
+    {
+      std::lock_guard lock(session.automation_results_mutex_);
+      session.agent_automation_id_ = id;
+      session.agent_automation_binding_ = expected;
+      session.agent_automation_result_.clear();
+    }
+    if (MiniRtcSendReliableDataFrame(session.peer_, wire.data(), wire.size(),
+                                     session.control_data_label_.c_str()) != 0)
+      return fail("send_failed");
+    return Json{{"ok", true}, {"request_id", id}}.dump();
+  }
+  if (command["op"] == "agent_files" && !keyboard) return fail("session_not_allowed");
   if (!send_text)
     return Json{{"ok", true}, {"control", control}, {"keyboard", keyboard}, {"mouse", mouse}}.dump();
   if (!keyboard) return fail("session_not_allowed");
@@ -574,6 +616,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #if defined(_WIN32) || defined(__APPLE__)
     ClearShellViewports();
 #endif
+    StopGamepads();
     RetireInputTarget();
     started_ = false;
     BeginShutdown();
@@ -594,6 +637,13 @@ class FarlinkCoreEngine : public GuiRuntime {
       SDL_Quit();
       sdl_inited_ = false;
     }
+  }
+
+  bool PumpMicrophone() {
+    if (!started_ || unattended_host_) return false;
+    PollSessionMicrophone();
+    std::lock_guard lock(microphone_mutex_);
+    return !microphone_capture_.session.expired();
   }
 
   void Tick(bool lan_visible) {
@@ -627,6 +677,9 @@ class FarlinkCoreEngine : public GuiRuntime {
       BumpVersion();
     }
     PollSessionMicrophone();
+    SyncGamepads();
+    if (devices_.IsHostScreenLocked() || !IncomingAssistanceAllowed() || remote_input_.InputPaused())
+      gamepad_host_.Release();
     PollHostMuteStatus();
     HandleRecentConnections();
     HandleConnectionStatusChange();
@@ -1343,16 +1396,41 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto command = ParseSessionToolCommand(request);
     if (!command.is_object()) return reply(false, "invalid_request");
     const auto& op = command["op"].get_ref<const std::string&>();
+    // Local cleanup is allowed after a lock or loss of focus. It cannot send
+    // new work, consume other viewers' results or return any remote content.
+    if (op == "agent_discard") {
+      const auto id = command.value("request_id", Json{});
+      const auto binding = command.value("media_binding", Json{});
+      if (!id.is_number_unsigned() || id == 0 || !binding.is_number_unsigned() || binding == 0)
+        return reply(false, "invalid_request");
+      const auto session = FindRemoteSession(remote_id);
+      if (!session) return reply(true);
+      if (id > UINT32_MAX) {
+        std::lock_guard lock(session->automation_results_mutex_);
+        if (id == session->agent_automation_id_ && binding == session->agent_automation_binding_) {
+          session->agent_automation_id_ = 0;
+          session->agent_automation_result_.clear();
+        }
+      } else if (id == session->agent_browser_request_ && binding == session->agent_browser_binding_) {
+        transfers_.browser().CancelList(remote_id, std::exchange(session->agent_browser_request_, 0));
+      }
+      return reply(true);
+    }
     if (LocalClientLocked() && op != "disconnect_incoming" &&
         !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
       return reply(false, "app_locked");
-    if (op == "check_agent_access" || op == "session_text") {
+    if (op == "check_agent_access" || op == "session_text" || op == "agent_automation" ||
+        op == "agent_result" || op == "agent_files") {
       if (!started_ || stopping_ || unattended_host_ || remote_id.empty() ||
           dismissed_sessions_.contains(remote_id)) return reply(false, "session_not_allowed");
       std::shared_lock lock(remote_sessions_mutex_);
       const auto it = remote_sessions_.find(remote_id);
       if (it == remote_sessions_.end() || !it->second) return reply(false, "session_not_connected");
-      return AgentSessionTool(command, *it->second);
+      auto session = it->second;
+      auto result = AgentSessionTool(command, *session);
+      if (op != "agent_files" || !Json::parse(result).value("ok", false)) return result;
+      lock.unlock();
+      return AgentFiles(remote_id, session, command);
     }
     if (op == "connect_data") {
       // Set intent before creating the peer, including deferred reconnects.
@@ -1595,6 +1673,11 @@ class FarlinkCoreEngine : public GuiRuntime {
       const bool on = enabled->get<bool>();
       if (on && !InteractiveSessionReady(session)) return reply(false, "session_not_allowed");
       if (op == "viewport_focus") {
+        if (on && gamepad_view_.lock() != session) {
+          StopGamepads();
+          gamepad_view_ = session;
+        }
+        if (!on && gamepad_view_.lock() == session) StopGamepads();
         if (!on && foreground_input_target_.lock() == session) RetireInputTarget();
         if (on) {
           // A stream keeps this claim while a local application has focus
@@ -2425,7 +2508,7 @@ class FarlinkCoreEngine : public GuiRuntime {
             {"status", status}});
       }
       if (authorized) {
-        for (auto& event : transfers_.browser().TakeEvents(remote_id))
+        for (auto& event : transfers_.browser().TakeEvents(remote_id, session->agent_browser_request_))
           result["events"].push_back({{"id", event.id}, {"result", std::move(event.result)}});
       }
       return result.dump(-1, ' ', false, Json::error_handler_t::replace);
@@ -2684,11 +2767,119 @@ class FarlinkCoreEngine : public GuiRuntime {
     return 0;
   }
 
+#ifdef __APPLE__
+  int InviteDisplay(const std::string& target) {
+    using namespace mobile_controller;
+    if (!started_ || !peer_ || !signal_connected_ || !display_invite::ValidId(target) ||
+        target == client_id_ || !display_invite::ValidId(client_id_)) return -1;
+    if (!IncomingAssistanceAllowed() || !AllowAccountTrust()) return -4;
+    if (!mac_screen_recording_permission_granted_) return -5;
+    if (devices_.SessionVirtualSupported() &&
+        session_virtual_leases_.size() >= devices_.SessionVirtualLimit()) return -6;
+    const auto now = std::chrono::steady_clock::now();
+    nlohmann::json invite;
+    std::string nonce;
+    try {
+      const auto presence = device_presence_cache_.GetOnline(target);
+      std::lock_guard lock(account_state_mutex_);
+      if (!account_session_ || !account_session_->IsSignedIn() ||
+          account_session_->bound_device_id != client_id_ || !AllowAccountTrust() ||
+          !HasAccountBinding(*account_session_, trusted_devices_->PublicKey())) return -4;
+      const auto& devices = account_session_->devices;
+      const auto it = std::find_if(devices.begin(), devices.end(), [&](const auto& d) {
+        return d.device_id == target && (d.platform == "ios" || d.platform == "android");
+      });
+      if (it == devices.end() || !presence.value_or(it->online)) return -1;
+      if (!it->auto_trust_enabled || !trusted_devices_->Contains(it->public_key, true)) return -4;
+      if (const auto old = display_invitations_.find(target); old != display_invitations_.end() &&
+          old->second.generation == account_session_generation_ && now < old->second.deadline) return -7;
+      nonce = TrustedDevices::Nonce();
+      invite = {{"type", "display_invite"}, {"from", std::string(client_id_)}, {"to", target},
+                {"from_key", trusted_devices_->PublicKey()}, {"to_key", it->public_key},
+                {"time", DisplayInviteNow()}, {"nonce", nonce}};
+      invite["signature"] = trusted_devices_->Sign(DisplayInviteTranscript(invite));
+      display_invitations_[target] = {nonce, account_session_generation_, now + std::chrono::seconds(45), {}};
+    } catch (...) { return -1; }
+    if (GetServerCapabilities().display_invite_v1) {
+      const auto raw = invite.dump();
+      if (PeerSendSignalMessage(peer_, raw.data(), raw.size()) != 0) {
+        std::lock_guard lock(account_state_mutex_);
+        display_invitations_.erase(target);
+        return -1;
+      }
+    } else {
+      // Compatibility with self-hosted versions predating addressed invites.
+      QueueDeviceAction([this, target, nonce, invite = std::move(invite)] {
+        const bool ok = AccountRuntime(*this).PostDisplayInvite(invite);
+        std::lock_guard lock(account_state_mutex_);
+        const auto it = display_invitations_.find(target);
+        if (it != display_invitations_.end() && it->second.nonce == nonce)
+          it->second.status = ok ? "sent" : "unavailable";
+        return nlohmann::json{{"op", "display_delivery"}, {"ok", ok}};
+      });
+    }
+    BumpVersion();
+    return 0;
+  }
+
+  // A successful signal write is not a connected screen. Match the actual
+  // bound display lease to the admitted, verified mobile device instead.
+  void AppendDisplayState(nlohmann::json& root) {
+    std::map<std::string, TrustedDevices::Device> owners;
+    for (const auto& lease : session_virtual_leases_) {
+      if (lease.releasing || lease.detached || lease.pending || lease.key.empty() ||
+          !SessionVirtualControllerActive(lease.owner)) continue;
+      if (const auto verified = VerifiedController(lease.owner.remote_id))
+        owners.emplace(lease.owner.remote_id, *verified);
+    }
+    std::lock_guard lock(account_state_mutex_);
+    if (!account_session_ || !account_session_->IsSignedIn()) {
+      display_invitations_.clear();
+      return;
+    }
+    const auto& devices = account_session_->devices;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& row : root["incoming_sessions"]) {
+      const auto owner = owners.find(row.at("remote_id").get_ref<const std::string&>());
+      if (owner == owners.end()) continue;
+      for (const auto& d : devices) {
+        if (d.public_key != owner->second.public_key || d.public_key.empty() ||
+            (d.platform != "android" && d.platform != "ios")) continue;
+        row["display_device_id"] = d.device_id;
+        const auto pending = display_invitations_.find(d.device_id);
+        if (pending != display_invitations_.end() && pending->second.generation == account_session_generation_) {
+          device_action_results_.push_back({{"op", "wireless_display"}, {"device_id", d.device_id}, {"ok", true}});
+          display_invitations_.erase(pending);
+        }
+        break;
+      }
+    }
+    std::erase_if(display_invitations_, [&](const auto& item) {
+      const auto& request = item.second;
+      if (request.generation != account_session_generation_) return true;
+      if ((request.status.empty() || request.status == "sent") && now < request.deadline) return false;
+      device_action_results_.push_back({{"op", "wireless_display"}, {"device_id", item.first}, {"ok", false},
+          {"error", now >= request.deadline ? "timeout" : request.status}});
+      return true;
+    });
+    for (auto& d : root["account"]["devices"]) {
+      if (display_invitations_.contains(d.at("device_id").get_ref<const std::string&>()))
+        d["display_invite_pending"] = true;
+    }
+  }
+#endif
+
   int UpdateSettingsJson(const std::string& patch_str) {
     if (LocalClientLocked()) return -3;
     if (!config_center_) return -1;
     auto j = nlohmann::json::parse(patch_str, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return -2;
+#ifdef __APPLE__
+    if (const auto field = j.find("wireless_display"); field != j.end()) {
+      if (j.size() != 1 || !field->is_string()) return -2;
+      return InviteDisplay(field->get<std::string>());
+    }
+#endif
     if (const auto setting = j.find("allow_microphone_playback"); setting != j.end()) {
       if (j.size() != 1 || !setting->is_boolean()) return -2;
       if (!started_ || unattended_host_ || managed_host_frontend_) return -1;
@@ -3161,10 +3352,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     acct["groups"] = std::move(acct_groups);
     root["account"] = std::move(acct);
-    {
-      std::lock_guard lock(account_state_mutex_);
-      if (!device_action_results_.empty()) root["device_action_results"].swap(device_action_results_);
-    }
 
     // Trusted devices
     nlohmann::json trusted_arr = nlohmann::json::array();
@@ -3252,9 +3439,33 @@ class FarlinkCoreEngine : public GuiRuntime {
     root["devices"] = std::move(devices_arr);
 
     AppendIncomingSessions(root, false);
+#ifdef __APPLE__
+    AppendDisplayState(root);
+#endif
+    {
+      std::lock_guard lock(account_state_mutex_);
+      if (!device_action_results_.empty()) root["device_action_results"].swap(device_action_results_);
+    }
     auto& incoming = root["incoming_sessions"];
     const bool host_file_available = CanSetHostFileTransfer();
     for (auto& row : incoming) {
+      // LAN IDs are transient. Associate the account's label with the
+      // verified controller, never with its self-reported host name.
+      const auto& id = row["remote_id"].get_ref<const std::string&>();
+      if (const auto peer = VerifiedController(id); peer && !peer->public_key.empty()) {
+        for (const auto& device : root["account"]["devices"]) {
+          if (device["public_key"] != peer->public_key) continue;
+          row["account_device_id"] = device["device_id"];
+          row["platform"] = device["platform"];
+          if (!device["alias"].get_ref<const std::string&>().empty())
+            row["display_name"] = device["alias"];
+          // Keep the live controller's name when no remark was set. Older
+          // account profiles can still contain the generic Android label.
+          else if (row["display_name"] == id && device["name"] != device["device_id"])
+            row["display_name"] = device["name"];
+          break;
+        }
+      }
       row["can_send_files"] = host_file_available &&
           HostFileTransferTicket(row["remote_id"].get_ref<const std::string&>()) ==
               row["ticket"].get<uint64_t>();
@@ -3497,6 +3708,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void RetireLocalClientSessions() {
     SetIncomingConfirmationUi(false);
+    StopGamepads();
     RetireInputTarget();
     if (const auto viewer = clipboard_focus_.lock()) SetClipboardFocus(viewer, false);
 #if defined(_WIN32) || defined(__APPLE__)
@@ -3552,7 +3764,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"display_name", name != connection_host_names_.end() && !name->second.empty() ? name->second : id},
           {"started_at_ms", std::chrono::duration_cast<std::chrono::milliseconds>(entry.started.time_since_epoch()).count()},
           {"elapsed_seconds", std::chrono::duration_cast<std::chrono::seconds>(now - entry.connected).count()},
-          {"data_only", data_only},
+          {"data_only", data_only}, {"watch_only", entry.watch_only},
           {"can_disconnect", id.starts_with("lan/") || entry.transport != 0}});
       if (id.starts_with("lan/")) row["connection_detail"] = "LAN";
       if (!locked) {
@@ -3589,6 +3801,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   const char* MicrophoneBlock(const RemoteSession& session) {
     if (!MediaSessionConnected(session)) return "session_not_connected";
     if (session.watch_only_ || session.view_only_locked_) return "session_not_allowed";
+    if (session.voice_route_ == 2) return "host_virtual_microphone_missing";
+    if (session.voice_route_ == 3) return "host_voice_service";
     if (!session.supports_microphone_playback_) return "host_playback_unavailable";
     if (!session.host_microphone_allowed_) return "host_microphone_disabled";
     if (!session.net_traffic_stats_.AudioDataSrtpActive()) return "encryption_required";
@@ -3761,6 +3975,13 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
     }
     if (const auto* code = RelayBlock(session)) media["turn_unavailable"] = code;
+    if (session.gamepad_ticket_) {
+      media["gamepad"] = gamepad_view_.lock().get() == &session && gamepad_sender_.Connected()
+          ? "connected" : "available";
+    } else if (session.remote_platform_atomic_.load() == HostPlatform::Windows) {
+      media["gamepad"] = "windows_unavailable";
+    }
+    media["virtual_microphone"] = session.voice_route_ == 1;
     if (const auto* code = MicrophoneBlock(session)) media["microphone_unavailable"] = code;
     media["microphone_pending"] = connected && session.microphone_pending_;
     media["microphone_active"] = connected && session.microphone_active_;
@@ -4239,6 +4460,33 @@ class FarlinkCoreEngine : public GuiRuntime {
     return target;
   }
 
+  void StopGamepads() {
+    gamepad_sender_.Stop();
+    gamepad_view_.reset();
+  }
+
+  void SyncGamepads() {
+    auto session = gamepad_view_.lock();
+    if (!session || !InteractiveSessionReady(session) || session->media_paused_for_file_only_ ||
+        FindRemoteSession(session->remote_id_) != session) {
+      StopGamepads();
+      return;
+    }
+    const uint64_t ticket = session->gamepad_ticket_.load();
+    gamepad_sender_.Start(ticket, [this, session, ticket](const pad::Packet& bytes) {
+      // Never stall focus changes waiting for a peer being torn down.
+      std::shared_lock lock(remote_sessions_mutex_, std::try_to_lock);
+      if (!lock.owns_lock() || session->gamepad_ticket_ != ticket || session->closing_ ||
+          session->connection_status_ != MiniRtcConnectionConnected || !session->peer_ ||
+          session->media_paused_for_file_only_ || session->watch_only_ || session->view_only_locked_ ||
+          !session->peer_events_ || !session->peer_events_->IsActive() ||
+          !session->peer_events_->DataAllowed()) return false;
+      const auto target = session->peer_events_->WireId(session->remote_id_);
+      return PeerSendReliableDataFrameToPeer(session->peer_, bytes.data(), bytes.size(),
+          session->control_data_label_.c_str(), target.data(), target.size()) == 0;
+    });
+  }
+
   bool CurrentInputTargetReady() {
     const auto target = foreground_input_target_.lock();
     return InteractiveSessionReady(target) && !target->media_paused_for_file_only_ && FindRemoteSession(controlled_remote_id_) == target;
@@ -4266,6 +4514,74 @@ class FarlinkCoreEngine : public GuiRuntime {
         !session->watch_only_ && !session->view_only_locked_ &&
         session->peer_ && session->peer_events_ && session->peer_events_->IsActive() &&
         session->peer_events_->DataAllowed();
+  }
+
+  std::string AgentFiles(const std::string& id, const std::shared_ptr<RemoteSession>& session,
+                         const nlohmann::json& command) {
+    using Json = nlohmann::json;
+    const auto fail = [](const char* error) { return Json{{"ok", false}, {"error", error}}.dump(); };
+    auto& request = session->agent_browser_request_;
+    auto& browser = transfers_.browser();
+    const auto action = command.value("action", Json{});
+    if (FindRemoteSession(id) != session || command["media_binding"] != session->media_binding_.load())
+      return fail("session_replaced");
+    // Opening a browser grants reciprocal access. Only the normal file
+    // window may do that after the user reviews the existing consent flow.
+    if (!FileTransferGranted(id, session)) return fail("consent_required");
+    if (!transfers_.BrowserSupported(id)) return fail("browser_unsupported");
+    if (action == "check") return R"({"ok":true})";
+    if (action == "result") {
+      if (!request || command.value("request_id", Json{}) != request ||
+          command["media_binding"] != session->agent_browser_binding_) return fail("stale_request");
+      auto result = browser.TakeResult(id, request);
+      if (result.is_null()) return R"({"ok":true,"pending":true})";
+      request = 0;
+      if (!result.is_object() || result.value("ok", Json{}) != true) return fail("browser_failed");
+      if (!result.contains("entries")) return R"({"ok":true,"created":true})";
+      const auto offset = command.value("offset", Json{}), limit = command.value("limit", Json{});
+      if (!offset.is_number_unsigned() || !limit.is_number_unsigned() || limit < 1 || limit > 100 ||
+          offset > 1000000 || !result["entries"].is_array()) return fail("invalid_request");
+      auto& rows = result["entries"];
+      Json page{{"ok", true}, {"path", result.value("path", Json{})}, {"parent", result.value("parent", Json{})},
+                {"total", rows.size()}, {"entries", Json::array()}};
+      size_t index = offset.get<size_t>();
+      while (index < rows.size() && page["entries"].size() < limit.get<size_t>())
+        page["entries"].push_back(std::move(rows[index++]));
+      if (index < rows.size()) page["next_offset"] = index;
+      return page.dump(-1, ' ', false, Json::error_handler_t::replace);
+    }
+    if (action == "transfers") {
+      Json tasks = Json::array();
+      using Status = FileTransferState::FileTransferStatus;
+      for (const auto& info : transfers_.BrowserTransfers(id)) {
+        if (tasks.size() >= 100) break;
+        tasks.push_back({{"id", info.file_id}, {"name", info.file_name}, {"size", info.file_size},
+            {"direction", info.receiving ? "download" : "upload"}, {"transferred", info.sent_bytes},
+            {"status", info.status == Status::Completed ? "completed" :
+                       info.status == Status::Cancelled ? "cancelled" :
+                       info.status == Status::Failed ? "failed" : info.paused ? "paused" :
+                       info.status == Status::Queued ? "queued" :
+                       info.status == Status::Cancelling ? "cancelling" : "active"}});
+      }
+      return Json{{"ok", true}, {"tasks", std::move(tasks)}}.dump(-1, ' ', false, Json::error_handler_t::replace);
+    }
+    Json op{{"op", action}, {"local", false}, {"path", command.value("path", Json{})}};
+    if (action == "mkdir") op["name"] = command.value("name", Json{});
+    if (action == "upload" || action == "download") {
+      op = {{"op", "copy"}, {"download", action == "download"},
+            {"paths", Json::array({command.value("path", Json{})})},
+            {"destination", command.value("destination", Json{})}};
+      return FileTransferCommand(id, op.dump());
+    }
+    if (action != "list" && action != "mkdir") return fail("unsupported");
+    if (request) browser.CancelList(id, std::exchange(request, 0));
+    const auto answer = FileTransferCommand(id, op.dump());
+    const auto parsed = Json::parse(answer);
+    if (parsed.value("ok", false)) {
+      request = parsed.at("id").get<uint32_t>();
+      session->agent_browser_binding_ = command.at("media_binding").get<uint64_t>();
+    }
+    return answer;
   }
 
   bool FileTransferGranted(const std::string& remote_id,
@@ -4756,6 +5072,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   bool sdl_inited_ = false;
   bool proxy_rebuild_deferred_ = false;
   core_detail::LocalPreferencesRuntime local_preferences_{app_version_};
+  std::weak_ptr<RemoteSession> gamepad_view_;
+  pad::Sender gamepad_sender_;
   std::weak_ptr<RemoteSession> foreground_input_target_;
   // The Flutter viewport knows whether it is actually locked, including
   // temporary Alt releases. Keep the old cursor heuristic for older viewers.
@@ -4829,6 +5147,10 @@ int32_t farlink_core_start(FarlinkCore* core) {
 
 void farlink_core_tick(FarlinkCore* core, int32_t lan_visible) {
   if (core && core->engine) core->engine->Tick(lan_visible != 0);
+}
+
+int32_t farlink_core_pump_microphone(FarlinkCore* core) {
+  return core && core->engine && core->engine->PumpMicrophone();
 }
 
 void farlink_core_destroy(FarlinkCore* core) {

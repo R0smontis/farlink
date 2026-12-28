@@ -10,6 +10,9 @@ import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.Image;
 import android.media.ImageReader;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.Build;
@@ -19,16 +22,16 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
+import android.view.Surface;
+import java.io.IOException;
 import android.view.WindowManager;
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** All Android capture objects, including their callbacks, belong to the worker looper. */
-final class HostProjectionCapture implements DisplayManager.DisplayListener {
+final class HostProjectionCapture implements DisplayManager.DisplayListener, HostSurfaceEncoder.Sink {
     private static final String TAG = "HostProjection";
-    private static final int MAX_EDGE = 1920;
-    private static final int FRAME_MS = 1000 / 30;
 
     private final Context context;
     private final Handler worker;
@@ -45,11 +48,25 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
     private MediaProjection projection;
     private VirtualDisplay mirror;
     private ImageReader reader;
+    private volatile HostEnhancement enhancement;
+    private HostSurfaceEncoder encoder;
+    private long generation;
+    private boolean compatibility, needsSync;
+    private int maximumFps = 60;
+    private float panelHz;
+    private final java.util.Set<Integer> cappedMirrorRates = new java.util.HashSet<>();
+    private final java.util.Map<String, MediaCodecInfo.VideoCapabilities> surfaces =
+            new java.util.LinkedHashMap<>();
+    private final java.util.Map<String, MediaCodecInfo.VideoCapabilities> software =
+            new java.util.LinkedHashMap<>();
     private int contentWidth, contentHeight;
     private int screenWidth, screenHeight, density, rotation;
     private boolean verified;
     private boolean framePending;
-    private long nextFrame;
+    private long nextFrameUs;
+    private int quality = 2, requestedFps = 60, frameRate = 30;
+    private boolean profileChanged;
+    private final java.util.List<MediaCodecInfo.VideoCapabilities> encoders = new java.util.ArrayList<>();
 
     HostProjectionCapture(Context context, Handler worker, long ticket,
             HostProjectionService.Listener listener, BooleanSupplier stopping, Consumer<String> stop) {
@@ -78,14 +95,31 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
         }
     };
 
+    IHostMirror input() { return enhancement == null ? null : enhancement.input(); }
+
     void open(Intent grant) {
         if (stopping.getAsBoolean()) return;
         try {
             display = displays.getDisplay(Display.DEFAULT_DISPLAY);
             if (!unlocked()) return;
+            findEncoders();
             if (Build.VERSION.SDK_INT >= 30) {
                 window = context.createDisplayContext(display)
                         .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION, null);
+            }
+            if (grant == null) {
+                enhancement = new HostEnhancement(context, worker, () -> {
+                    if (stopping.getAsBoolean()) return;
+                    try {
+                        selectRefreshRate();
+                        displays.registerDisplayListener(this, worker);
+                        configure();
+                    } catch (RuntimeException unavailable) {
+                        stop.accept("enhancement_unavailable");
+                    }
+                }, () -> stop.accept("enhancement_unavailable"));
+                enhancement.bind();
+                return;
             }
             projection = context.getSystemService(MediaProjectionManager.class)
                     .getMediaProjection(Activity.RESULT_OK, grant);
@@ -100,6 +134,14 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
             Log.w(TAG, "Cannot acquire projection", failure);
             stop.accept("projection_failed");
         }
+    }
+
+    private void selectRefreshRate() {
+        for (Display.Mode mode : display.getSupportedModes()) {
+            panelHz = Math.max(panelHz, mode.getRefreshRate());
+        }
+        maximumFps = panelHz >= 119 ? 120 : panelHz >= 89 ? 90 : 60;
+        requestedFps = maximumFps;
     }
 
     private boolean unlocked() {
@@ -130,7 +172,8 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
 
     @SuppressWarnings("deprecation")
     void configure() {
-        if (stopping.getAsBoolean()) return;
+        if (stopping.getAsBoolean() || (projection == null &&
+                (enhancement == null || !enhancement.ready()))) return;
         try {
             if (!unlocked()) return;
             int w, h, dpi;
@@ -153,61 +196,221 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
             }
             int turn = display.getRotation();
             boolean changed = w != screenWidth || h != screenHeight || dpi != density || turn != rotation;
-            boolean matches = Build.VERSION.SDK_INT < 34 || (contentWidth == w && contentHeight == h);
+            boolean matches = enhancement != null || Build.VERSION.SDK_INT < 34 || (contentWidth == w && contentHeight == h);
             if (!matches && (verified || mirror == null)) {
                 worker.postDelayed(checkBounds, mirror == null ? 5000 : 1000);
             }
             boolean resume = matches && !verified;
             verified = matches;
             if (matches) worker.removeCallbacks(checkBounds);
-            if (changed || mirror == null) {
-                replaceSurface(w, h, dpi);
+            if (changed || (encoder == null && reader == null) || profileChanged) {
+                // Some displays report a lower rate at attachment. Negotiate
+                // down before acknowledging, never announce an uncreated mode.
+                do {
+                    configureEncoder(w, h, dpi, turn);
+                } while (frameRate > maximumFps);
+                nextFrameUs = 0;
+                profileChanged = false;
                 screenWidth = w;
                 screenHeight = h;
                 density = dpi;
                 rotation = turn;
             }
-            // A static screen may have queued its only frame before verification.
-            if (resume) scheduleFrame(reader);
+            if (resume && reader != null) scheduleFrame(reader);
+            if (resume && encoder != null && needsSync) encoder.requestSync();
         } catch (RuntimeException failure) {
             Log.w(TAG, "Cannot configure projection", failure);
-            stop.accept("display_failed");
+            stop.accept(enhancement != null ? "enhancement_unavailable" : "display_failed");
         }
     }
 
-    static int scaledEdge(int edge, int longest) {
-        double scale = Math.min(1.0, (double) MAX_EDGE / longest);
-        return Math.max(2, (int) Math.round(edge * scale / 2) * 2);
+    private void configureEncoder(int w, int h, int dpi, int turn) {
+        int target = Math.min(maximumFps, requestedFps);
+        HostCapturePlan plan = compatibility ? null :
+                HostCapturePlan.surface(w, h, quality, target, this::supportsSurface);
+        // Emulators and software-only devices can also use Surface
+        // input, but keep their previous 1080p/30 compatibility budget.
+        boolean useSoftware = !compatibility && plan == null && !software.isEmpty();
+        if (useSoftware) plan = HostCapturePlan.compatibility(w, h, quality);
+        if (plan == null || !useSurface(plan, dpi, turn, useSoftware)) {
+            plan = HostCapturePlan.select(w, h, quality, target, this::canEncode);
+            if (reader == null || plan.width != reader.getWidth() || plan.height != reader.getHeight()
+                    || dpi != density || turn != rotation || frameRate != plan.fps) {
+                useReader(plan, dpi);
+            }
+        }
+        frameRate = plan.fps;
     }
 
-    private void replaceSurface(int w, int h, int dpi) {
-        int longest = Math.max(w, h);
-        int width = scaledEdge(w, longest);
-        int height = scaledEdge(h, longest);
-        ImageReader next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+    // Check each input format independently. A Surface-only codec cannot
+    // establish the safe resolution for the CPU fallback.
+    private void findEncoders() {
+        try {
+            for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (!codec.isEncoder()) continue;
+                if (Build.VERSION.SDK_INT >= 29 && codec.isAlias()) continue;
+                boolean hardware = Build.VERSION.SDK_INT >= 29
+                        ? codec.isHardwareAccelerated() && !codec.isSoftwareOnly()
+                        : !codec.getName().startsWith("OMX.google.") && !codec.getName().startsWith("c2.android.");
+                try {
+                    MediaCodecInfo.CodecCapabilities caps = codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                    boolean baseline = false, yuv = false, surface = false;
+                    for (MediaCodecInfo.CodecProfileLevel p : caps.profileLevels)
+                        baseline |= p.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline;
+                    for (int color : caps.colorFormats) {
+                        surface |= color == MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface;
+                        yuv |= color == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar ||
+                               color == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
+                    }
+                    if (baseline && surface && caps.getVideoCapabilities() != null)
+                        (hardware ? surfaces : software).put(codec.getName(), caps.getVideoCapabilities());
+                    if (hardware && baseline && yuv && caps.getVideoCapabilities() != null)
+                        encoders.add(caps.getVideoCapabilities());
+                } catch (RuntimeException unsupported) { /* Other MIME type or unavailable codec. */ }
+            }
+        } catch (RuntimeException unavailable) {
+            Log.w(TAG, "Cannot query AVC capabilities, using compatibility capture", unavailable);
+        }
+    }
+
+    private boolean supportsSurface(int w, int h, int fps) {
+        for (MediaCodecInfo.VideoCapabilities caps : surfaces.values()) {
+            try {
+                if (caps.areSizeAndRateSupported(w, h, fps)) return true;
+            } catch (RuntimeException ignored) { }
+        }
+        return false;
+    }
+
+    private boolean canEncode(int width, int height, int fps) {
+        for (MediaCodecInfo.VideoCapabilities codec : encoders) {
+            try {
+                if (codec.areSizeAndRateSupported(width, height, fps)) return true;
+            } catch (RuntimeException unsupported) { /* Try another codec. */ }
+        }
+        return false;
+    }
+
+    void settings(int nextQuality, int fps, long requestId) {
+        if (stopping.getAsBoolean() || (encoder == null && reader == null)) return;
+        if (nextQuality != quality || requestedFps != fps) {
+            quality = nextQuality;
+            requestedFps = fps;
+            profileChanged = true;
+            configure();
+        }
+        if (!stopping.getAsBoolean()) listener.onConfigured(ticket, requestId, frameRate);
+    }
+
+    private void attach(Surface surface, HostCapturePlan plan, int dpi) {
+        if (enhancement != null) {
+            float hz = enhancement.attach(surface, plan.width, plan.height, dpi, plan.fps);
+            if (hz > 0 && hz + 1 < plan.fps) {
+                maximumFps = hz >= 89 ? 90 : hz >= 59 ? 60 : 30;
+            }
+        } else if (mirror == null) {
+            mirror = projection.createVirtualDisplay("Farlink", plan.width, plan.height, dpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface,
+                    new VirtualDisplay.Callback() {
+                        @Override public void onStopped() { stop.accept("display_stopped"); }
+                    }, worker);
+            if (mirror == null) throw new IllegalStateException("Missing virtual display");
+        } else {
+            // One MediaProjection token can create exactly one virtual display.
+            mirror.resize(plan.width, plan.height, dpi);
+            mirror.setSurface(surface);
+        }
+    }
+
+    private boolean useSurface(HostCapturePlan plan, int dpi, int turn, boolean useSoftware) {
+        boolean mirrorPaced = enhancement != null
+                && !cappedMirrorRates.contains(plan.fps)
+                && plan.mirrorPaces(panelHz, display.getMode().getRefreshRate());
+        if (encoder != null && plan.width == encoder.plan.width && plan.height == encoder.plan.height
+                && plan.fps == encoder.plan.fps && dpi == density && turn == rotation
+                && (!encoder.mirrorPaced || mirrorPaced)) return true;
+        // A device may support just one 4K encoder at a time.
+        closeSurface();
+        for (var codec : (useSoftware ? software : surfaces).entrySet()) {
+            HostSurfaceEncoder next;
+            try {
+                if (!codec.getValue().areSizeAndRateSupported(plan.width, plan.height, plan.fps)) continue;
+                next = HostSurfaceEncoder.open(worker, plan, codec.getKey(), ++generation,
+                        mirrorPaced, this);
+            } catch (IOException | RuntimeException unavailable) {
+                Log.w(TAG, "Surface encoder unavailable: " + codec.getKey(), unavailable);
+                continue;
+            }
+            try {
+                attach(next.input, plan, dpi);
+            } catch (RuntimeException failure) {
+                next.close();
+                throw failure;
+            }
+            encoder = next;
+            needsSync = true;
+            return true;
+        }
+        compatibility = true;
+        return false;
+    }
+
+    @Override public int output(HostSurfaceEncoder source, ByteBuffer data, long pts, int kind) {
+        if (source != encoder || stopping.getAsBoolean()) return 0;
+        if (kind != HostSurfaceEncoder.CONFIG) {
+            if (!verified || !unlocked() || display.getRotation() != rotation) {
+                needsSync = true;
+                return 0;
+            }
+            if (needsSync && kind != HostSurfaceEncoder.SYNC) {
+                source.requestSync();
+                return 0;
+            }
+            if (source.mirrorPaced && source.mirrorRate.exceeds(source.plan.fps, pts)
+                    && cappedMirrorRates.add(source.plan.fps)) {
+                // Reconfigure only after the borrowed codec buffer is
+                // returned. A new generation starts with its own IDR.
+                worker.post(() -> {
+                    if (encoder == source && !stopping.getAsBoolean()) {
+                        profileChanged = true;
+                        configure();
+                    }
+                });
+            }
+            needsSync = false;
+        }
+        return listener.onEncoded(ticket, data, source.plan, enhancement != null,
+                pts, kind, source.generation);
+    }
+
+    @Override public void failed(HostSurfaceEncoder source) {
+        if (stopping.getAsBoolean() || encoder != source) return;
+        compatibility = true;
+        profileChanged = true;
+        configure();
+    }
+
+    private void useReader(HostCapturePlan plan, int dpi) {
+        closeSurface();
+        ImageReader next = ImageReader.newInstance(plan.width, plan.height, PixelFormat.RGBA_8888, 3);
         try {
             next.setOnImageAvailableListener(this::scheduleFrame, worker);
-            if (mirror == null) {
-                mirror = projection.createVirtualDisplay("Farlink", width, height, dpi,
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, next.getSurface(),
-                        new VirtualDisplay.Callback() {
-                            @Override public void onStopped() { stop.accept("display_stopped"); }
-                        }, worker);
-                if (mirror == null) throw new IllegalStateException("Missing virtual display");
-            } else {
-                // A grant is single-use. Rotation must keep the original virtual display.
-                mirror.setSurface(null);
-                mirror.resize(width, height, dpi);
-                mirror.setSurface(next.getSurface());
-            }
+            attach(next.getSurface(), plan, dpi);
+            reader = next;
         } catch (RuntimeException failure) {
             next.close();
             throw failure;
         }
-        ImageReader old = reader;
-        reader = next;
-        if (old != null) old.close();
-        nextFrame = 0;
+    }
+
+    private void closeSurface() {
+        worker.removeCallbacks(readFrame);
+        framePending = false;
+        if (mirror != null) release(() -> mirror.setSurface(null));
+        if (encoder != null) release(encoder::close);
+        if (reader != null) release(reader::close);
+        reader = null;
+        encoder = null;
     }
 
     private final Runnable readFrame = this::readFrame;
@@ -215,7 +418,7 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
     private void scheduleFrame(ImageReader source) {
         if (source != reader || !verified || framePending || stopping.getAsBoolean()) return;
         framePending = true;
-        worker.postAtTime(readFrame, Math.max(nextFrame, SystemClock.uptimeMillis()));
+        worker.postAtTime(readFrame, Math.max(nextFrameUs / 1000, SystemClock.uptimeMillis()));
     }
 
     private void readFrame() {
@@ -237,7 +440,7 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
                 stop.accept("invalid_rgba");
                 return;
             }
-            nextFrame = SystemClock.uptimeMillis() + FRAME_MS;
+            nextFrameUs = HostCapturePlan.nextDeadlineUs(nextFrameUs, SystemClock.uptimeMillis(), frameRate);
             if (!stopping.getAsBoolean()) {
                 listener.onFrame(ticket, rgba.slice(), width, height, stride);
             }
@@ -257,8 +460,9 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener {
         worker.removeCallbacksAndMessages(null);
         release(() -> displays.unregisterDisplayListener(this));
         if (projection != null) release(() -> projection.unregisterCallback(callback));
+        if (enhancement != null) release(enhancement::close);
+        closeSurface();
         if (mirror != null) release(mirror::release);
-        if (reader != null) release(reader::close);
         if (projection != null) release(projection::stop);
     }
 

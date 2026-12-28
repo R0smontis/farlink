@@ -42,10 +42,130 @@ enum FarlinkTextureMailboxCheck {
 
   static func main() {
     checkBurstAndSingleFrame()
+    checkPacing()
+    checkDrawDeadlines()
+    checkPullStats()
     checkFrameLifetime()
     checkDetach()
     checkRaces()
-    print("PASS: macOS Flutter texture latest-frame mailbox")
+    checkTrackingMode()
+    print("PASS: macOS texture pacing, teardown and nested menu tracking")
+  }
+
+  private static func checkPacing() {
+    let box = FarlinkTextureMailbox<Int>()
+    box.activate(18)
+    precondition(box.publish(1, at: 0) && box.takeQueuedWake() == 18)
+    let first = box.consume(at: 0.001)
+    precondition(first.image == 1 && !first.wake)
+    // The second frame arrives after the wake, but before the draw. A
+    // screenshot is allowed to read it and mustn't drain either slot.
+    precondition(box.publish(2, at: 0.008))
+    precondition(box.takeQueuedWake() == 18)
+    precondition(box.publish(3, at: 0.009))
+    precondition(box.snapshot() == 3)
+    let pair = box.consume(at: 0.010)
+    precondition(pair.image == 2 && !pair.wake)
+    precondition(box.takeQueuedWake() == 18)
+    precondition(box.consume(at: 0.018).image == 3)
+
+    precondition(box.publish(4, at: 0.024))
+    precondition(!box.publish(5, at: 0.025))
+    precondition(box.takeQueuedWake() == 18)
+    let rearmed = box.consume(at: 0.027)
+    precondition(rearmed.image == 4 && rearmed.wake)
+    precondition(box.takeQueuedWake() == 18)
+    let tail = box.consume(at: 0.035)
+    precondition(tail.image == 5 && !tail.wake)
+    precondition(box.consume(at: 0.036).image == 5)
+    precondition(box.takeQueuedWake() == nil)
+    // A pending pair can't cross an SDR to HDR transition or unregister.
+    precondition(box.publish(6, at: 0.040))
+    precondition(!box.publish(7, at: 0.041))
+    box.clearPending()
+    precondition(box.consume(at: 0.042).image == 7)
+    precondition(box.deactivate() == 18)
+    precondition(box.takeQueuedWake() == nil && box.consume().image == nil)
+  }
+
+  private static func checkDrawDeadlines() {
+    let landscape = FarlinkFrameLayout(width: 3200, height: 1440, format: 1)
+    let portrait = FarlinkFrameLayout(width: 1440, height: 3200, format: 1)
+    var frames = FarlinkFramePacer<Int>()
+    func send(_ n: Int, _ ms: Double, _ layout: FarlinkFrameLayout? = nil) {
+      frames.push(n, layout: layout ?? landscape, at: ms / 1000)
+    }
+    func draw(_ n: Int, _ ms: Double) {
+      precondition(frames.pull(at: ms / 1000) == n)
+    }
+    send(1, 0); draw(1, 1)
+    send(2, 8); send(3, 9); send(4, 10); draw(4, 11)
+    send(5, 16); send(6, 17); draw(6, 30)
+    send(7, 39); send(8, 40, portrait); draw(8, 41)
+    send(9, 48, portrait); send(10, 49, .init(width: 1440, height: 3200, format: 2))
+    draw(10, 50)
+    send(11, 200); send(12, 201); draw(12, 202)
+    precondition(!frames.hasPending && frames.pull(at: 0.210) == nil)
+    for fps in [30, 60, 90, 120, 144, 240] {
+      let step = 1000.0 / Double(fps)
+      for n in 1...50 {
+        let ms = 500 + step * Double(n)
+        send(n, ms)
+        draw(n, ms)
+        precondition(!frames.hasPending)
+      }
+      // Same timing, decoder just crossed a refresh boundary. Catch up
+      // immediately instead of adding a frame of permanent latency.
+      send(51, 500 + 51 * step); send(52, 500 + 52 * step)
+      draw(52, 500 + 52 * step)
+    }
+  }
+
+  private static func checkPullStats() {
+    var frames = FarlinkFramePacer<Int>()
+    frames.push(1, layout: nil, at: 0)
+    precondition(frames.pull(at: 0.001) == 1)
+    frames.redrawIfIdle()
+    precondition(frames.pull(at: 0.002) == 1)
+    precondition(frames.pull(at: 0.003) == nil)
+    frames.push(2, layout: nil, at: 0.009)
+    frames.push(3, layout: nil, at: 0.010)
+    frames.push(4, layout: nil, at: 0.011)
+    precondition(frames.pull(at: 0.012) == 4)
+    precondition(frames.sample(at: 0.2) == nil)
+    let sample = frames.sample(at: 1)!
+    precondition(sample["fps"] as? Int == 2 && sample["skipped"] as? Int == 2)
+    precondition(abs((sample["waitMs"] as! Double) - 1) < 0.001)
+    precondition(abs((sample["maxGapMs"] as! Double) - 11) < 0.001)
+    let idle = frames.sample(at: 2)!
+    precondition(idle["fps"] as? Int == 0 && idle["waitMs"] == nil)
+    frames.discardPending()
+    precondition(frames.sample(at: 4) == nil && !frames.hasPending)
+  }
+
+  // Simulate the nested loop of an NSMenu without opening a GUI on CI.
+  private static func checkTrackingMode() {
+    let loop = CFRunLoopGetMain()
+    let tracking = CFRunLoopMode("FarlinkTestTracking" as CFString)
+    CFRunLoopAddCommonMode(loop, tracking)
+    let box = FarlinkTextureMailbox<Int>()
+    box.activate(27)
+    var notified = 0
+    let nested = Timer(timeInterval: 0.25, repeats: false) { _ in }
+    RunLoop.main.add(nested, forMode: RunLoop.Mode(rawValue: "FarlinkTestTracking"))
+    defer { nested.invalidate() }
+    FarlinkPlatformRunLoop.perform {
+      precondition(Thread.isMainThread)
+      precondition(box.publish(1))
+      FarlinkPlatformRunLoop.perform {
+        precondition(Thread.isMainThread && box.takeQueuedWake() == 27)
+        notified += 1
+      }
+      CFRunLoopRunInMode(tracking, 0.05, false)
+      precondition(notified == 1, "Video wake stalled inside menu tracking")
+    }
+    CFRunLoopRunInMode(.defaultMode, 0.1, false)
+    precondition(notified == 1)
   }
 
   private static func checkBurstAndSingleFrame() {
@@ -81,7 +201,7 @@ enum FarlinkTextureMailboxCheck {
     first = nil
     precondition(old.value != nil)
 
-    var rasterSnapshot = box.snapshot()
+    var rasterSnapshot = box.consume().image
     precondition(!box.publish(Frame(2)))
     precondition(box.snapshot()?.number == 2 && rasterSnapshot?.number == 1)
     precondition(old.value != nil)
@@ -91,6 +211,10 @@ enum FarlinkTextureMailboxCheck {
     let newest = WeakFrame(box.snapshot())
     precondition(newest.value != nil)
     precondition(box.deactivate() == 1)
+    // An in-flight raster pass may still refer to this buffer until
+    // unregisterTexture completes its deferred teardown.
+    precondition(box.snapshot() == nil && newest.value != nil)
+    box.releaseRetired()
     precondition(newest.value == nil)
   }
 

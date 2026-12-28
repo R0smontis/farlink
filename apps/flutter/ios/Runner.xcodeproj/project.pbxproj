@@ -17,6 +17,7 @@
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
     F10000000000000000000001 /* FarlinkMobilePlugin.mm in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000001 /* FarlinkMobilePlugin.mm */; };
+    F100000000000000000000A1 /* FarlinkReleaseCheck.mm in Sources */ = {isa = PBXBuildFile; fileRef = F200000000000000000000A1 /* FarlinkReleaseCheck.mm */; };
     F10000000000000000000002 /* CrossDeskRTCBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* CrossDeskRTCBridge.mm */; };
     F10000000000000000000003 /* OpenSSL.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003 /* OpenSSL.framework */; };
     F10000000000000000000004 /* OpenSSL.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003 /* OpenSSL.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -68,9 +69,11 @@
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		97C147021CF9000F007C117D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
     F20000000000000000000001 /* FarlinkMobilePlugin.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = FarlinkMobilePlugin.mm; sourceTree = "<group>"; };
+    F200000000000000000000A1 /* FarlinkReleaseCheck.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = FarlinkReleaseCheck.mm; sourceTree = "<group>"; };
     F20000000000000000000002 /* CrossDeskRTCBridge.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = CrossDeskRTCBridge.mm; path = ../../ios/CrossDeskMobile/Bridge/CrossDeskRTCBridge.mm; sourceTree = SOURCE_ROOT; };
     F20000000000000000000003 /* OpenSSL.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; path = OpenSSL.framework; sourceTree = BUILT_PRODUCTS_DIR; };
     F20000000000000000000004 /* FarlinkMobilePlugin.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FarlinkMobilePlugin.h; sourceTree = "<group>"; };
+    F200000000000000000000A2 /* FarlinkReleaseCheck.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FarlinkReleaseCheck.h; sourceTree = "<group>"; };
     F20000000000000000000005 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = ../../ios/CrossDeskMobile/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
     F20000000000000000000006 /* ThirdPartyLicenses.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = ThirdPartyLicenses.json; path = ../../ios/CrossDeskMobile/Resources/ThirdPartyLicenses.json; sourceTree = SOURCE_ROOT; };
     F20000000000000000000007 /* Native.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Native.xcconfig; sourceTree = "<group>"; };
@@ -143,7 +146,9 @@
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
         F20000000000000000000001 /* FarlinkMobilePlugin.mm */,
+        F200000000000000000000A1 /* FarlinkReleaseCheck.mm */,
         F20000000000000000000004 /* FarlinkMobilePlugin.h */,
+        F200000000000000000000A2 /* FarlinkReleaseCheck.h */,
         F20000000000000000000002 /* CrossDeskRTCBridge.mm */,
         F20000000000000000000003 /* OpenSSL.framework */,
         F20000000000000000000005 /* PrivacyInfo.xcprivacy */,
@@ -347,6 +352,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
         F10000000000000000000001 /* FarlinkMobilePlugin.mm in Sources */,
+        F100000000000000000000A1 /* FarlinkReleaseCheck.mm in Sources */,
         F10000000000000000000002 /* CrossDeskRTCBridge.mm in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

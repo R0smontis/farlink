@@ -111,7 +111,8 @@ class LocalPreferencesRuntime {
   // Downloads the retained release and verifies it against its published
   // checksum on a detached worker. Tick publishes the outcome.
   bool StartUpdateDownload(const ConfigCenter& config) {
-    if (status_ != "available" || !can_auto_install_ || cache_directory_.empty() ||
+    if (status_ != "available" || !can_auto_install_ || !release_.IsUpdateFor(version_) ||
+        cache_directory_.empty() ||
         UpdateDownloadBusy()) return false;
     auto job = std::make_shared<Download>();
     job->total_bytes_ = release_.asset.size_bytes;
@@ -145,7 +146,7 @@ class LocalPreferencesRuntime {
 
   // The helper replaces this installation after the process has exited.
   bool InstallDownloadedUpdate() {
-    if (download_status_ != DownloadStatus::ready) return false;
+    if (download_status_ != DownloadStatus::ready || !release_.IsUpdateFor(version_)) return false;
     auto launch = updates::LaunchStagedInstall(staged_asset_, release_.asset.kind, release_.tag);
     download_status_ = launch.launched ? DownloadStatus::installing : DownloadStatus::failed;
     download_error_ = std::move(launch.error);

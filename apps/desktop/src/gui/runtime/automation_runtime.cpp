@@ -12,7 +12,30 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
   const auto source = ControllerEvents(remote_id);
   if (!source || !source->DataAllowed()) return;
   const auto id = request["id"].get<uint64_t>();
-  const auto reply = [this, remote_id, id, source](bool ok, json result) {
+  // Unlike the normal background Quick Launch flow, MCP and UI-tree
+  // requests require the original interactive, encrypted admission.
+  const auto admission = [this, remote_id, source]() -> uint64_t {
+    if (unattended_host_ || devices_.IsHostScreenLocked() || remote_input_.InputPaused() ||
+        !IncomingAssistanceAllowed() || !source->DataAllowed() ||
+        ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return 0;
+    std::shared_lock lock(connection_status_mutex_);
+    const auto it = incoming_sessions_.rows().find(remote_id);
+    const auto enc = controller_srtp_active_.find(remote_id);
+    if (it == incoming_sessions_.rows().end() || !it->second.video || it->second.watch_only ||
+        enc == controller_srtp_active_.end() || !enc->second) return 0;
+    return it->second.ticket;
+  };
+  const auto& args = request.value("arguments", json{});
+  const auto op = args.is_object() ? args.value("operation", json{}) : json{};
+  const bool needs_control = id > UINT32_MAX || (request.value("method", json{}) == "desktop" &&
+      op != "launch" && op != "list_installed_apps" && op != "capabilities");
+  const uint64_t ticket = needs_control ? admission() : 0;
+  const auto live = [admission, ticket, needs_control]() {
+    return !needs_control || (ticket && admission() == ticket);
+  };
+  if (!live()) return;
+  const auto reply = [this, remote_id, id, source, live](bool ok, json result) {
+    if (!live()) return;
     const auto current = ControllerEvents(remote_id);
     if (current != source || !current->DataAllowed()) return;
     const auto message = json{{"type", "automation_result"}, {"version", 1},
@@ -51,6 +74,7 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
         reply(false, "INPUT_REJECTED");
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     } else if (method == "desktop") {
+      const auto owner = ticket ? remote_id + "/view/" + std::to_string(ticket) : remote_id;
       const auto arguments = request.at("arguments");
       if (!arguments.is_object()) { reply(false, "INVALID_ARGUMENT"); return; }
       const auto operation_it = arguments.find("operation");
@@ -64,11 +88,13 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
         if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
         // Listing icons and launching applications must never hold up the UI
         // tick or serialize behind a slow application launch.
-        const auto submitted = desktop_automation_.Submit(remote_id, arguments,
+        const auto submitted = desktop_automation_.Submit(owner, arguments,
             [this, source, remote_id, reply](json result, std::string error) {
               if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
               if (!error.empty()) reply(false, std::move(error));
               else reply(true, std::move(result));
+            }, [live, needs_control, deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2)] {
+              return !needs_control || (std::chrono::steady_clock::now() < deadline && live());
             });
         if (!submitted) { reply(false, "BUSY"); return; }
         return;
@@ -76,10 +102,11 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
       std::lock_guard lock(automation_mutex_);
       if (automation_closing_ || automation_tasks_.size() >= 32) { reply(false, "BUSY"); return; }
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-      automation_tasks_.push_back([this, source, remote_id, arguments, reply, deadline] {
+      automation_tasks_.push_back([this, source, remote_id, arguments, owner, live, reply, deadline] {
+        if (!live()) return;
         if (std::chrono::steady_clock::now() > deadline) { reply(false, "REQUEST_EXPIRED"); return; }
         if (ControllerEvents(remote_id) != source || !IsAuthorizedController(remote_id)) return;
-        try { reply(true, desktop_automation_.Execute(remote_id, arguments)); }
+        try { reply(true, desktop_automation_.Execute(owner, arguments)); }
         catch (const std::exception& error) {
           const std::string code = error.what();
           reply(false, !code.empty() && code.size() <= 64 && code.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos

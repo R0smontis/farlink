@@ -1,8 +1,8 @@
 #include "github_release_client.h"
 
-#include <array>
-
 #include <nlohmann/json.hpp>
+
+#include "release_order.h"
 
 #if defined(_WIN32)
 #include "platform/windows/executable_path.h"
@@ -20,88 +20,7 @@ namespace {
 constexpr std::string_view kReleasePage =
     "https://github.com/R0smontis/farlink/releases/tag/";
 
-struct Version {
-  std::array<std::string_view, 3> core;
-  std::string_view prerelease;
-};
-
-bool IsDigit(char ch) { return ch >= '0' && ch <= '9'; }
-
-bool IsNumeric(std::string_view text) {
-  return !text.empty() && text.find_first_not_of("0123456789") == text.npos;
-}
-
-bool ValidNumber(std::string_view text) {
-  return IsNumeric(text) && (text.size() == 1 || text.front() != '0');
-}
-
-bool ValidIdentifiers(std::string_view ids, bool prerelease) {
-  for (;;) {
-    const auto dot = ids.find('.');
-    const auto id = ids.substr(0, dot);
-    if (id.empty()) return false;
-    for (char ch : id) {
-      if (!IsDigit(ch) && ch != '-' && !(ch >= 'A' && ch <= 'Z') &&
-          !(ch >= 'a' && ch <= 'z')) return false;
-    }
-    if (prerelease && IsNumeric(id) && !ValidNumber(id)) return false;
-    if (dot == ids.npos) return true;
-    ids.remove_prefix(dot + 1);
-  }
-}
-
-bool ParseVersion(std::string_view text, Version& version) {
-  if (text.size() > 255) return false;
-  if (!text.empty() && text.front() == 'v') text.remove_prefix(1);
-  const auto build = text.find('+');
-  if (build != text.npos) {
-    if (!ValidIdentifiers(text.substr(build + 1), false)) return false;
-    text = text.substr(0, build);
-  }
-  const auto pre = text.find('-');
-  if (pre != text.npos) {
-    version.prerelease = text.substr(pre + 1);
-    if (!ValidIdentifiers(version.prerelease, true)) return false;
-    text = text.substr(0, pre);
-  }
-  for (size_t i = 0; i < version.core.size(); ++i) {
-    const auto dot = text.find('.');
-    if ((dot == text.npos) != (i == version.core.size() - 1)) return false;
-    const auto part = text.substr(0, dot);
-    if (!ValidNumber(part)) return false;
-    version.core[i] = part;
-    if (dot != text.npos) text.remove_prefix(dot + 1);
-  }
-  return true;
-}
-
-int CompareNumber(std::string_view lhs, std::string_view rhs) {
-  if (lhs.size() != rhs.size()) return lhs.size() < rhs.size() ? -1 : 1;
-  return lhs.compare(rhs);
-}
-
-int Compare(const Version& lhs, const Version& rhs) {
-  for (size_t i = 0; i < lhs.core.size(); ++i) {
-    if (const int order = CompareNumber(lhs.core[i], rhs.core[i])) return order;
-  }
-  auto a = lhs.prerelease;
-  auto b = rhs.prerelease;
-  if (a.empty() || b.empty()) return int(a.empty()) - int(b.empty());
-  while (!a.empty() && !b.empty()) {
-    const auto a_dot = a.find('.');
-    const auto b_dot = b.find('.');
-    const auto a_id = a.substr(0, a_dot);
-    const auto b_id = b.substr(0, b_dot);
-    const bool a_numeric = IsNumeric(a_id);
-    const bool b_numeric = IsNumeric(b_id);
-    if (a_numeric != b_numeric) return a_numeric ? -1 : 1;
-    const int order = a_numeric ? CompareNumber(a_id, b_id) : a_id.compare(b_id);
-    if (order) return order;
-    a.remove_prefix(a_dot == a.npos ? a.size() : a_dot + 1);
-    b.remove_prefix(b_dot == b.npos ? b.size() : b_dot + 1);
-  }
-  return int(b.empty()) - int(a.empty());
-}
+using namespace catalog;
 
 constexpr std::string_view kDownloadPrefix =
     "https://github.com/R0smontis/farlink/releases/download/";
@@ -238,21 +157,6 @@ PlatformAssets ExpectedAssets(const ReleasePlatform& platform, std::string_view 
   return expected;
 }
 
-bool IsValidVersion(std::string_view tag) {
-  Version version;
-  return ParseVersion(tag, version);
-}
-
-bool IsNewerVersion(std::string_view tag, std::string_view current) {
-  Version a, b;
-  return ParseVersion(tag, a) && ParseVersion(current, b) && Compare(a, b) > 0;
-}
-
-bool AcceptsRelease(UpdateChannel channel, std::string_view tag, bool prerelease) {
-  return channel == UpdateChannel::beta ||
-         (!prerelease && DefaultUpdateChannel(tag) == UpdateChannel::stable);
-}
-
 }  // namespace detail
 
 bool IsWindowsSetupInstall(const std::filesystem::path& directory,
@@ -358,6 +262,13 @@ std::optional<std::string> ParseSha256Sums(std::string_view text,
   return std::nullopt;
 }
 
+bool CheckResult::IsUpdateFor(std::string_view current_version) const {
+  Version candidate, current;
+  return error == CheckError::none && checked_version == current_version &&
+         ParseVersion(current_version, current) && ParseVersion(tag, candidate) &&
+         IsUpgrade(candidate, published_at, current, installed_published_at);
+}
+
 UpdateChannel DefaultUpdateChannel(std::string_view current_version) {
   Version current;
   return ParseVersion(current_version, current) && !current.prerelease.empty()
@@ -395,8 +306,9 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
     return result;
   }
 
-  Version highest = current;
-  for (const auto& release : releases) {
+  Tags tags;
+  for (size_t i = 0; i < releases.size(); ++i) {
+    const auto& release = releases[i];
     if (!release.is_object()) continue;
     const auto draft = release.find("draft");
     const auto prerelease = release.find("prerelease");
@@ -408,24 +320,28 @@ CheckResult SelectRelease(std::string_view current_version, std::string_view jso
         html_url == release.end() || !html_url->is_string()) continue;
 
     const auto& candidate = tag_name->get_ref<const std::string&>();
-    Version version;
-    if (!ParseVersion(candidate, version) ||
-        !detail::AcceptsRelease(channel, candidate, prerelease->get<bool>()) ||
-        Compare(version, current) <= 0) continue;
     const auto& page = html_url->get_ref<const std::string&>();
-    if (!IsReleasePage(page, candidate)) continue;
+    if (!IsValidVersion(candidate) || !IsReleasePage(page, candidate)) continue;
+    const auto date = release.find("published_at");
+    const auto published = date != release.end() && date->is_string()
+        ? PublicationTime(date->get_ref<const std::string&>()) : 0;
+    tags.push_back({candidate, prerelease->get<bool>(), published, i});
+  }
 
+  const auto selection = SelectUpdates(current_version, channel == UpdateChannel::beta, tags);
+  for (const auto& candidate : selection.updates) {
+    const auto& release = releases[candidate.source_index];
     CheckResult next;
-    next.tag = candidate;
-    next.release_url = page;
-    ExtractPlatformAssets(release, candidate, platform, next);
+    next.tag = candidate.tag;
+    next.release_url = release.at("html_url").get_ref<const std::string&>();
+    next.checked_version = current_version;
+    next.installed_published_at = selection.installed;
+    next.published_at = candidate.published;
+    ExtractPlatformAssets(release, candidate.tag, platform, next);
     // A newer release may still be uploading packages for this platform.
     // Keep a manual release page only if no verified update is available.
-    if (result.HasVerifiedAsset() && !next.HasVerifiedAsset()) continue;
-    if (result.HasVerifiedAsset() == next.HasVerifiedAsset() &&
-        Compare(version, highest) <= 0) continue;
-    highest = version;
-    result = std::move(next);
+    if (next.HasVerifiedAsset()) return next;
+    if (result.tag.empty()) result = std::move(next);
   }
   return result;
 }

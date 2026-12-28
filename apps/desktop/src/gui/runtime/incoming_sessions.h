@@ -1,6 +1,7 @@
 #ifndef FARLINK_INCOMING_SESSIONS_H_
 #define FARLINK_INCOMING_SESSIONS_H_
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -23,6 +24,8 @@ class IncomingSessions {
     // Transport admission alone is never a request to capture the desktop.
     bool video = false;
     bool audio = false;
+    std::array<uint32_t, 4> pad_sequence{};
+    unsigned pad_seen = 0;
     bool data_only() const { return !video && !audio; }
   };
 
@@ -71,6 +74,17 @@ class IncomingSessions {
     entry.video = video;
     entry.audio = audio;
     UpdateClipboardGrant(entry);
+    return true;
+  }
+  bool AcceptGamepad(const std::string& id, uint64_t ticket, unsigned slot, uint32_t sequence) {
+    auto it = rows_.find(id);
+    if (it == rows_.end() || it->second.ticket != ticket) return false;
+    auto& entry = it->second;
+    if (!entry.video || entry.watch_only || slot >= entry.pad_sequence.size()) return false;
+    const auto delta = sequence - entry.pad_sequence[slot];
+    if ((entry.pad_seen & (1u << slot)) && (!delta || delta >= 0x80000000u)) return false;
+    entry.pad_seen |= 1u << slot;
+    entry.pad_sequence[slot] = sequence;
     return true;
   }
   bool WantsVideo(const std::string& id) const {

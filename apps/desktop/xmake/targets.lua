@@ -187,6 +187,14 @@ function setup_targets()
         add_includedirs("apps/desktop/src/platform/macos/virtual_display")
         add_files("apps/desktop/tests/mac_virtual_display_policy_test.cpp")
 
+    target("gamepad_test")
+        set_default(false)
+        set_kind("binary")
+        set_languages("c++20")
+        add_packages("libsdl3")
+        add_includedirs("apps/desktop/src/gui", "libs/wire/include")
+        add_files("apps/desktop/tests/gamepad_test.cpp")
+
     target("incoming_sessions_test")
         set_kind("binary")
         set_default(false)
@@ -821,6 +829,7 @@ function setup_targets()
         set_default(false)
         set_languages("c++20")
         add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "apps/desktop/src/common")
+        add_includedirs("libs/controller/include")
         add_files("apps/desktop/tests/account_trust_sync_test.cpp",
             "apps/desktop/src/gui/runtime/trusted_devices.cpp",
             "apps/desktop/src/gui/runtime/device_identity_store.cpp",
@@ -1490,8 +1499,9 @@ function setup_targets()
         add_files("apps/desktop/src/speaker_capturer/speaker_capture_controller.cpp")
         if is_os("windows") then
             add_packages("miniaudio")
+            add_syslinks("Ole32", "Uuid", {public = true})
             add_files("apps/desktop/src/platform/windows/speaker_capturer/*.cpp")
-            add_includedirs("apps/desktop/src/platform/windows/speaker_capturer")
+            add_includedirs("apps/desktop/src/platform/windows/speaker_capturer", "apps/desktop/src")
         elseif is_os("macosx") then
             add_files("apps/desktop/src/platform/macos/speaker_capturer/*.cpp")
             add_files("apps/desktop/src/platform/macos/speaker_capturer/*.mm",
@@ -1721,6 +1731,7 @@ function setup_targets()
         end
         add_deps("private_file", "farlink_network_proxy")
         add_packages("nlohmann_json", "openssl3")
+        add_includedirs("libs/update/include")
         add_includedirs("apps/desktop/src/gui/features/update", {public = true})
         add_files("apps/desktop/src/gui/features/update/release_check.cpp",
             "apps/desktop/src/gui/features/update/github_release_client.cpp",

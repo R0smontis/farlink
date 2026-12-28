@@ -192,7 +192,7 @@ class _McpSettingsState extends ConsumerState<McpSettings> {
         step(
           1,
           '连接 AI 助手',
-          '在主控电脑安装 Node.js 22 或更高版本。被控电脑只需运行 Farlink。',
+          '在主控电脑安装 Node.js 22 或更高版本。桌面操作和文件互传直接使用 Farlink。',
           body: setup != null
               ? instructions(setup)
               : Column(
@@ -220,7 +220,11 @@ class _McpSettingsState extends ConsumerState<McpSettings> {
         Padding(
           padding: const EdgeInsets.only(top: 7),
           child: Text(
-            '仅查看也会向助手分享远端画面。键鼠权限可操作终端，使用终端工具发送的命令需逐条确认。',
+            '需要读取控件、列出应用或管理任务时，请让助手申请「桌面与任务」权限。'
+            '文件操作需同时勾选文件授权，并在这次连接中打开文件互传。\n\n'
+            '如需命令输出，可在配对时填写本机已验证的 OpenSSH 主机别名。'
+            '请先确认该配置能以密钥或证书免交互连接目标。留空时不会启用 SSH。\n\n'
+            '仅查看也会分享画面。键鼠可操作终端。终端和 SSH 工具逐条确认，暂停或撤销会关闭 SSH 连接。',
             style: secondary,
           ),
         ),

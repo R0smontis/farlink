@@ -62,6 +62,12 @@ struct CheckResult {
   UpdateAsset asset;
   std::string checksums_url;
   std::string checksums_name;
+  // Publication dates are only meaningful for the exact installation checked.
+  std::string checked_version;
+  uint64_t installed_published_at = 0;
+  uint64_t published_at = 0;
+
+  bool IsUpdateFor(std::string_view current_version) const;
 
   bool HasVerifiedAsset() const {
     return asset.kind != UpdateAssetKind::none && !asset.name.empty() &&

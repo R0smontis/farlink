@@ -1496,6 +1496,23 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
           divider(),
+          if (media.gamepad != null) ...[
+            section('手柄'),
+            row(
+              switch (media.gamepad) {
+                'connected' => '已识别本机手柄',
+                'available' => '自动识别手柄',
+                _ => '虚拟手柄不可用',
+              },
+              null,
+              macSymbol: 'gamecontroller',
+              subtitle: media.gamepad == 'windows_unavailable'
+                  ? '请确认被控端已更新并安装 ViGEmBus，然后重新连接。'
+                  : '远控画面获得焦点时自动转发，支持最多四只手柄。',
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+            divider(),
+          ],
           section('麦克风'),
           row(
             media.microphoneRequested ? '关闭麦克风' : '开启麦克风',

@@ -1,4 +1,5 @@
 #import "FarlinkMobilePlugin.h"
+#import "FarlinkReleaseCheck.h"
 #import "CrossDeskRTCBridge.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
@@ -6,6 +7,9 @@
 #import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
+#import <GameController/GameController.h>
+#include <gamepad_wire.h>
+#include <algorithm>
 #include <cmath>
 
 @interface FarlinkVideoTexture : NSObject <FlutterTexture>
@@ -263,6 +267,190 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   return actual;
 }
 
+static BOOL IsInteractiveForeground(void) {
+  UIApplication *app = UIApplication.sharedApplication;
+  if (app.applicationState != UIApplicationStateActive || !app.protectedDataAvailable) return NO;
+  for (UIScene *scene in app.connectedScenes) {
+    if (scene.activationState != UISceneActivationStateForegroundActive ||
+        ![scene isKindOfClass:UIWindowScene.class]) continue;
+    UIWindow *window = ((UIWindowScene *)scene).keyWindow;
+    if (window && !window.hidden && window.userInteractionEnabled &&
+        window.rootViewController.viewIfLoaded.userInteractionEnabled &&
+        !window.rootViewController.presentedViewController) return YES;
+  }
+  return NO;
+}
+
+static BOOL IsBoolean(id value) {
+  return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+static BOOL IsInteger(id value) {
+  return [value isKindOfClass:NSNumber.class] && !IsBoolean(value) &&
+      !CFNumberIsFloatType((__bridge CFNumberRef)value);
+}
+
+static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *remote, NSString *local) {
+  // Match the nine ASCII digits required by the signed invitation.
+  NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
+  return !host.length && ![mode isEqualToString:@"direct"] && local.length &&
+      ![remote isEqualToString:local] && remote.length == 9 &&
+      [remote rangeOfCharacterFromSet:digits.invertedSet].location == NSNotFound;
+}
+
+// One instance per attempt. The bridge supplies wire-validated host and
+// resolution envelopes. Slot numbers are MiniRTC stream IDs, never row indices.
+@interface FarlinkSessionDisplays : NSObject
+@property(nonatomic) NSInteger selected;
+@property(nonatomic, readonly) NSString *releaseKey;
+- (void)updateHost:(NSDictionary *)info;
+- (void)updateResolutions:(NSArray *)resolutions;
+- (NSDictionary *)sourceAt:(NSInteger)slot;
+- (NSInteger)firstSlot;
+- (BOOL)selectedIsVirtual;
+- (NSDictionary *)snapshot;
+- (BOOL)begin:(NSDictionary *)args requestID:(uint32_t)requestID;
+- (NSDictionary *)acceptStatus:(NSDictionary *)status;
+- (NSDictionary *)fail:(uint32_t)requestID error:(NSString *)error;
+@end
+
+@implementation FarlinkSessionDisplays {
+  NSArray<NSDictionary *> *_slots;
+  NSUInteger _slotCount;
+  NSArray<NSDictionary *> *_sources;
+  BOOL _supported;
+  NSUInteger _limit;
+  NSArray *_modes;
+  NSMutableArray<NSString *> *_owned;
+  uint32_t _pending;
+  NSString *_error;
+}
+- (instancetype)init {
+  if ((self = [super init])) {
+    _owned = [NSMutableArray array];
+    _sources = _modes = @[];
+    _limit = 4;
+    _error = @"";
+  }
+  return self;
+}
+- (void)updateHost:(NSDictionary *)info {
+  _slots = info[@"displays"];
+  _supported = [info[@"supports_session_virtual_display"] boolValue];
+  NSInteger limit = [info[@"virtual_display_limit"] integerValue];
+  _limit = limit > 0 && limit <= 4 ? limit : [info[@"platform"] isEqual:@"macos"] ? 1 : 4;
+  _modes = [NSOrderedSet orderedSetWithArray:info[@"virtual_display_modes"] ?: @[]].array;
+  [self updateResolutions:info[@"display_resolutions"]];
+}
+- (void)updateResolutions:(NSArray *)resolutions {
+  NSMutableDictionary *bySlot = [NSMutableDictionary dictionary];
+  _slotCount = MIN(8, _slots.count);
+  for (NSDictionary *row in resolutions) {
+    NSNumber *slot = row[@"display_id"];
+    if (slot.unsignedIntegerValue >= 8) continue;
+    bySlot[slot] = row;
+    _slotCount = MAX(_slotCount, slot.unsignedIntegerValue + 1);
+  }
+  NSMutableArray *sources = [NSMutableArray array];
+  for (NSUInteger i = 0; i < _slotCount; ++i) {
+    NSDictionary *slot = i < _slots.count ? _slots[i] : nil;
+    NSDictionary *row = bySlot[@(i)];
+    // A compact resolution report can already bind slot 7 before the full
+    // geometry arrives. Slots with neither a row nor usable bounds are holes.
+    if (!row && ([slot[@"right"] integerValue] <= [slot[@"left"] integerValue] ||
+                 [slot[@"bottom"] integerValue] <= [slot[@"top"] integerValue])) continue;
+    NSMutableDictionary *item = [@{@"display_id": @(i), @"name": Text(slot, @"name")} mutableCopy];
+    if (row) {
+      item[@"display_key"] = item[@"mode_key"] = row[@"display_key"];
+      item[@"is_virtual"] = row[@"is_virtual"];
+      item[@"scale_percent"] = row[@"scale_percent"];
+      item[@"refresh_hz"] = row[@"refresh_hz"];
+      item[@"current_mode"] = @[row[@"width"], row[@"height"]];
+    }
+    [sources addObject:item];
+  }
+  _sources = [sources copy];
+}
+- (NSDictionary *)sourceAt:(NSInteger)slot {
+  for (NSDictionary *item in _sources)
+    if ([item[@"display_id"] integerValue] == slot) return item;
+  return nil;
+}
+- (NSInteger)firstSlot {
+  return [_sources.firstObject[@"display_id"] integerValue];
+}
+- (BOOL)selectedIsVirtual {
+  NSDictionary *source = [self sourceAt:_selected];
+  return [source[@"is_virtual"] boolValue] || [_owned containsObject:Text(source, @"display_key")];
+}
+- (NSDictionary *)snapshot {
+  return @{@"display_sources": _sources, @"displayCount": @(_slotCount),
+           @"selectedDisplay": @(_selected), @"displayName": Text([self sourceAt:_selected], @"name"),
+           @"can_create_virtual_display": @(_supported), @"virtual_display_limit": @(_limit),
+           @"virtual_display_modes": _modes, @"owned_virtual_keys": [_owned copy],
+           @"owned_virtual_key": _owned.lastObject ?: NSNull.null,
+           @"virtual_display_pending": @(_pending != 0), @"virtual_display_error": _error};
+}
+- (BOOL)begin:(NSDictionary *)args requestID:(uint32_t)requestID {
+  if (!_supported || _pending || !requestID || !IsBoolean(args[@"create"])) return NO;
+  BOOL create = [args[@"create"] boolValue];
+  NSArray *mode = args[@"mode"];
+  if (mode) {
+    if (!create || ![mode isKindOfClass:NSArray.class] || mode.count != 3 ||
+        !IsInteger(mode[0]) || !IsInteger(mode[1]) || !IsInteger(mode[2]) ||
+        ![_modes containsObject:mode]) return NO;
+  }
+  NSString *key = @"";
+  if (create) {
+    if (_owned.count >= _limit) return NO;
+  } else {
+    if ((args[@"display_key"] && ![args[@"display_key"] isKindOfClass:NSString.class]) ||
+        (args[@"displayKey"] && ![args[@"displayKey"] isKindOfClass:NSString.class])) return NO;
+    key = Text(args, @"display_key");
+    if (!key.length) key = Text(args, @"displayKey");
+    if (!key.length) key = _owned.lastObject;
+    if (!key.length || ![_owned containsObject:key]) return NO;
+  }
+  _pending = requestID;
+  _releaseKey = key;
+  _error = @"";
+  return YES;
+}
+- (NSDictionary *)fail:(uint32_t)requestID error:(NSString *)error {
+  if (!_pending || _pending != requestID) return nil;
+  _pending = 0;
+  _releaseKey = nil;
+  _error = error;
+  return [self snapshot];
+}
+- (NSDictionary *)acceptStatus:(NSDictionary *)status {
+  uint32_t requestID = [status[@"request_id"] unsignedIntValue];
+  BOOL create = [status[@"create"] boolValue];
+  BOOL accepted = [status[@"accepted"] boolValue];
+  NSString *key = Text(status, @"display_key");
+  if ([status[@"restored"] boolValue]) {
+    if (requestID || !create || !accepted || !key.length || _owned.count >= 4 ||
+        [_owned containsObject:key]) return nil;
+    [_owned addObject:key];
+    return [self snapshot];
+  }
+  if (!_pending || requestID != _pending || create != (_releaseKey.length == 0) ||
+      (!create && ![_releaseKey isEqualToString:key])) return nil;
+  if (!accepted || !key.length || (create && _owned.count >= 4 && ![_owned containsObject:key]))
+    return [self fail:requestID error:@"virtual_rejected"];
+  _pending = 0;
+  _releaseKey = nil;
+  if (!create) {
+    [_owned removeObject:key];
+    return [self snapshot];
+  }
+  if (![_owned containsObject:key]) [_owned addObject:key];
+  NSMutableDictionary *event = [[self snapshot] mutableCopy];
+  event[@"created_virtual_key"] = key;
+  return event;
+}
+@end
+
 @interface FarlinkMobilePlugin () <CrossDeskRTCBridgeDelegate>
 @end
 @implementation FarlinkMobilePlugin {
@@ -272,6 +460,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   FarlinkVideoTexture *_texture;
   int64_t _textureID;
   NSNumber *_attempt;
+  int64_t _lastAttempt;
   NSString *_signalHost;
   NSInteger _signalPort;
   NSString *_deviceID;
@@ -283,6 +472,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSString *_connectionDetail;
   CrossDeskTraversalMode _traversalMode;
   dispatch_queue_t _previewQueue;
+  NSURL *_updateReleaseURL;
   NSString *_previewDirectory;
   NSMutableArray<NSMutableDictionary *> *_previewDevices;
   NSMutableDictionary *_previewDevice;
@@ -295,6 +485,10 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSString *_pendingPassword;
   BOOL _remember;
   BOOL _connected;
+  NSTimer *_padHeartbeat;
+  GCController *_pads[4];
+  uint64_t _padTicket;
+  uint32_t _padSequence;
   BOOL _watchOnly;
   BOOL _viewOnlyLocked;
   BOOL _supportsText;
@@ -305,8 +499,8 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   NSInteger _quality;
   NSInteger _fps;
   uint32_t _requestID;
-  NSArray<NSString *> *_displayNames;
-  NSInteger _selectedDisplay;
+  FarlinkSessionDisplays *_displays;
+  BOOL _accountTrustOnly, _awaitingDisplay;
   NSInteger _width;
   NSInteger _height;
   NSUInteger _frames;
@@ -403,7 +597,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
 }
 - (BOOL)useWallpaper { return [_previewSource isEqualToString:@"wallpaper"]; }
 - (void)savePreview {
-  if (!_savePreviews || !_connected || !_previewDevice) return;
+  if (!_savePreviews || !_connected || !_previewDevice || [_displays selectedIsVirtual]) return;
   BOOL screenshot = [_previewSource isEqualToString:@"screenshot"];
   NSData *wallpaper = screenshot ? nil : _wallpaper;
   CVPixelBufferRef frame = screenshot ? [_texture copyPixelBuffer] : nullptr;
@@ -443,7 +637,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
 - (void)refreshPreview {
   _previewScheduled = NO;
   if (!_savePreviews) { _wallpaper = nil; return; }
-  if (!_connected) return;
+  if (!_connected || !_previewDevice || [_displays selectedIsVirtual]) return;
   if ([self useWallpaper]) { [self savePreview]; return; }
   if (!_width || !_height) return;
   _previewScheduled = YES;
@@ -524,8 +718,84 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [_bridge configureWithSignalHost:_signalHost signalPort:_signalHost.length ? _signalPort : 0 customCAPath:caPath];
   [self emitSignal];
 }
-- (void)releaseInput { [_bridge releaseInput]; }
-- (void)recoverVideo { if (_connected) [_bridge requestKeyFrame]; }
+- (void)sendPad:(uint8_t)slot profile:(GCExtendedGamepad *)profile {
+  crossdesk::pad::Frame frame{_padTicket, ++_padSequence, slot, profile != nil};
+  if (profile) {
+    if (!_connected || _watchOnly || _viewOnlyLocked || _accountTrustOnly ||
+        !IsInteractiveForeground() || _pads[slot].extendedGamepad != profile) return;
+    auto& s = frame.state;
+    const auto axis = [](float v) {
+      return static_cast<int16_t>(std::lround(std::clamp(v, -1.f, 1.f) * 32767));
+    };
+    const auto trigger = [](float v) {
+      return static_cast<uint8_t>(std::lround(std::clamp(v, 0.f, 1.f) * 255));
+    };
+    GCControllerButtonInput *buttons[] = {profile.dpad.up, profile.dpad.down,
+        profile.dpad.left, profile.dpad.right, profile.buttonMenu, profile.buttonOptions,
+        profile.leftThumbstickButton, profile.rightThumbstickButton, profile.leftShoulder,
+        profile.rightShoulder, profile.buttonHome, nil, profile.buttonA, profile.buttonB,
+        profile.buttonX, profile.buttonY};
+    for (unsigned b = 0; b < 16; ++b) if (buttons[b].pressed) s.buttons |= uint16_t(1u << b);
+    s.lx = axis(profile.leftThumbstick.xAxis.value);
+    s.ly = axis(profile.leftThumbstick.yAxis.value);
+    s.rx = axis(profile.rightThumbstick.xAxis.value);
+    s.ry = axis(profile.rightThumbstick.yAxis.value);
+    s.lt = trigger(profile.leftTrigger.value);
+    s.rt = trigger(profile.rightTrigger.value);
+  }
+  const auto report = crossdesk::pad::Encode(frame);
+  [_bridge sendControllerReport:[NSData dataWithBytes:report.data() length:report.size()]];
+}
+
+- (void)detachPad:(uint8_t)slot {
+  if (!_pads[slot]) return;
+  _pads[slot].extendedGamepad.valueChangedHandler = nil;
+  _pads[slot] = nil;
+  [self sendPad:slot profile:nil];
+}
+
+- (void)stopGamepads {
+  [_padHeartbeat invalidate];
+  _padHeartbeat = nil;
+  for (uint8_t i = 0; i < 4; ++i) [self detachPad:i];
+}
+
+- (void)pollGamepads {
+  NSArray<GCController *> *all = GCController.controllers;
+  for (uint8_t i = 0; i < 4; ++i)
+    if (_pads[i] && (![all containsObject:_pads[i]] || !IsInteractiveForeground())) [self detachPad:i];
+  if (!IsInteractiveForeground()) return;
+  for (GCController *controller in all) {
+    if (!controller.extendedGamepad || _pads[0] == controller || _pads[1] == controller ||
+        _pads[2] == controller || _pads[3] == controller) continue;
+    for (uint8_t i = 0; i < 4; ++i) {
+      if (_pads[i]) continue;
+      _pads[i] = controller;
+      __weak FarlinkMobilePlugin *weakSelf = self;
+      controller.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf sendPad:i profile:profile]; });
+      };
+      break;
+    }
+  }
+  for (uint8_t i = 0; i < 4; ++i)
+    if (_pads[i]) [self sendPad:i profile:_pads[i].extendedGamepad];
+}
+
+- (void)syncGamepads {
+  if (!_connected || _watchOnly || _viewOnlyLocked || _accountTrustOnly || !_padTicket) {
+    [self stopGamepads];
+    return;
+  }
+  if (_padHeartbeat) return;
+  __weak FarlinkMobilePlugin *weakSelf = self;
+  _padHeartbeat = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES
+      block:^(NSTimer *) { [weakSelf pollGamepads]; }];
+  [self pollGamepads];
+}
+
+- (void)releaseInput { [self stopGamepads]; [_bridge releaseInput]; }
+- (void)recoverVideo { if (_connected) { [_bridge requestKeyFrame]; [self syncGamepads]; } }
 - (void)stopAudio {
   _audioGeneration++;
   _audioEnabled = NO;
@@ -559,9 +829,13 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   _wallpaper = nil;
   _previewScheduled = NO;
   if (notify) [self emitSession:@{@"status": @"closed"}];
+  [self stopGamepads];
+  _padTicket = 0;
   [_bridge disconnect]; // Native teardown releases every successfully sent pressed edge.
   [self stopAudio];
   _attempt = nil;
+  _displays = nil;
+  _accountTrustOnly = NO;
   _connected = NO;
   _pendingPassword = nil;
   _credentialAccount = nil;
@@ -583,6 +857,17 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
         @"app_version": [CrossDeskRTCBridge appVersion],
         @"trustedCertFingerprint": _trustedCertFingerprint ?: @""}];
     result(initial);
+  } else if ([call.method isEqualToString:@"mobileCheckUpdate"]) {
+    _updateReleaseURL = nil;
+    [FarlinkReleaseCheck checkVersion:[CrossDeskRTCBridge appVersion] completion:^(NSDictionary *response) {
+      NSString *url = response[@"releaseUrl"];
+      self->_updateReleaseURL = url.length ? [NSURL URLWithString:url] : nil;
+      result(response);
+    }];
+  } else if ([call.method isEqualToString:@"mobileOpenUpdateRelease"]) {
+    if (!_updateReleaseURL) { result(@NO); return; }
+    [UIApplication.sharedApplication openURL:_updateReleaseURL options:@{}
+                           completionHandler:^(BOOL success) { result(@(success)); }];
   } else if ([call.method isEqualToString:@"getDeviceName"]) {
     result(UIDevice.currentDevice.name);
   } else if ([call.method isEqualToString:@"setSkipCloseSessionConfirm"]) {
@@ -670,12 +955,26 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   } else if ([call.method isEqualToString:@"mobileClearAccountSession"]) {
     result(@(ClearAccountSession()));
   } else if ([call.method isEqualToString:@"mobileConnect"]) {
-    [self start];
+    id trustOnly = args[@"accountTrustOnly"];
+    if (trustOnly && !IsBoolean(trustOnly)) {
+      result(Failure(@"arguments", @"Expected boolean accountTrustOnly")); return;
+    }
+    BOOL accountTrustOnly = [trustOnly boolValue];
+    if (!accountTrustOnly) [self start];
     NSNumber *attempt = Number(args, @"attempt");
     NSString *host = [Text(args, @"host") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSString *remote = [Text(args, @"remoteId") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     NSInteger port = [Number(args, @"port") integerValue];
-    if (!attempt || attempt.longLongValue < 1 || (!host.length && !remote.length)) { result(Failure(@"arguments", @"Missing connection target or attempt")); return; }
+    if (!IsInteger(attempt) || attempt.longLongValue < 1 || (!host.length && !remote.length)) { result(Failure(@"arguments", @"Missing connection target or attempt")); return; }
+    if (attempt.longLongValue <= _lastAttempt) {
+      result(Failure(@"stale_attempt", @"Connection attempt cancelled or superseded")); return;
+    }
+    if (accountTrustOnly) {
+      NSString *mode = Text(args, @"connectionMode");
+      if (!IsTrustedDisplayTarget(host, mode, remote, _deviceID) || ![self canAcceptDisplayInvite]) {
+        result(Failure(@"display_unavailable", @"Trusted connection unavailable")); return;
+      }
+    }
     NSString *target = remote;
     if (host.length) {
       if (port < 1 || port > 65535) { result(Failure(@"arguments", @"Invalid LAN port")); return; }
@@ -685,38 +984,45 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
       if (!target) { result(Failure(@"arguments", @"Invalid LAN address")); return; }
     } else if (!_signalHost.length) { result(Failure(@"signal_unconfigured", @"Configure a signaling server before connecting by device ID")); return; }
     if ([target containsString:@"\0"] || [target containsString:@"@"] || [target lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) { result(Failure(@"arguments", @"Invalid remote ID")); return; }
-    [self endSession:YES];
+    if (!accountTrustOnly) [self endSession:YES];
+    _accountTrustOnly = accountTrustOnly;
+    _awaitingDisplay = accountTrustOnly;
+    _lastAttempt = attempt.longLongValue;
     _attempt = attempt;
     _target = target;
     _traversalMode = host.length ? CrossDeskTraversalModeLan : CrossDeskTraversalModeUnknown;
     _connectionPhase = host.length ? @"lan_connecting" : @"signaling";
     _connectionDetail = host.length ? [@"LAN · " stringByAppendingString:target] : @"";
-    _credentialAccount = [NSString stringWithFormat:@"flutter.v1|%@|%ld|%@", host.length ? @"LAN" : _signalHost, host.length ? 0L : (long)_signalPort, target];
-    NSString *password = Text(args, @"password");
-    _remember = [Number(args, @"rememberPassword") boolValue];
-    NSString *savedID = [Text(args, @"savedDeviceId") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *recordID = host.length ? [@"lan:" stringByAppendingString:savedID.length ? savedID : target] : remote;
-    _previewDevice = [@{@"id": recordID, @"scope": host.length ? @"" : [self previewScope],
-        @"display_name": target, @"lan": @(host.length > 0), @"has_saved_password": @(_remember)} mutableCopy];
-    if (host.length) {
-      _previewDevice[@"endpoint"] = target;
-      _previewDevice[@"lan_address"] = EndpointIp(target);
-      _previewDevice[@"lan_port"] = @(port);
-      _previewDevice[@"lan_device_id"] = savedID;
+    // A trusted invitation never opens the saved-password store or creates
+    // a recent-device record, even while the host is still streaming its main display.
+    _remember = NO;
+    if (!accountTrustOnly) {
+      _credentialAccount = [NSString stringWithFormat:@"flutter.v1|%@|%ld|%@", host.length ? @"LAN" : _signalHost, host.length ? 0L : (long)_signalPort, target];
+      NSString *password = Text(args, @"password");
+      _remember = [Number(args, @"rememberPassword") boolValue];
+      NSString *savedID = [Text(args, @"savedDeviceId") stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+      NSString *recordID = host.length ? [@"lan:" stringByAppendingString:savedID.length ? savedID : target] : remote;
+      _previewDevice = [@{@"id": recordID, @"scope": host.length ? @"" : [self previewScope],
+          @"display_name": target, @"lan": @(host.length > 0), @"has_saved_password": @(_remember)} mutableCopy];
+      if (host.length) {
+        _previewDevice[@"endpoint"] = target;
+        _previewDevice[@"lan_address"] = EndpointIp(target);
+        _previewDevice[@"lan_port"] = @(port);
+        _previewDevice[@"lan_device_id"] = savedID;
+      }
+      if (_remember && !password.length) {
+        NSString *stored = nil;
+        OSStatus status = ReadPassword(_credentialAccount, &stored);
+        if (status != errSecSuccess && status != errSecItemNotFound) { [self endSession:NO]; result(Failure(@"keychain", @"Saved password unavailable; unlock this device and retry")); return; }
+        password = stored ?: @"";
+      }
+      _pendingPassword = password;
     }
-    if (_remember && !password.length) {
-      NSString *stored = nil;
-      OSStatus status = ReadPassword(_credentialAccount, &stored);
-      if (status != errSecSuccess && status != errSecItemNotFound) { [self endSession:NO]; result(Failure(@"keychain", @"Saved password unavailable; unlock this device and retry")); return; }
-      password = stored ?: @"";
-    }
-    _pendingPassword = password;
     _watchOnly = [Number(args, @"viewOnly") boolValue];
     _viewOnlyLocked = _watchOnly;
     _quality = 2;
     _fps = 60;
-    _displayNames = @[];
-    _selectedDisplay = 0;
+    _displays = [FarlinkSessionDisplays new];
     _width = _height = 0;
     _frames = 0;
     _frameLatencyTotal = 0;
@@ -731,16 +1037,22 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     if (_textureID < 0) { [self endSession:NO]; result(Failure(@"texture", @"Unable to register video texture")); return; }
     [_bridge setWatchOnly:_watchOnly];
     [self emitSession:@{@"status": @"connecting", @"privacyAvailable": @NO, @"privacyActive": @NO}];
-    [_bridge connectToRemoteID:target password:password displayResolutions:NSData.data];
+    if (accountTrustOnly) [_bridge connectToTrustedRemoteID:target];
+    else [_bridge connectToRemoteID:target password:_pendingPassword displayResolutions:NSData.data];
     if (!host.length && [_signalStatus isEqualToString:@"connected"]) {
       [self emitSession:@{@"connection_phase": @"authenticating"}];
     }
     result(@(_textureID));
   } else if ([call.method isEqualToString:@"mobileDisconnect"]) {
-    if ([_attempt isEqual:Number(args, @"attempt")]) [self endSession:YES];
+    NSNumber *attempt = Number(args, @"attempt");
+    if (IsInteger(attempt)) {
+      _lastAttempt = MAX(_lastAttempt, attempt.longLongValue);
+      if ([_attempt isEqual:attempt]) [self endSession:YES];
+    }
     result(nil);
   } else if ([call.method isEqualToString:@"mobileStop"]) {
     [self endSession:YES];
+    _lastAttempt = 0;
     _bridge.delegate = nil;
     [_bridge stopNetworking];
     _bridge = nil;
@@ -753,7 +1065,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   } else result(FlutterMethodNotImplemented);
 }
 - (BOOL)command:(NSDictionary *)args {
-  if (!_attempt || ![_attempt isEqual:Number(args, @"attempt")]) return NO;
+  if (!_attempt || !IsInteger(args[@"attempt"]) || ![_attempt isEqual:args[@"attempt"]]) return NO;
   NSString *action = Text(args, @"action");
   if ([action isEqualToString:@"releaseInput"]) { [self releaseInput]; return YES; }
   if ([action isEqualToString:@"watchOnly"]) {
@@ -761,6 +1073,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     if (!enabled || (_viewOnlyLocked && !enabled.boolValue)) return NO;
     _watchOnly = enabled.boolValue;
     [_bridge setWatchOnly:_watchOnly];
+    [self syncGamepads];
     return YES;
   }
   if (!_connected) return NO;
@@ -790,14 +1103,36 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     [_bridge sendCommittedText:text];
     return YES;
   }
-  if ([action isEqualToString:@"display"]) {
-    NSNumber *index = Number(args, @"index");
-    if (!index || index.integerValue < 0 || index.integerValue >= MIN(8, _displayNames.count)) return NO;
-    [self releaseInput];
-    _selectedDisplay = index.integerValue;
-    [_texture update:nil];
-    [_bridge switchToDisplay:_selectedDisplay];
-    [self emitSession:@{@"displayName": _displayNames[_selectedDisplay]}];
+  if ([action isEqualToString:@"display"] || [action isEqualToString:@"virtualDisplay"]) {
+    if (_watchOnly || _viewOnlyLocked || (_accountTrustOnly && !IsInteractiveForeground())) return NO;
+    if ([action isEqualToString:@"display"]) {
+      NSNumber *index = Number(args, @"index");
+      if (!IsInteger(index) || ![_displays sourceAt:index.integerValue]) return NO;
+      NSString *key = Text(args, @"display_key");
+      if (key.length && (![[_displays sourceAt:index.integerValue][@"display_key"] isEqual:key] ||
+                         ![[_displays snapshot][@"owned_virtual_keys"] containsObject:key])) return NO;
+      if (_awaitingDisplay && !key.length) return NO;
+      [self selectDisplay:index.integerValue];
+      _awaitingDisplay = NO;
+      [self emitSession:[_displays snapshot]];
+      return YES;
+    }
+    if (++_requestID == 0) ++_requestID;
+    const uint32_t requestID = _requestID;
+    if (![_displays begin:args requestID:requestID]) return NO;
+    BOOL create = [args[@"create"] boolValue];
+    [self emitSession:[_displays snapshot]];
+    [_bridge sendVirtualDisplayCreate:create displayKey:_displays.releaseKey
+                                mode:args[@"mode"] requestID:requestID];
+    __weak FarlinkMobilePlugin *weakSelf = self;
+    __weak FarlinkSessionDisplays *session = _displays;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (create ? 35LL : 17LL) * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+      FarlinkMobilePlugin *plugin = weakSelf;
+      if (!plugin || !plugin->_displays || plugin->_displays != session) return;
+      NSDictionary *event = [session fail:requestID error:@"virtual_unconfirmed"];
+      if (event) [plugin emitSession:event];
+    });
     return YES;
   }
   if ([action isEqualToString:@"quality"]) {
@@ -824,6 +1159,21 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     return YES;
   }
   return NO;
+}
+- (void)selectDisplay:(NSInteger)slot {
+  [self releaseInput];
+  _displays.selected = slot;
+  [_texture update:nil];
+  [_bridge switchToDisplay:slot];
+  [self syncGamepads];
+}
+- (BOOL)canAcceptDisplayInvite {
+  return _bridge && !_attempt && !_connected && _deviceID.length &&
+      [_signalStatus isEqualToString:@"connected"] && IsInteractiveForeground();
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveDisplayInvite:(NSDictionary<NSString *, id> *)invite {
+  if (bridge != _bridge || ![self canAcceptDisplayInvite] || ![_deviceID isEqual:invite[@"to"]]) return;
+  [_channel invokeMethod:@"mobileDisplayInvite" arguments:invite];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeSignalState:(CrossDeskSignalState)state {
   if (bridge != _bridge) return;
@@ -858,11 +1208,11 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   if (bridge != _bridge || !_attempt || (remoteID.length && ![remoteID isEqualToString:_target])) return;
   if (state == CrossDeskConnectionStateConnected) {
     if (_connected) return;
-    if (_remember && _pendingPassword.length) {
+    if (!_accountTrustOnly && _remember && _pendingPassword.length) {
       if (StorePassword(_credentialAccount, _pendingPassword) != errSecSuccess) {
         [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; return;
       }
-    } else if (!_remember) {
+    } else if (!_accountTrustOnly && !_remember) {
       OSStatus status = SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
       if (status != errSecSuccess && status != errSecItemNotFound) {
         [self emitSession:@{@"status": @"failed"}]; [self endSession:NO]; return;
@@ -870,7 +1220,8 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     }
     _pendingPassword = nil;
     _connected = YES;
-    [self rememberDevice];
+    [self syncGamepads];
+    if (!_accountTrustOnly) [self rememberDevice];
     [_bridge setAudioEnabled:[self enableAudio]];
     [self emitSession:@{@"status": @"connected"}];
   } else if (state == CrossDeskConnectionStateConnecting || state == CrossDeskConnectionStateGathering) {
@@ -878,7 +1229,7 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
         _traversalMode == CrossDeskTraversalModeRelay ? @"turn_connecting" : @"ice_checking";
     [self emitSession:@{@"status": @"connecting", @"connection_phase": phase}];
   } else {
-    BOOL rejected = state == CrossDeskConnectionStateIncorrectPassword;
+    BOOL rejected = !_accountTrustOnly && state == CrossDeskConnectionStateIncorrectPassword;
     if (rejected && _credentialAccount) SecItemDelete((__bridge CFDictionaryRef)PasswordQuery(_credentialAccount));
     NSString *status = rejected ? @"failed" : state == CrossDeskConnectionStateClosed ? @"closed" : state == CrossDeskConnectionStateDisconnected ? @"disconnected" : @"failed";
     NSMutableDictionary *values = [@{@"status": status, @"credentialRejected": @(rejected)} mutableCopy];
@@ -890,20 +1241,22 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
         values[@"error"] = @"对方拒绝了远程连接请求";
       else if ([trustReason isEqualToString:@"confirmation_timeout"])
         values[@"error"] = @"等待对方确认连接超时";
+      else if (_accountTrustOnly)
+        values[@"error"] = @"同账号设备信任验证失败";
       else if ([trustReason isEqualToString:@"public_key_not_trusted"])
         values[@"error"] = @"对方未开启同账号免密或当前设备未受信任，请输入访问密码";
       else
         values[@"error"] = @"设备信任验证失败，请输入访问密码";
       values[@"status"] = rejected || !_connected ? @"failed" : @"disconnected";
-    } else if (rejected) {
-      values[@"error"] = @"远端密码错误";
+    } else if (state == CrossDeskConnectionStateIncorrectPassword) {
+      values[@"error"] = _accountTrustOnly ? @"同账号设备信任验证失败" : @"远端密码错误";
     }
     [self emitSession:values];
     [self endSession:NO];
   }
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceivePixelBuffer:(CVPixelBufferRef)pixelBuffer width:(NSInteger)width height:(NSInteger)height captureUptime:(NSTimeInterval)captureUptime {
-  if (bridge != _bridge || !_attempt || !_connected || !_texture) return;
+  if (bridge != _bridge || !_attempt || !_connected || !_texture || _awaitingDisplay) return;
   [_texture update:pixelBuffer];
   [_textures textureFrameAvailable:_textureID];
   if (_width != width || _height != height) {
@@ -926,16 +1279,40 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     if (_privacyAvailable && now - _privacyTime > 5) { _privacyAvailable = NO; [self emitSession:@{@"privacyAvailable": @NO}]; }
   }
 }
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveVirtualDisplayStatus:(NSDictionary<NSString *, id> *)status {
+  if (bridge != _bridge || !_attempt) return;
+  NSDictionary *event = [_displays acceptStatus:status];
+  if (event) [self emitSession:event];
+}
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didFailVirtualDisplayRequest:(uint32_t)requestID {
+  if (bridge != _bridge || !_attempt) return;
+  NSDictionary *event = [_displays fail:requestID error:@"virtual_rejected"];
+  if (event) [self emitSession:event];
+}
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveDisplayResolutions:(NSData *)message {
   if (bridge != _bridge || !_attempt) return;
-  // The bridge delivers the complete host_info envelope here immediately
-  // before didReceiveHostName publishes the updated preview record.
   NSDictionary *envelope = [NSJSONSerialization JSONObjectWithData:message options:0 error:nil];
   if (![envelope isKindOfClass:NSDictionary.class]) return;
   NSDictionary *info = envelope[@"host_info"];
-  if (![info isKindOfClass:NSDictionary.class]) return;
-  NSString *mac = Text(info, @"mac_address");
-  if (mac.length) _previewDevice[@"wake_mac"] = mac;
+  if ([info isKindOfClass:NSDictionary.class]) {
+    NSString *mac = Text(info, @"mac_address");
+    if (mac.length) _previewDevice[@"wake_mac"] = mac;
+    const auto ticket = [Number(info, @"gamepad_ticket") unsignedLongLongValue];
+    if (ticket != _padTicket) {
+      [self stopGamepads];
+      _padTicket = ticket;
+      [self syncGamepads];
+    }
+    [_displays updateHost:info];
+  } else if ([envelope[@"display_resolutions"] isKindOfClass:NSArray.class]) {
+    [_displays updateResolutions:envelope[@"display_resolutions"]];
+  } else return;
+  // Hot unplug may leave a hole at slot zero. Fall back to a bound stream.
+  if (!_awaitingDisplay && ![_displays sourceAt:_displays.selected] && [_displays sourceAt:_displays.firstSlot] &&
+      !_watchOnly && !_viewOnlyLocked && (!_accountTrustOnly || IsInteractiveForeground()))
+    [self selectDisplay:_displays.firstSlot];
+  // didReceiveHostName publishes the combined host and topology event.
+  if (!info) [self emitSession:[_displays snapshot]];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostName:(NSString *)hostName appVersion:(NSString *)appVersion captureMethod:(NSString *)captureMethod platform:(NSString *)platform displayNames:(NSArray<NSString *> *)displayNames displaySizes:(NSArray<NSValue *> *)displaySizes supportsVideoSettings:(BOOL)supportsVideoSettings supportsTextInput:(BOOL)supportsTextInput {
   if (bridge != _bridge || !_attempt) return;
@@ -944,17 +1321,16 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
     _previewDevice[@"display_name"] = hostName;
   }
   if (platform.length) _previewDevice[@"platform"] = platform;
-  if (_connected) [self publishPreviews];
-  _displayNames = displayNames;
+  if (_connected && _previewDevice) [self publishPreviews];
   _supportsQuality = supportsVideoSettings;
   _supportsText = supportsTextInput;
-  NSMutableDictionary *values = [@{@"platform": platform, @"displayCount": @(displayNames.count),
-      @"remote_version": appVersion, @"capture_method": captureMethod} mutableCopy];
-  if (_selectedDisplay < displayNames.count) values[@"displayName"] = displayNames[_selectedDisplay];
+  NSMutableDictionary *values = [[_displays snapshot] mutableCopy];
+  [values addEntriesFromDictionary:@{@"platform": platform, @"remote_version": appVersion,
+                                     @"capture_method": captureMethod}];
   [self emitSession:values];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveWallpaperPreview:(NSDictionary<NSString *, id> *)preview {
-  if (bridge != _bridge || !_attempt || !_savePreviews || _wallpaper) return;
+  if (bridge != _bridge || !_attempt || !_previewDevice || !_savePreviews || _wallpaper) return;
   _wallpaper = WallpaperJPEG(preview);
   if ([self useWallpaper]) [self refreshPreview];
 }
@@ -1039,5 +1415,5 @@ static NSString *SaveTrustedCertificate(NSString *host, NSInteger port, NSString
   [_channel setMethodCallHandler:nil];
   _channel = nil;
 }
-- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)dealloc { [self stopGamepads]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end

@@ -874,6 +874,7 @@ jobs:
           "$build_tools/apksigner" verify --verbose "$out_apk"
 
           python3 - "$out_apk" "$build_tools/aapt2" "$BASE_VERSION" "$ANDROID_BUILD" <<'PY'
+          import os
           import re
           import struct
           import subprocess
@@ -888,6 +889,15 @@ jobs:
               raise SystemExit(
                   f"Unexpected APK metadata: expected ({expected_name}, {expected_code}), got {attrs!r}"
               )
+
+          # versionName omits the workflow run and attempt. Verify the same
+          # metadata the on-device installer will read from the signed APK.
+          manifest = subprocess.check_output(
+              [aapt2_path, 'dump', 'xmltree', apk_path, '--file', 'AndroidManifest.xml'], text=True)
+          stamp = re.search(r'android:name[^\n]*="cn\.farlink\.releaseVersion"[^\n]*\n'
+                            r'[^\n]*android:value[^=]*="([^"]+)"', manifest)
+          if not stamp or stamp.group(1) != os.environ['ASSET_VERSION']:
+              raise SystemExit("APK release version does not match its release tag")
 
           with zipfile.ZipFile(apk_path) as archive, open(apk_path, 'rb') as raw:
               libs = [info for info in archive.infolist() if info.filename.endswith('.so')]
@@ -1064,6 +1074,7 @@ jobs:
             echo "Unexpected iOS bundle version: expected $BASE_VERSION, got $bundle_ver" >&2
             exit 1
           fi
+          [[ "$(plutil -extract FarlinkReleaseVersion raw -o - "$app_path/Info.plist")" == "$ASSET_VERSION" ]]
 
           stage="$RUNNER_TEMP/ipa-stage"
           out="$RUNNER_TEMP/ios-release"

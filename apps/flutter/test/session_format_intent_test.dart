@@ -52,6 +52,20 @@ class _FormatController extends FarlinkController {
 }
 
 void main() {
+  test('the control center describes the negotiated microphone destination and gamepad', () {
+    final m = SessionMediaState.fromCore({
+      'binding': 2, 'virtual_microphone': true, 'gamepad': 'available',
+    }).copyWith(decodedBits: 10);
+    expect(m.canToggleMicrophone, isTrue);
+    expect(m.microphoneDetail, contains('CABLE Output'));
+    expect(m.gamepad, 'available');
+    final unavailable = SessionMediaState.fromCore({
+      'binding': 3, 'microphone_unavailable': 'host_virtual_microphone_missing',
+    });
+    expect(unavailable.canToggleMicrophone, isFalse);
+    expect(unavailable.microphoneDetail, contains('VB-CABLE'));
+  });
+
   test('grant after window blur cannot start microphone uplink', () async {
     final ctrl = _FormatController();
     addTearDown(ctrl.dispose);

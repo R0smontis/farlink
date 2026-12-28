@@ -26,6 +26,7 @@ class AccountRuntime {
   bool HasOnlineRouter() const;
   bool RenameDevice(const std::string& device_id, const std::string& alias,
                     std::string* error = nullptr);
+  bool PostDisplayInvite(const nlohmann::json& invite);
   bool UpdateDeviceQuickLaunch(const std::string& device_id,
                                const std::string& quick_launch_json,
                                std::string* error = nullptr);

@@ -1,0 +1,100 @@
+package cn.crossdesk.mobile;
+
+/** Physical pixels, independent of Android's density and orientation. */
+final class HostCapturePlan {
+    interface Encoder {
+        boolean supports(int width, int height, int fps);
+    }
+
+    final int width, height, fps;
+
+    private HostCapturePlan(int width, int height, int fps) {
+        this.width = width;
+        this.height = height;
+        this.fps = fps;
+    }
+
+    private static HostCapturePlan fit(int w, int h, int longest, int shortest, int fps) {
+        double scale = Math.min(1.0, Math.min((double) longest / Math.max(w, h),
+                (double) shortest / Math.min(w, h)));
+        int width = Math.max(2, Math.min(w / 2, (int) Math.round(w * scale / 2)) * 2);
+        int height = Math.max(2, Math.min(h / 2, (int) Math.round(h * scale / 2)) * 2);
+        return new HostCapturePlan(width, height, fps);
+    }
+
+    // Keep the requested pixel tier before trying lower resolutions. Surface
+    // encoding uses the highest eligible rate at that size, including 90 Hz.
+    static HostCapturePlan surface(int w, int h, int quality, int requestedFps, Encoder codec) {
+        for (int tier = quality; tier >= 0; --tier) {
+            for (int fps : new int[]{120, 90, 60, 30}) {
+                if (fps > requestedFps) continue;
+                HostCapturePlan plan = tier(w, h, tier, fps);
+                if (codec.supports(plan.width, plan.height, fps)) return plan;
+            }
+        }
+        return null;
+    }
+
+    private static HostCapturePlan tier(int w, int h, int tier, int fps) {
+        return switch (tier) {
+            case 2 -> fit(w, h, 3840, 2160, fps);
+            case 1 -> fit(w, h, 2560, 1080, fps);
+            default -> fit(w, h, 1920, 720, fps);
+        };
+    }
+
+    static HostCapturePlan select(int w, int h, int quality, int requestedFps, Encoder codec) {
+        // Quality is the controller's existing low / medium / high wire setting.
+        // Do not limit a tall phone to the long edge of a 16:9 monitor.
+        for (int fps = requestedFps >= 60 ? 60 : 30; fps >= 30; fps -= 30) {
+            for (int tier = quality; tier >= 0; --tier) {
+                HostCapturePlan plan = tier(w, h, tier, fps);
+                if (codec.supports(plan.width, plan.height, fps)) return plan;
+            }
+        }
+        // Unknown or software-only encoders keep the previous capture budget.
+        return compatibility(w, h, quality);
+    }
+
+    static HostCapturePlan compatibility(int w, int h, int quality) {
+        return fit(w, h, 1920, quality == 0 ? 720 : 1080, 30);
+    }
+
+    // An exact divisor of the active scan rate can be paced by the
+    // display itself, e.g. 60 on a 120 Hz tablet. 90 on 120 still needs
+    // the encoder cap. Avoid two independent droppers at the same rate.
+    boolean mirrorPaces(float panelHz, float modeHz) {
+        if (fps + 1 >= panelHz) return true;
+        return modeHz > 0 && Math.abs(modeHz - Math.round(modeHz / fps) * fps) <= 1;
+    }
+
+    // Some vendors report the requested mirror mode but deliver at the
+    // panel's native rate. Verify a sustained surplus, not an output burst.
+    static final class MirrorRate {
+        private long startUs;
+        private int intervals;
+
+        boolean exceeds(int fps, long ptsUs) {
+            if (startUs == 0 || ptsUs <= startUs || ptsUs - startUs > 1_000_000L) {
+                startUs = ptsUs;
+                intervals = 0;
+                return false;
+            }
+            ++intervals;
+            long elapsed = ptsUs - startUs;
+            if (elapsed < 500_000L) return false;
+            boolean tooFast = intervals * 1_000_000L > fps * elapsed * 1.10;
+            startUs = ptsUs;
+            intervals = 0;
+            return tooFast;
+        }
+    }
+
+    // Handler deadlines use uptime milliseconds. Carry the fraction forward
+    // instead of adding 16/33 ms after every callback and accumulating jitter.
+    static long nextDeadlineUs(long previous, long nowMs, int fps) {
+        long now = nowMs * 1000;
+        long period = 1_000_000L / fps;
+        return (previous == 0 || now - previous >= period ? now : previous) + period;
+    }
+}

@@ -18,6 +18,8 @@ class SessionMediaState {
     this.turnUnavailable,
     this.turnTransports = 0,
     this.audioDataEncrypted,
+    this.gamepad,
+    this.virtualMicrophone = false,
     this.microphonePending = false,
     this.microphoneActive = false,
     this.microphoneUnavailable,
@@ -49,6 +51,8 @@ class SessionMediaState {
       turnUnavailable: text('turn_unavailable'),
       turnTransports: value['turn_transports'] as int? ?? 0,
       audioDataEncrypted: value['audio_data_encrypted'] as bool?,
+      gamepad: text('gamepad'),
+      virtualMicrophone: value['virtual_microphone'] == true,
       microphonePending: value['microphone_pending'] == true,
       microphoneActive: value['microphone_active'] == true,
       microphoneUnavailable: text('microphone_unavailable'),
@@ -74,6 +78,8 @@ class SessionMediaState {
   final String? turnUnavailable;
   final int turnTransports;
   final bool? audioDataEncrypted;
+  final String? gamepad;
+  final bool virtualMicrophone;
   final bool microphonePending;
   final bool microphoneActive;
   final String? microphoneUnavailable;
@@ -107,6 +113,8 @@ class SessionMediaState {
     turnUnavailable: turnUnavailable,
     turnTransports: turnTransports,
     audioDataEncrypted: audioDataEncrypted ?? this.audioDataEncrypted,
+    gamepad: gamepad,
+    virtualMicrophone: virtualMicrophone,
     microphonePending: microphonePending,
     microphoneActive: microphoneActive,
     microphoneUnavailable: microphoneUnavailable,
@@ -119,10 +127,12 @@ class SessionMediaState {
       (microphoneRequested || microphoneUnavailable == null);
 
   String? get microphoneDetail {
+    if (microphoneActive && virtualMicrophone) return '正在传送，请在被控端应用中将麦克风设为 CABLE Output。';
     if (microphoneActive) return '正在向被控端传送麦克风声音';
     if (microphonePending) return '等待被控端确认收到声音';
     final reason = microphoneUnavailable ?? microphoneError;
     if (reason != null) return sessionMediaReason(reason);
+    if (virtualMicrophone && hasControls) return '开启后，请在被控端应用中选择 CABLE Output。';
     return hasControls ? null : sessionMediaReason('unsupported');
   }
 
@@ -179,8 +189,10 @@ String sessionMediaReason(Object? reason) => switch (reason) {
   'session_not_allowed' || 'microphone_not_allowed' => '当前会话未获交互控制权限。',
   'encryption_required' => '需要已确认加密的会话。',
   'assistance_disabled' => '请先开启本机的远程协助。',
-  'host_playback_unavailable' => '被控端不支持播放远端麦克风。',
-  'host_microphone_disabled' => '被控端尚未允许播放远端麦克风。',
+  'host_voice_service' => '无人值守服务不接收麦克风，请在 Windows 登录后使用交互客户端。',
+  'host_virtual_microphone_missing' => '请在被控端安装 VB-CABLE，确认 CABLE Input 和 CABLE Output 均已启用，再重新连接。',
+  'host_playback_unavailable' => '被控端不支持接收远端麦克风。',
+  'host_microphone_disabled' => '请在被控端的安全设置中允许接收控制端麦克风。',
   'host_no_speaker' => '被控端没有可用的音频输出。',
   'host_microphone_busy' => '被控端正在处理另一个麦克风会话。',
   'host_microphone_stopped' => '被控端已停止播放麦克风声音。',

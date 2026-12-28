@@ -2,6 +2,7 @@ import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/incoming_session.dart';
 import 'package:farlink_app/main.dart';
+import 'package:farlink_app/ui/split_home/incoming_sessions_button.dart';
 import 'package:farlink_app/ui/split_home/windows_incoming_sessions.dart';
 import 'package:farlink_app/ui/widgets/home_icon.dart';
 import 'package:flutter/services.dart';
@@ -37,6 +38,15 @@ class _Controller extends FarlinkController {
         account: const AccountState(
           signedIn: true,
           devices: [
+            AccountDeviceEntry(
+              deviceId: '123456789',
+              alias: '我的平板',
+              name: 'Xiaomi Pad',
+              platform: 'android',
+              publicKey: 'phone-key',
+              online: true,
+              lastSeen: 1,
+            ),
             AccountDeviceEntry(
               deviceId: 'mac',
               name: 'MacBook Pro',
@@ -87,6 +97,67 @@ Future<void> _tap(WidgetTester tester, Finder button) async {
 }
 
 void main() {
+  test('verified LAN aliases and old Android placeholders resolve independently', () {
+    final row = IncomingSession.decode([
+      {
+        'remote_id': 'lan/random',
+        'account_device_id': '123456789',
+        'display_name': 'CrossDesk for Android',
+        'platform': 'android',
+        'ticket': 3,
+        'started_at_ms': 123,
+        'elapsed_seconds': 4,
+      },
+    ]).single;
+    expect(row.deviceId, '123456789');
+    expect(incomingLabel(row, null), 'Android 设备');
+    final device = AccountDeviceEntry.fromJson({
+      'device_id': '123456789', 'platform': 'android',
+      'name': 'CrossDesk Android', 'host_name': 'Xiaomi 15S Pro',
+    });
+    expect(incomingLabel(row, device), 'Xiaomi 15S Pro');
+  });
+
+  testWidgets(
+    'Mac incoming panel resolves controller aliases and excludes file connections',
+    (tester) async {
+      final ctrl = await _mount(tester, [
+        _row('files', 20, data: true),
+        _row('C-123456789', 32),
+      ]);
+      final card = find.byKey(const ValueKey('mac-incoming-card'));
+      expect(tester.getRect(card), const Rect.fromLTWH(8, 52, 224, 88));
+      expect(find.text('当前有 1 台设备正在控制此电脑'), findsOneWidget);
+      await _tap(tester, card);
+      expect(find.text('我的平板'), findsOneWidget);
+      expect(find.text('本账号设备'), findsOneWidget);
+      expect(find.text('来源 files'), findsNothing);
+      expect(find.text('00:00:32'), findsNWidgets(2));
+      const channel = MethodChannel('cn.farlink.app/native');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? message;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'showDeviceConfirmation') {
+          message = call.arguments['message'] as String;
+          return {'confirmed': false};
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await _tap(tester, find.text('断开远控'));
+      expect(message, '断开与 我的平板 的连接？');
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(card, findsOneWidget);
+      await _tap(tester, card);
+      ctrl.publish([_row('files', 20, data: true)]);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mac-incoming-page')), findsNothing);
+      expect(card, findsNothing);
+      expect(ctrl.requests, isEmpty);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
+  );
   const windows = TargetPlatformVariant({TargetPlatform.windows});
   testWidgets(
     'Windows host card tracks control sessions and restores the previous page',

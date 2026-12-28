@@ -232,6 +232,7 @@ private:
   std::unordered_map<std::string, SDL_AudioStream*> output_streams_;
   // Bookkeeping for the playback queue cap: how many bytes were trimmed from
   // the head of each stream the last time its backlog exceeded the cap.
+  std::unordered_map<std::string, uint64_t> output_last_pcm_ms_;
   std::unordered_map<std::string, uint64_t> output_stream_dropped_bytes_;
   std::unordered_map<std::string, float> output_stream_gains_;
   std::chrono::steady_clock::time_point next_audio_output_retry_{};

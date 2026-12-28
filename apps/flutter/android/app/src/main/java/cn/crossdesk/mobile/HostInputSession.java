@@ -1,7 +1,6 @@
 package cn.crossdesk.mobile;
 
 import java.util.Arrays;
-import java.util.Locale;
 
 /** Main-thread state for one approved host session. No state survives service reconnection. */
 final class HostInputSession {
@@ -12,9 +11,7 @@ final class HostInputSession {
 
     private final long ticket;
     final long startedAt;
-    private boolean allowed;
     private long readyAt;
-    private long latestWindowAt;
     private int width, height, rotation;
     private final boolean[] keys = new boolean[256];
 
@@ -29,48 +26,15 @@ final class HostInputSession {
     HostInputSession(long ticket, long startedAt) {
         this.ticket = ticket;
         this.startedAt = startedAt;
-        this.latestWindowAt = startedAt;
     }
 
     boolean owns(long candidate) {
         return candidate != 0 && candidate == ticket;
     }
 
-    static boolean ordinaryWindow(String owner, CharSequence packageName, CharSequence className) {
-        if (packageName == null || className == null || packageName.length() == 0
-                || className.length() == 0 || owner.contentEquals(packageName)) return false;
-        String pkg = packageName.toString().toLowerCase(Locale.ROOT);
-        String cls = className.toString().toLowerCase(Locale.ROOT);
-        // Without window-content access we have only window-state metadata. Reject
-        // ambiguous framework windows as well as known permission and system surfaces.
-        return !pkg.equals("android") && !pkg.contains("systemui") && !pkg.contains("settings")
-                && !pkg.contains("permission") && !pkg.contains("packageinstaller")
-                && !pkg.contains("securitycenter") && !pkg.contains("keyguard")
-                && !pkg.contains("overlay") && !pkg.contains("keychain")
-                && !pkg.contains("intentresolver") && !pkg.contains("mediaprojection")
-                && !pkg.contains("credential") && !pkg.contains("biometric")
-                && !cls.startsWith("android.") && !cls.startsWith("com.android.internal.")
-                && !cls.contains("dialog") && !cls.contains("popup") && !cls.contains("overlay")
-                && !cls.contains("permission") && !cls.contains("mediaprojection")
-                && !cls.contains("keyguard") && !cls.contains("credential")
-                && !cls.contains("biometric");
-    }
-
-    // A departing pane can announce its disappearance *after* the next
-    // Activity gained focus. That event identifies neither a new foreground
-    // window nor a grant. It must not cancel a drag or restart the settle timer.
-    boolean windowEvent(long eventAt, boolean paneDisappeared, boolean safe, long now) {
-        if (paneDisappeared || eventAt < latestWindowAt) return false;
-        latestWindowAt = eventAt;
-        window(safe, now);
-        return true;
-    }
-
-    void window(boolean safe, long now) {
+    void resetInput() {
         cancel();
         Arrays.fill(keys, false);
-        allowed = safe;
-        readyAt = now + 250; // Let window transitions and any follow-up prompts settle.
     }
 
     boolean ready(int w, int h, int orientation, long now) {
@@ -84,7 +48,7 @@ final class HostInputSession {
             height = h;
             rotation = orientation;
         }
-        return allowed && w > 1 && h > 1 && now >= readyAt;
+        return w > 1 && h > 1 && now >= readyAt;
     }
 
     Navigation key(int vk, boolean down) {
@@ -164,7 +128,7 @@ final class HostInputSession {
         if (pending != null) return null;
         if (pressed || open) {
             if (pressed && open && targetX == x && targetY == y) return null;
-            pending = new Step(x, y, targetX, targetY, open ? 24 : 1, open, pressed);
+            pending = new Step(x, y, targetX, targetY, open ? 8 : 1, open, pressed);
             x = targetX;
             y = targetY;
             open = pressed;

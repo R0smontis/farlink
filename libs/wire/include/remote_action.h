@@ -349,6 +349,10 @@ struct HostInfo {
   // Optional capability; when true, peer can accept/emit CursorState RGBA
   // bitmap payloads (RLE+Base64) cached by image_hash.
   bool supports_cursor_image;
+  // 0 = legacy speaker, 1 = VB-CABLE, 2 = cable missing, 3 = service host.
+  uint8_t voice_route;
+  // Host-issued admission generation, zero for clients without a virtual pad.
+  uint64_t gamepad_ticket;
   bool supports_microphone_playback;
   bool microphone_playback_allowed;
   bool true_color_444_ready;

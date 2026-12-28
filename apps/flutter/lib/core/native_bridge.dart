@@ -3,17 +3,60 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' show PlatformDispatcher;
 
-import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, ValueNotifier;
 import 'package:flutter/services.dart';
 
 import 'mcp/agent_session.dart';
 
 class FarlinkNativeBridge {
   static const _channel = MethodChannel('cn.farlink.app/native');
+  static final aboutView = ValueNotifier<int?>(null);
+  static Future<bool> openAboutWindow(String version) async {
+    final engine = PlatformDispatcher.instance.engineId;
+    try {
+      final id = await _channel.invokeMethod<int>('openAboutWindow', {
+        if (engine != null) 'engineId': engine,
+        'title': '关于 Farlink', 'version': version, 'width': 316.0, 'height': 396.0,
+      });
+      if (id == null) return false;
+      if (id >= 0) aboutView.value = id;
+      return true;
+    } on MissingPluginException { return false; }
+      on PlatformException { return false; }
+  }
+
+  static Future<void> closeAboutWindow() => _channel.invokeMethod<void>('closeAboutWindow');
+
   static int _nextShellToken = 0;
   static int allocateShellToken() => ++_nextShellToken;
 
   static bool get isMobile => Platform.isAndroid || Platform.isIOS;
+
+  static Future<Map<String, dynamic>?> videoPullStats(String remoteId, int textureId) async {
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(
+        'videoPullStats',
+        {'remoteId': remoteId, 'textureId': textureId},
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static Future<bool> isSessionWindowOrdered(int viewId) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+        'isSessionWindowOrdered',
+        {'viewId': viewId},
+      ) == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   static void Function(String method, Map<String, dynamic> args)?
   _mobileHandler;
@@ -83,6 +126,8 @@ class FarlinkNativeBridge {
       switch (call.method) {
         case 'onSessionWindowCloseRequested':
           _onSessionWindowCloseRequested?.call();
+        case 'onAboutWindowClosed':
+          if (call.arguments == aboutView.value) aboutView.value = null;
         case 'onFileTransferWindowCloseRequested':
           _onFileTransferWindowCloseRequested?.call();
         case 'onSessionFullscreenChanged':
@@ -306,8 +351,10 @@ class FarlinkNativeBridge {
     required int preset,
     required int fps,
     String savedDeviceId = '',
+    bool accountTrustOnly = false,
   }) async =>
       (await _channel.invokeMethod<int>('mobileConnect', {
+        if (accountTrustOnly) 'accountTrustOnly': true,
         'connectionMode': connectionMode,
         'preset': preset,
         'fps': fps,
@@ -742,25 +789,26 @@ class FarlinkNativeBridge {
     }
   }
 
-  static Future<Map<String, dynamic>> mobileCheckUpdate({
-    String? currentVersion,
-    String? channel,
-  }) async {
-    if (!Platform.isAndroid) return const {'status': 'failed'};
+  static Future<Map<String, dynamic>> mobileCheckUpdate() async {
+    if (!isMobile) return const {'status': 'failed'};
     try {
-      return await _channel.invokeMapMethod<String, dynamic>(
-            'mobileCheckUpdate',
-            {
-              if (currentVersion != null && currentVersion.isNotEmpty)
-                'currentVersion': currentVersion,
-              if (channel != null && channel.isNotEmpty) 'channel': channel,
-            },
-          ) ??
+      return await _channel.invokeMapMethod<String, dynamic>('mobileCheckUpdate') ??
           const {'status': 'failed'};
     } on MissingPluginException {
       return const {'status': 'failed'};
     } on PlatformException {
       return const {'status': 'failed'};
+    }
+  }
+
+  static Future<bool> mobileOpenUpdateRelease() async {
+    if (!Platform.isIOS) return false;
+    try {
+      return await _channel.invokeMethod<bool>('mobileOpenUpdateRelease') == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
     }
   }
 

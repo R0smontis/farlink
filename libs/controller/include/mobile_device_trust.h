@@ -31,6 +31,9 @@ class DeviceTrustIdentity {
   const std::string& PublicKey() const;
   const std::string& Fingerprint() const;
   std::string Sign(std::string_view transcript) const;
+  // Keep JSON and OpenSSL implementation details out of the iOS bridge.
+  std::optional<std::string> VerifyDisplayInvite(std::string_view message,
+      std::string_view local_id) const noexcept;
   std::string ProveTrust(std::string_view nonce, const std::string& device_id,
                         const std::string& name) const;
   // Compact JSON proof using this identity and the canonical account-bind transcript.

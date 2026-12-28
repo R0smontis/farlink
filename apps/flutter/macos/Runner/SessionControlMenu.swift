@@ -27,8 +27,9 @@ final class SessionControlMenus {
         self.active?.cancel()
         let popup = SessionControlMenu(token: token, args: args, channel: self.channel)
         self.active = popup
-        // Return to the run loop before entering AppKit's tracking loop.
-        DispatchQueue.main.async { [weak self, weak target, weak window] in
+        // Enter tracking outside the main dispatch queue. Keep the queue
+        // available for Flutter, display replies and other session windows.
+        FarlinkPlatformRunLoop.perform { [weak self, weak target, weak window] in
           guard let self, self.active === popup, let target, let window,
                 target.window === window, window.isVisible else {
             if self?.active === popup { self?.active = nil }

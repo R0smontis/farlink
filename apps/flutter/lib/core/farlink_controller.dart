@@ -25,6 +25,7 @@ import 'native_bridge.dart';
 import 'route_preferences.dart';
 import 'server_certificate.dart';
 import 'signaling_binding.dart';
+import 'wireless_display.dart';
 
 typedef AndroidFileLink = ({
   Future<bool> Function(String, Map<String, dynamic>) command,
@@ -209,6 +210,7 @@ class FarlinkAppState {
     this.themeMode = FarlinkThemeMode.light,
     this.accentColor = FarlinkAccent.glacierBlue,
     this.activeSessionId,
+    this.preparingDisplay = false,
     this.sessionViewId,
     this.fileTransferViewId,
     this.fileTransferRemoteId,
@@ -230,6 +232,7 @@ class FarlinkAppState {
     this.skipCloseSessionConfirm = false,
     this.closeToTray = true,
     this.activeTextureId,
+    this.videoPullStats,
     this.pendingError,
     this.latestToast,
     this.sessionOverrides = const {},
@@ -271,6 +274,7 @@ class FarlinkAppState {
   final FarlinkAccent accentColor;
   List<BitrateTier> get bitrateTiers => snapshot.local.preferences.bitrateTiers ?? defaultBitrateTiers;
   final String? activeSessionId;
+  final bool preparingDisplay;
   final int? sessionViewId;
   final int? fileTransferViewId;
   final String? fileTransferRemoteId;
@@ -294,6 +298,7 @@ class FarlinkAppState {
   final bool skipCloseSessionConfirm;
   final bool closeToTray;
   final int? activeTextureId;
+  final VideoPullStats? videoPullStats;
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
   final Map<String, RemoteSessionState> sessionOverrides;
@@ -450,8 +455,12 @@ class FarlinkAppState {
     }
     final preferences = next.local.preferences;
     final overlayChanged = preferences.showNetworkOverlay != snapshot.local.preferences.showNetworkOverlay;
+    final previousVideo = videoPullStats == null ? null : _activeInputSession;
     return copyWith(
       snapshot: next,
+      clearVideoPullStats: previousVideo != null && !next.sessions.any((row) =>
+          row.remoteId == previousVideo.remoteId && row.isConnected &&
+          row.media.binding == previousVideo.media.binding),
       selectedDeviceId: selectedDeviceId ?? firstId,
       section: nextSection,
       themeMode: FarlinkThemeMode.values.asNameMap()[preferences.themeMode],
@@ -475,6 +484,7 @@ class FarlinkAppState {
     FarlinkThemeMode? themeMode,
     FarlinkAccent? accentColor,
     String? activeSessionId,
+    bool? preparingDisplay,
     bool clearActiveSession = false,
     int? sessionViewId,
     bool clearSessionViewId = false,
@@ -502,6 +512,8 @@ class FarlinkAppState {
     bool? closeToTray,
     int? activeTextureId,
     bool clearTextureId = false,
+    VideoPullStats? videoPullStats,
+    bool clearVideoPullStats = false,
     ConnectErrorReport? pendingError,
     bool clearError = false,
     ToastMessage? latestToast,
@@ -520,6 +532,7 @@ class FarlinkAppState {
       quickLaunchByDevice: quickLaunchByDevice ?? this.quickLaunchByDevice,
       themeMode: themeMode ?? this.themeMode,
       accentColor: accentColor ?? this.accentColor,
+      preparingDisplay: !clearActiveSession && (preparingDisplay ?? this.preparingDisplay),
       activeSessionId: clearActiveSession
           ? null
           : (activeSessionId ?? this.activeSessionId),
@@ -561,6 +574,11 @@ class FarlinkAppState {
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
+      videoPullStats: clearVideoPullStats || clearTextureId || clearActiveSession ||
+              (activeTextureId != null && activeTextureId != this.activeTextureId) ||
+              (activeSessionId != null && activeSessionId != this.activeSessionId)
+          ? null
+          : videoPullStats ?? this.videoPullStats,
       pendingError: clearError ? null : (pendingError ?? this.pendingError),
       latestToast: clearToast ? null : (latestToast ?? this.latestToast),
       sessionOverrides: sessionOverrides ?? this.sessionOverrides,
@@ -995,6 +1013,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   FarlinkCoreFfi? _ffi;
   bool _sessionHandlersRegistered = false;
   Timer? _tickTimer;
+  Timer? _microphoneTimer;
   int _lastVersion = -1;
   int _toastSeq = 0;
   bool _userNavigated = false;
@@ -1003,6 +1022,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   bool _mobileReady = false;
   int _nextAttempt = 0;
   int? _mobileAttempt;
+  final _displayInbox = DisplayInviteInbox();
+  bool _checkingInvite = false;
+  int _signalEpoch = 0;
+  DisplayStartup? _displayStartup;
+  int? _activeDisplayAttempt;
+  Timer? _displayTimeout;
   int _fileBinding = 0;
   ValueChanged<Map<String, dynamic>>? _onFiles;
   bool get supportsAndroidFiles => _mobilePlatform == 'android';
@@ -1199,8 +1224,83 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
   }
 
+  bool get _mobileDisplayIdle => mounted && _mobileReady && _mobileAttempt == null &&
+      state.activeSessionId == null && !state.appLocked && !state.snapshot.account.busy &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  Future<void> _receiveDisplayInvite(Map<String, dynamic> event) async {
+    if (_checkingInvite || !_mobileDisplayIdle) return;
+    int now() => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final invite = _displayInbox.take(event, state.snapshot, now());
+    if (invite == null) return;
+    final owner = state.snapshot.account;
+    final epoch = _signalEpoch;
+    final nextAttempt = _nextAttempt;
+    _checkingInvite = true;
+    try {
+      // Never use the cached roster alone as consent to connect. It can
+      // remain stale after a revocation or while the phone is suspended.
+      final trusted = await loadMobileTrustedDevices().timeout(const Duration(seconds: 12));
+      if (!_mobileDisplayIdle || epoch != _signalEpoch || _nextAttempt != nextAttempt ||
+          !invite.eligible(state.snapshot, now()) || !invite.trustedBy(trusted)) {
+        return;
+      }
+      final current = state.snapshot.account;
+      if (current.username != owner.username || current.serverHost != owner.serverHost ||
+          current.serverPort != owner.serverPort) {
+        return;
+      }
+      unawaited(_connectMobile(remoteId: invite.from, password: '',
+          rememberPassword: false, viewOnly: false, displayInvite: invite));
+    } catch (_) {
+      if (mounted && _mobileDisplayIdle && epoch == _signalEpoch) {
+        emitToast('暂时无法验证副屏设备，请检查账号连接', isError: true);
+      }
+    } finally {
+      _checkingInvite = false;
+    }
+  }
+
+  void _clearDisplayStartup() {
+    _displayTimeout?.cancel();
+    _displayTimeout = null;
+    _displayStartup = null;
+  }
+
+  void _abortDisplay(DisplayStartup startup, String message) {
+    if (!mounted || _displayStartup != startup || _mobileAttempt != startup.attempt) return;
+    _clearDisplayStartup();
+    // Do not fall through to an ordinary primary-display session.
+    unawaited(disconnectActiveSession());
+    emitToast(message, isError: true);
+  }
+
+  Future<void> _advanceDisplay(DisplayStartup startup, Map<String, dynamic> event) async {
+    final session = state.activeSession;
+    if (session == null || _mobileAttempt != startup.attempt || _displayStartup != startup) return;
+    switch (startup.advance(session, event)) {
+      case null:
+        return;
+      case DisplayFailed(:final message):
+        _abortDisplay(startup, message);
+      case DisplayCommand(:final action, :final args):
+        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+            !await _runMobileCommand(startup.attempt, action, args)) {
+          _abortDisplay(startup, '无法启用无线副屏，请保持 Farlink 在前台并重试');
+        }
+      case DisplayReady():
+        _activeDisplayAttempt = startup.attempt;
+        _clearDisplayStartup();
+        state = state.copyWith(preparingDisplay: false);
+    }
+  }
+
   void _onMobileEvent(String method, Map<String, dynamic> args) {
     if (!mounted) return;
+    if (method == 'mobileDisplayInvite') {
+      unawaited(_receiveDisplayInvite(args));
+      return;
+    }
     if (method == 'mobileFiles') {
       if (args['binding'] == _fileBinding) _onFiles?.call(args);
       return;
@@ -1229,6 +1329,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
     if (method == 'mobileSignal') {
       final prevSignal = _mobileSignal;
+      if (args['status'] != prevSignal || args['deviceId'] != _mobileDeviceId) ++_signalEpoch;
       _mobileSignal = args['status'] as String? ?? 'closed';
       _mobileDeviceId = args['deviceId'] as String? ?? '';
       if (args['trustedCertFingerprint'] case final String fp) {
@@ -1291,6 +1392,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final errorDetail = (args['error'] as String?)?.trim() ?? '';
     final rejected = args['credentialRejected'] as bool?;
     final name = (args['displayName'] as String?)?.trim() ?? '';
+    // A desktop-initiated display has no mobile reconnect screen. Retire
+    // this attempt so the next invitation can open a fresh virtual screen.
+    if (_activeDisplayAttempt == attempt &&
+        (status == 'closed' || status == 'failed' || status == 'disconnected' ||
+            args['host_disconnected'] == true)) {
+      unawaited(disconnectActiveSession());
+      return;
+    }
     if (status == 'closed' || status == 'disconnected' || status == 'failed') {
       _pressedKeys.clear();
       _pressedKeyPeer = null;
@@ -1393,7 +1502,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             : null,
       ),
     );
-    if (args.containsKey('traversal') || args.containsKey('supportsVideoSettings') || status != null) {
+    if (_displayStartup case final startup?) {
+      unawaited(_advanceDisplay(startup, args));
+    }
+    if (!state.preparingDisplay && (args.containsKey('traversal') ||
+        args.containsKey('supportsVideoSettings') || status != null)) {
       _syncRouteQuality(state.activeSession);
     }
   }
@@ -1406,14 +1519,20 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     required String password,
     required bool rememberPassword,
     required bool viewOnly,
+    DisplayInvite? displayInvite,
   }) async {
     if (!_mobileReady || _mobileAttempt != null) return;
     final attempt = ++_nextAttempt;
     _mobileAttempt = attempt;
+    if (displayInvite != null) {
+      final startup = _displayStartup = DisplayStartup(attempt, displayInvite);
+      _displayTimeout = Timer(const Duration(seconds: 40),
+          () => _abortDisplay(startup, '无线副屏连接超时，请在 Mac 上检查权限与连接确认'));
+    }
     final id = host.isEmpty ? remoteId : 'lan/$attempt';
     final device = _deviceForSession(remoteId, savedDeviceId, host, port);
     final key = _routeKey(device?.id ?? (host.isEmpty ? remoteId : 'lan:$host:$port'));
-    final mode = host.isNotEmpty ? 'direct' : device != null
+    final mode = displayInvite != null ? 'auto' : host.isNotEmpty ? 'direct' : device != null
         ? connectionPreference(device).mode : _routes.connection(key)?.mode ?? 'auto';
     final fallback = RouteQuality(_mobileSavedQualityPreset, _mobileSavedTargetFps);
     final firstRoute = host.isNotEmpty ? 'lan' : mode == 'p2p' ? 'direct' : 'relay';
@@ -1450,12 +1569,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     state = state.copyWith(
       activeSessionId: id,
+      preparingDisplay: displayInvite != null,
       clearError: true,
       clearTextureId: true,
       sessionOverrides: {id: session},
     );
     try {
       final texture = await FarlinkNativeBridge.connectMobile(
+        accountTrustOnly: displayInvite != null,
         connectionMode: mode,
         preset: profile.preset,
         fps: profile.fps,
@@ -1473,6 +1594,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       }
     } catch (error) {
       if (mounted && _mobileAttempt == attempt) {
+        if (_displayStartup case final startup?) {
+          _abortDisplay(startup, '无法连接无线副屏，请检查 Mac 的同账号控制设置');
+          return;
+        }
         _updateSessionOverride(id, (s) => s.copyWith(status: 'failed'));
         if (_mobileFailureNotifiedAttempt != attempt) {
           _mobileFailureNotifiedAttempt = attempt;
@@ -1676,7 +1801,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         final routerName = (res['router_name'] as String? ?? '').trim();
         final message = (res['message'] as String? ?? '').trim();
         final error = (res['error'] as String? ?? '').trim();
-        if (op == 'wake_device') {
+        if (op == 'wireless_display') {
+          if (ok) {
+            emitToast('无线副屏已开启');
+          } else {
+            emitToast(switch (error) {
+              'offline' => '移动设备已离线',
+              'rate_limited' => '请求过于频繁，请稍后重试',
+              'timeout' => '副屏连接超时，请在移动设备上打开新版 Farlink 并保持前台运行',
+              _ => '无法连接副屏，请检查账号同步和同账号控制设置',
+            }, isError: true);
+          }
+        } else if (op == 'wake_device') {
           if (ok) {
             final title = route == 'router'
                 ? '已通过路由端发送远程开机包'
@@ -3236,7 +3372,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       'network_proxy', proxy, (p) => p.proxy, wire: proxy.toJson());
 
   void checkForUpdate() {
-    if (state.mobileViewer && Platform.isAndroid) {
+    if (state.mobileViewer && (Platform.isAndroid || Platform.isIOS)) {
       unawaited(checkMobileUpdate());
       return;
     }
@@ -3262,24 +3398,23 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }
 
   Future<void> checkMobileUpdate() async {
-    if (!Platform.isAndroid) return;
+    if (!FarlinkNativeBridge.isMobile) return;
+    final previous = state.mobileUpdate;
+    if (previous.checkStatus == 'checking' ||
+        previous.downloadStatus == 'downloading' ||
+        previous.downloadStatus == 'verifying') {
+      return;
+    }
     state = state.copyWith(
-      mobileUpdate: state.mobileUpdate.copyWith(
-        checkStatus: 'checking',
-        error: '',
-      ),
+      mobileUpdate: const MobileUpdateState(checkStatus: 'checking'),
     );
-    final res = await FarlinkNativeBridge.mobileCheckUpdate(
-      currentVersion: state.snapshot.local.version,
-    );
+    final res = await FarlinkNativeBridge.mobileCheckUpdate();
     if (!mounted) return;
     final status = (res['status'] as String? ?? 'failed').trim();
     final downloadUrl = (res['downloadUrl'] as String? ?? '').trim();
-    final fileName = downloadUrl.isNotEmpty
-        ? Uri.tryParse(downloadUrl)?.pathSegments.lastOrNull ?? 'farlink-update.apk'
-        : 'farlink-update.apk';
+    final fileName = Uri.tryParse(downloadUrl)?.pathSegments.lastOrNull ?? '';
     state = state.copyWith(
-      mobileUpdate: state.mobileUpdate.copyWith(
+      mobileUpdate: MobileUpdateState(
         checkStatus: status,
         tag: (res['tag'] as String? ?? '').trim(),
         version: (res['version'] as String? ?? '').trim(),
@@ -3293,9 +3428,15 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
   }
 
+  Future<void> openMobileUpdateRelease() async {
+    if (state.mobileUpdate.checkStatus != 'available') return;
+    final opened = await FarlinkNativeBridge.mobileOpenUpdateRelease();
+    if (mounted && !opened) emitToast('无法打开发布页', isError: true);
+  }
+
   Future<void> downloadAndInstallMobileUpdate() async {
     final info = state.mobileUpdate;
-    if (info.downloadUrl.isEmpty) return;
+    if (!Platform.isAndroid || info.checkStatus != 'available' || info.downloadUrl.isEmpty) return;
     state = state.copyWith(
       mobileUpdate: info.copyWith(
         downloadStatus: 'downloading',
@@ -3601,6 +3742,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   Future<void> disconnectActiveSession({bool keepVirtualDisplay = false}) async {
     final id = state.activeSessionId;
     if (id == null) return;
+    _activeDisplayAttempt = null;
+    _clearDisplayStartup();
     if (keepVirtualDisplay) {
       if (state.mobileViewer) {
         final attempt = _mobileAttempt;
@@ -5469,6 +5612,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final response = sendSessionMediaRequest(remoteId, {
       'op': 'set_microphone', 'media_binding': binding, 'enabled': true,
     });
+    // Input is 10 ms PCM. Do not bundle six frames behind a snapshot or
+    // increase the polling frequency of unrelated core operations.
+    if (response?['ok'] == true && _ffi != null) {
+      _microphoneTimer?.cancel();
+      _microphoneTimer = Timer.periodic(const Duration(milliseconds: 10), (timer) {
+        if (_ffi?.pumpMicrophone() != true) timer.cancel();
+      });
+    }
     _pullSnapshot(force: true);
     if (response?['ok'] != true) {
       emitToast(sessionMediaReason(response?['error']), isError: true);
@@ -5815,6 +5966,32 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _pullSnapshot(force: true);
   }
 
+  void inviteWirelessDisplay(String deviceId) {
+    final snapshot = state.snapshot;
+    if (state.appLocked || !snapshot.account.signedIn ||
+        snapshot.local.platform != 'macos') {
+      return;
+    }
+    final device = snapshot.account.devices.where((d) =>
+        d.deviceId == deviceId && d.deviceId != snapshot.local.deviceId &&
+        (d.platform == 'android' || d.platform == 'ios')).firstOrNull;
+    if (device == null || device.displayInvitePending ||
+        snapshot.incomingSessions.any((s) => s.displayDeviceId == deviceId)) {
+      return;
+    }
+    final rc = _ffi?.updateSettingsJson(jsonEncode({'wireless_display': deviceId}));
+    if (rc != 0) {
+      emitToast(switch (rc) {
+        -4 => '请开启远程协助和同账号控制，并确认移动设备已受信任',
+        -5 => '请在系统设置中允许 Farlink 录制屏幕',
+        -6 => '已达到本机的虚拟屏幕上限',
+        -7 => '正在连接该设备',
+        _ => '移动设备不可用，请检查信令连接并刷新列表',
+      }, isError: true);
+    }
+    _pullSnapshot(force: true);
+  }
+
   bool disconnectIncoming(String id, int ticket) {
     final rows = state.snapshot.incomingSessions;
     if (!rows.any((row) => row.remoteId == id && row.ticket == ticket && row.canDisconnect)) {
@@ -5866,6 +6043,43 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
   }
 
+  Map<String, dynamic>? agentWorkspaceCommand(
+    AgentBinding binding,
+    Map<String, dynamic> command,
+  ) {
+    if (!mounted || state.mobileViewer) return null;
+    if (command['op'] != 'agent_discard') {
+      if (state.appLocked ||
+          !const {'agent_automation', 'agent_files', 'agent_result'}.contains(command['op'])) {
+        return null;
+      }
+      final target = agentTarget();
+      if (target == null || target.binding != binding || !target.keyboard) return null;
+    }
+    return sendSessionMediaRequest(binding.remote, {
+      ...command,
+      'media_binding': binding.media,
+    });
+  }
+
+  Map<String, dynamic> agentSessionInfo() {
+    final session = state.activeKeyboardSession;
+    if (session == null) return {};
+    final network = session.network;
+    return {
+      'platform': session.platform,
+      'version': network.remoteVersion,
+      'fps': session.fps,
+      'receive_fps': network.receiveFps,
+      'raster_fps': network.rasterFps,
+      'rtt_ms': network.rttMs,
+      'frame_latency_ms': network.frameLatencyMs,
+      'bitrate_bps': network.videoBitrateBps,
+      'codec': network.codecName,
+      'encrypted': network.encrypted,
+    };
+  }
+
   bool sendAgentText(AgentBinding binding, String text) {
     final target = agentTarget();
     if (target == null || target.binding != binding || !target.keyboard) {
@@ -5913,6 +6127,36 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     _buttonTarget = null;
   }
 
+  bool _readingVideoStats = false;
+
+  Future<void> refreshVideoPullStats() async {
+    if (_readingVideoStats || !mounted) return;
+    final texture = state.activeTextureId;
+    final session = state.activeSession;
+    if (texture == null || session == null || !session.isConnected) return;
+    _readingVideoStats = true;
+    try {
+      final data = await FarlinkNativeBridge.videoPullStats(session.remoteId, texture);
+      if (!mounted || state.activeTextureId != texture) return;
+      final active = state.activeSession;
+      if (active == null || !active.isConnected || active.remoteId != session.remoteId ||
+          active.media.binding != session.media.binding) {
+        return;
+      }
+      final VideoPullStats? stats = data == null ? null : (
+        fps: data['fps'] as int,
+        skipped: data['skipped'] as int,
+        waitMs: (data['waitMs'] as num?)?.toDouble(),
+        maxGapMs: (data['maxGapMs'] as num?)?.toDouble(),
+      );
+      if (stats != state.videoPullStats) {
+        state = state.copyWith(videoPullStats: stats, clearVideoPullStats: stats == null);
+      }
+    } finally {
+      _readingVideoStats = false;
+    }
+  }
+
   String sessionNetworkSummary({
     double? avgRttMs,
     double? maxRttMs,
@@ -5928,7 +6172,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
     final format = s.width > 0 && s.height > 0 ? '${s.width}×${s.height}' : '未知';
     final frames = formatVideoRates(
-      s.network.receiveFps, s.fps, s.network.rasterFps, s.network.playoutWaitMs,
+      s.network.receiveFps, s.fps, state.videoPullStats?.fps ?? s.network.rasterFps, s.network.playoutWaitMs,
     );
     final rttNow = s.network.rttMs != null
         ? '${s.network.rttMs!.toStringAsFixed(0)} ms'
@@ -5970,6 +6214,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       if (s.media.turnDetail case final turn?) '单次中转: $turn',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax | 帧延时: ${s.network.frameLatencyMs != null ? '${s.network.frameLatencyMs!.toStringAsFixed(1)} ms' : '未知'}',
       '帧率: $frames | 丢包率: $loss | 带宽占用: $bw',
+      if (state.videoPullStats case final stats?) formatVideoPullStats(stats),
       '画质: $format · $qualityLabel | 编码模式: $encMode | 编解码器: $codec ($encKind/$decKind) | 采集方式: ${s.network.captureMethod ?? '未知'}',
     ].join('\n');
   }
@@ -5994,7 +6239,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   @override
   void dispose() {
+    _clearDisplayStartup();
     _tickTimer?.cancel();
+    _microphoneTimer?.cancel();
     final closingId = state.activeSessionId;
     if (closingId != null && state.sessionViewId != null) {
       unawaited(_saveCurrentSessionWindowFrame(closingId));

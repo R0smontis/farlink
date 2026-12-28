@@ -819,6 +819,7 @@ HCURSOR BitmapCursor(const flutter::EncodableMap& args,
 }
 
 constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
+constexpr wchar_t kAboutWindowClassName[] = L"FARLINK_ABOUT_WINDOW";
 constexpr wchar_t kFileTransferWindowClassName[] = L"FARLINK_FILE_TRANSFER_WINDOW";
 constexpr UINT kInterceptedKeyMessage = WM_APP + 102;
 }  // namespace
@@ -1275,7 +1276,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
     const wchar_t* class_name = kind_ == WindowKind::kSession
                                     ? kSessionWindowClassName
-                                    : kFileTransferWindowClassName;
+                                    : kind_ == WindowKind::kAbout ? kAboutWindowClassName : kFileTransferWindowClassName;
     if (!RegisterAuxiliaryClass(class_name)) return false;
 
     const HMONITOR monitor = origin
@@ -1293,7 +1294,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
     const int work_w = std::max(1, static_cast<int>(work.right - work.left));
     const int work_h = std::max(1, static_cast<int>(work.bottom - work.top));
-    const int min_w_px = static_cast<int>(std::lround(480.0 * scale));
+    const int min_w_px = static_cast<int>(std::lround((kind_ == WindowKind::kAbout ? 280.0 : 480.0) * scale));
     const int min_h_px = static_cast<int>(std::lround(320.0 * scale));
     const int max_w_px = std::max(min_w_px, static_cast<int>(std::floor(work_w * 0.85)));
     const int max_h_px = std::max(min_h_px, static_cast<int>(std::floor(work_h * 0.85)));
@@ -1315,20 +1316,20 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     last_maximized_ = false;
     user_frame_restored_ =
         kind_ == WindowKind::kSession && origin.has_value();
-    min_width_dips_ = 480;
+    min_width_dips_ = kind_ == WindowKind::kAbout ? 280 : 480;
     min_height_dips_ = 320;
     saved_small_rect_.reset();
     pre_fullscreen_rect_.reset();
 
     HWND created = CreateWindowExW(
         0, class_name, wide_title.c_str(),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, origin_x, origin_y, target_w,
+        (kind_ == WindowKind::kAbout ? WS_CAPTION | WS_SYSMENU : WS_OVERLAPPEDWINDOW) | WS_CLIPCHILDREN, origin_x, origin_y, target_w,
         target_h, nullptr, nullptr, GetModuleHandleW(nullptr), this);
     if (!created) return false;
 
     if (kind_ == WindowKind::kSession) {
       ApplyDarkFrameAndExtendTop(hwnd_);
-    } else {
+    } else if (kind_ == WindowKind::kFileTransfer) {
       // Flutter paints the transfer title and toolbar in the same row.
       // Keep the OS frame for snapping, resizing and the system menu.
       const MARGINS margins{0, 0, 1, 0};
@@ -1601,6 +1602,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
                          LPARAM lparam) noexcept {
     switch (message) {
       case WM_NCCALCSIZE: {
+        if (kind_ == WindowKind::kAbout) break;
         if (wparam == TRUE) {
           auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
           if (fullscreen_) {
@@ -1629,6 +1631,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_NCACTIVATE: {
+        if (kind_ == WindowKind::kAbout) break;
         if (!IsIconic(hwnd)) {
           return 1;
         }
@@ -1636,6 +1639,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_NCHITTEST: {
+        if (kind_ == WindowKind::kAbout) break;
         const LRESULT def_hit = DefWindowProcW(hwnd, message, wparam, lparam);
         if (def_hit == HTCLIENT && !fullscreen_ && !IsZoomed(hwnd)) {
           RECT wr{};
@@ -1755,7 +1759,12 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
       case WM_CLOSE: {
         if (!programmatic_close_) {
-          if (kind_ == WindowKind::kFileTransfer) {
+          if (kind_ == WindowKind::kAbout) {
+            const auto closed_id = view_id_;
+            Close();
+            if (closed_id) channel_->InvokeMethod("onAboutWindowClosed",
+                std::make_unique<flutter::EncodableValue>(*closed_id));
+          } else if (kind_ == WindowKind::kFileTransfer) {
             Close();
             channel_->InvokeMethod("onFileTransferWindowCloseRequested", nullptr);
           } else {
@@ -1880,6 +1889,7 @@ FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
   CloseSessionWindow();
+  about_window_.reset();
   file_transfer_window_.reset();
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   while (!registrations_.empty()) {
@@ -1904,7 +1914,8 @@ HWND FarlinkNativePlugin::ActiveTargetWindow() const {
 std::optional<int64_t> FarlinkNativePlugin::OpenAuxiliaryWindow(
     WindowKind kind, int64_t engine_id, const std::string& title,
     double width, double height, std::optional<POINT> origin) {
-  auto& window = kind == WindowKind::kSession ? session_window_ : file_transfer_window_;
+  auto& window = kind == WindowKind::kSession ? session_window_ :
+      kind == WindowKind::kAbout ? about_window_ : file_transfer_window_;
   if (!window) {
     if (kind == WindowKind::kSession) pointer_->Reset();
     window = std::make_unique<AuxiliaryWindow>(kind, channel_.get());
@@ -2166,7 +2177,13 @@ void FarlinkNativePlugin::HandleMethodCall(
     result->Success(flutter::EncodableValue(accepted));
     return;
   }
-  if (call.method_name() == "openSessionWindow" || call.method_name() == "openFileTransferWindow") {
+  if (call.method_name() == "closeAboutWindow") {
+    if (about_window_ && about_window_->hwnd()) PostMessageW(about_window_->hwnd(), WM_CLOSE, 0, 0);
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "openSessionWindow" || call.method_name() == "openFileTransferWindow" ||
+      call.method_name() == "openAboutWindow") {
     const bool session = call.method_name() == "openSessionWindow";
     int64_t engine_id = 0;
     std::string title = "Farlink";
@@ -2192,7 +2209,7 @@ void FarlinkNativePlugin::HandleMethodCall(
       origin = POINT{std::lround(x), std::lround(y)};
     }
     const auto view_id = OpenAuxiliaryWindow(
-        session ? WindowKind::kSession : WindowKind::kFileTransfer,
+        session ? WindowKind::kSession : call.method_name() == "openAboutWindow" ? WindowKind::kAbout : WindowKind::kFileTransfer,
         engine_id, title, width, height, origin);
     if (view_id.has_value()) {
       result->Success(flutter::EncodableValue(*view_id));

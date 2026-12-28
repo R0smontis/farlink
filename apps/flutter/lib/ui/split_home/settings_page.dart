@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -21,7 +22,6 @@ import '../../theme/farlink_theme.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/server_certificate_dialog.dart';
 import '../dialogs/signaling_binding_dialog.dart';
-import '../session/floating_ball.dart';
 import '../session/keyboard_shortcut_settings.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/settings_dropdown.dart';
@@ -32,9 +32,10 @@ import 'windows_home_layout.dart';
 /// Unified Windows-style embedded Settings page (`13-win-settings-general.png` &
 /// `14-win-settings-security.png` + `04-settings-keyboard.png` / `05-settings-network.png`).
 class SettingsPage extends ConsumerStatefulWidget {
-  const SettingsPage({super.key, this.initialTab = 0});
+  const SettingsPage({super.key, this.initialTab = 0, this.updateAnchor});
 
   final int initialTab;
+  final Key? updateAnchor;
 
   @override
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
@@ -666,7 +667,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         'current' => '当前已是最新版本（${local.version}）。',
         'available' => '发现新版本 ${mu.tag.isNotEmpty ? mu.tag : mu.version}。',
         'failed' => mu.error.isNotEmpty ? '检查更新失败：${mu.error}' : '检查更新失败，请稍后重试。',
-        _ => '当前版本 ${local.version}，点击检查并自动下载安装包。',
+        _ => '当前版本 ${local.version}',
       };
       final mobileDownloading =
           mu.downloadStatus == 'downloading' || mu.downloadStatus == 'verifying';
@@ -689,7 +690,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ],
           ),
-          if (isAndroid) ...[
+          if (isAndroid || Platform.isIOS) ...[
             const SizedBox(height: 10),
             _WinCard(
               isDark: isDark,
@@ -780,7 +781,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 : ctrl.checkForUpdate,
                             child: const Text('检查更新'),
                           ),
-                          if (mu.checkStatus == 'available' &&
+                          if (Platform.isIOS && mu.checkStatus == 'available' &&
+                              mu.releaseUrl.isNotEmpty)
+                            ShadButton(
+                              size: ShadButtonSize.sm,
+                              onPressed: ctrl.openMobileUpdateRelease,
+                              child: const Text('查看发布页'),
+                            ),
+                          if (isAndroid && mu.checkStatus == 'available' &&
                               mu.downloadUrl.isNotEmpty &&
                               !mobileDownloading &&
                               mu.downloadStatus != 'needs_permission')
@@ -795,7 +803,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               onPressed: ctrl.cancelMobileUpdateDownload,
                               child: const Text('取消下载'),
                             ),
-                          if (mu.downloadStatus == 'needs_permission')
+                          if (isAndroid && mu.downloadStatus == 'needs_permission')
                             ShadButton(
                               size: ShadButtonSize.sm,
                               onPressed: ctrl.installPendingMobileUpdate,
@@ -827,12 +835,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         (dlStatus == 'failed' && (preferences.updateError ?? '').isNotEmpty);
 
     final windows = WindowsHome.enabled;
-    final about = _SettingsLinkRow(
-      icon: HomeGlyph.about,
-      title: '关于 Farlink',
-      detail: '版本 ${local.version}',
-      onPressed: () => showFarlinkAboutDialog(context, local),
-    );
     final confirmClose = _WinSwitchRow(
       icon: windows ? HomeGlyph.logout : null,
       indentWithoutIcon: true,
@@ -909,6 +911,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           isDark: isDark,
           children: [
             _WinSwitchRow(
+              key: widget.updateAnchor,
               icon: HomeGlyph.update,
               title: '自动检查更新',
               subtitle: updateDetail,
@@ -1032,7 +1035,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   },
                 ),
               ),
-            if (!windows) about,
           ],
         ),
         _cardGap,
@@ -1078,8 +1080,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           _WinCard(isDark: isDark, children: [confirmClose]),
           _cardGap,
           appearanceCard,
-          _cardGap,
-          _WinCard(isDark: isDark, children: [about]),
         ],
       ],
     );
@@ -1236,10 +1236,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               _WinSwitchRow(
                 icon: HomeGlyph.mic,
-                title: '允许播放控制端麦克风',
-                subtitle: playbackBlock == null
-                    ? '仅在本次运行期间有效。关闭会立即停止播放。'
-                    : sessionMediaReason(playbackBlock),
+                title: Platform.isWindows ? '允许接收控制端麦克风' : '允许播放控制端麦克风',
+                subtitle: playbackBlock != null
+                    ? sessionMediaReason(playbackBlock)
+                    : Platform.isWindows
+                        ? '仅本次运行有效。应用中选择 CABLE Output 作为麦克风，系统默认播放设备保留扬声器。'
+                        : '仅在本次运行期间有效。关闭会立即停止播放。',
+                linkLabel: playbackBlock == 'host_virtual_microphone_missing' ? 'VB-CABLE 官网' : null,
+                onLinkTap: () => unawaited(launchUrl(Uri.https('vb-audio.com', '/Cable/'),
+                    mode: LaunchMode.externalApplication)),
                 value: microphonePlayback,
                 enabled: microphonePlayback || playbackBlock == null,
                 onChanged: ctrl.setMicrophonePlaybackAllowed,
@@ -1274,7 +1279,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 value: appLock?.enabled ?? false,
                 enabled: appLock != null,
                 onChanged: (enabled) {
-                  if (appLock != null) _editAppLock(ctrl, appLock, disable: !enabled);
+                  if (appLock != null) showAppLockSettings(context, ctrl, appLock, disable: !enabled);
                 },
               ),
               if (appLock?.enabled == true)
@@ -1285,7 +1290,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     runSpacing: 8,
                     children: [
                       ShadButton.outline(
-                        onPressed: () => _editAppLock(ctrl, appLock!),
+                        onPressed: () => showAppLockSettings(context, ctrl, appLock!),
                         child: const Text('修改锁定设置'),
                       ),
                       ShadButton.outline(
@@ -1304,22 +1309,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ),
         ],
       ],
-    );
-  }
-
-  void _editAppLock(
-    FarlinkController controller,
-    AppLockState lock, {
-    bool disable = false,
-  }) {
-    showShadDialog<void>(
-      context: context,
-      barrierColor: formBackdrop,
-      builder: (_) => _AppLockSettingsDialog(
-        controller: controller,
-        lock: lock,
-        disable: disable,
-      ),
     );
   }
 
@@ -1624,6 +1613,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 }
 
+void showAppLockSettings(
+  BuildContext context,
+  FarlinkController controller,
+  AppLockState lock, {
+  bool disable = false,
+}) {
+  showShadDialog<void>(
+    context: context,
+    barrierColor: formBackdrop,
+    builder: (_) => _AppLockSettingsDialog(
+      controller: controller,
+      lock: lock,
+      disable: disable,
+    ),
+  );
+}
+
 class _AppLockSettingsDialog extends StatefulWidget {
   const _AppLockSettingsDialog({
     required this.controller,
@@ -1777,65 +1783,6 @@ class _AppLockSettingsDialogState extends State<_AppLockSettingsDialog> {
   );
 }
 
-void showFarlinkAboutDialog(BuildContext context, LocalDeviceState local) {
-  final tokens = FarlinkTokens.of(context);
-  final platform = switch (local.platform) {
-    'windows' => 'Windows',
-    'macos' => 'macOS',
-    'linux' => 'Linux',
-    'ios' => 'iOS',
-    'android' => 'Android',
-    _ => local.platform,
-  };
-  showShadDialog<void>(
-    context: context,
-    builder: (ctx) => ShadDialog(
-      closeIcon: const HomeDialogClose(),
-      constraints: const BoxConstraints(maxWidth: 360),
-      title: const Text('关于 Farlink'),
-      actions: [
-        ShadButton(
-          size: ShadButtonSize.sm,
-          onPressed: () => Navigator.of(ctx).pop(),
-          child: const Text('关闭'),
-        ),
-      ],
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(
-          children: [
-            const FarlinkAppIconBadge(size: 48, borderRadius: 8),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '版本 ${local.version} · $platform',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w500,
-                      color: tokens.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    local.signalConnected
-                        ? (local.selfHosted ? '信令服务已连接（自建）' : '信令服务已连接')
-                        : '信令服务未连接',
-                    style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
 class _SettingsLinkRow extends StatelessWidget {
   const _SettingsLinkRow({
     required this.icon,
@@ -1927,6 +1874,7 @@ class _WinCard extends StatelessWidget {
 
 class _WinSwitchRow extends StatelessWidget {
   const _WinSwitchRow({
+    super.key,
     required this.title,
     required this.value,
     required this.onChanged,

@@ -67,6 +67,8 @@ class GuiRuntime {
   void WithdrawMicrophonePlayback(const std::string& = {}, PeerEventHandler* = nullptr);
   void SetMicrophonePlaybackAllowed(bool);
   bool MicrophonePlaybackSupported() const;
+  bool video = true, watch_only = false;
+  bool CanReceiveVoice(const std::string&) { return video && !watch_only; }
   bool SuppressSystemAudioForVoice() const;
   const char* MicrophonePlaybackUnavailable() const;
   static const char* MicrophoneInputUnavailable(bool = false);
@@ -80,6 +82,7 @@ class GuiRuntime {
     uint32_t request = 0;
     uint64_t deadline_ms = 0;
     bool received_ready = false, sent_probe = false, receiver_played = false, sent_capture = false;
+    uint64_t next_probe_ms = 0;
   } microphone_capture_;
   uint32_t microphone_next_request_ = 0;
   struct MicrophonePlayback {
@@ -89,6 +92,10 @@ class GuiRuntime {
     uint32_t request = 0;
     uint64_t deadline_ms = 0, last_report_ms = 0;
     int last_queued = 0;
+#ifdef _WIN32
+    uint32_t destination = 0;
+    uint64_t next_check_ms = 0;
+#endif
   } microphone_playback_;
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
   std::atomic<bool> microphone_playback_allowed_{false};

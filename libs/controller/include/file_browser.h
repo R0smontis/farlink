@@ -58,7 +58,9 @@ class FileBrowser {
   uint64_t Generation(const std::string& peer);
   // Valid only inside a callback invoked by this browser's worker.
   uint64_t WorkerGeneration() const { return active_generation_; }
-  std::vector<Event> TakeEvents(const std::string& peer);
+  std::vector<Event> TakeEvents(const std::string& peer, uint32_t exclude = 0);
+  // Consume only the requested completion, preserving unrelated window events.
+  Json TakeResult(const std::string& peer, uint32_t request);
   void Stop();
   static Json Directory(const std::string& path, const std::function<bool()>& cancelled = {});
 

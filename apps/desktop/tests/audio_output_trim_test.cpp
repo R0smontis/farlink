@@ -19,6 +19,7 @@
 #include "SDL3/SDL.h"
 
 #include "audio_output_trim.h"
+#include "virtual_microphone.h"
 
 namespace {
 
@@ -256,6 +257,30 @@ int main() {
     SDL_DestroyAudioStream(stereo);
   }
 
+  for (const int channels : {1, 2}) {
+    SDL_AudioSpec spec{SDL_AUDIO_S16, channels, 48000};
+    auto* s = SDL_CreateAudioStream(&spec, &spec);
+    const int bytes = kAudioOutputMonoFrameBytes * channels;
+    std::vector<int16_t> tone(bytes / 2, 77), result(bytes * 3 / 2);
+    uint64_t last = 0;
+    for (int n = 1; n <= 20; ++n) {
+      CHECK(crossdesk::PutRemoteAudio(s, tone.data(), bytes, n * 1000, last));
+      CHECK(crossdesk::PutRemoteAudio(s, tone.data(), bytes, n * 1000 + 10, last));
+      CHECK(SDL_GetAudioStreamData(s, result.data(), bytes * 3) == bytes * 3);
+      for (int i = 0; i < bytes * 3 / 2; ++i) CHECK(result[i] == (i < bytes/2 ? 0 : 77));
+      CHECK(crossdesk::PutRemoteAudio(s, tone.data(), bytes, n * 1000 + 20, last));
+      CHECK(SDL_GetAudioStreamQueued(s) == bytes);
+      SDL_ClearAudioStream(s);
+    }
+    SDL_DestroyAudioStream(s);
+  }
+  using crossdesk::voice::CableEndpoint;
+  CHECK(CableEndpoint(std::string_view("CABLE Input (VB-Audio Virtual Cable)"), false));
+  CHECK(CableEndpoint(std::wstring_view(L"CABLE Output (VB-Audio Virtual Cable)"), true));
+  CHECK(CableEndpoint(std::string_view("CABLE Out 16ch (VB-Audio Virtual Cable)"), true));
+  CHECK(!CableEndpoint(std::string_view("CABLE Input (VB-Audio Virtual Cable)"), true));
+  CHECK(!CableEndpoint(std::string_view("Speakers (High Definition Audio)"), false));
+  CHECK(!CableEndpoint(std::string_view("CABLE Input (Other)"), false));
   SDL_CloseAudioDevice(dev);
   SDL_Quit();
 

@@ -1,4 +1,5 @@
 #include "mobile_device_trust.h"
+#include "display_invite.h"
 
 #include "minirtc.h"
 
@@ -156,6 +157,18 @@ std::string DeviceTrustIdentity::ProveTrust(std::string_view nonce, const std::s
                                           const std::string& name) const {
   return impl_->ProveTrust(nonce, id, name);
 }
+std::optional<std::string> DeviceTrustIdentity::VerifyDisplayInvite(
+    std::string_view message, std::string_view local_id) const noexcept {
+  try {
+    if (message.empty() || message.size() > 512 * 1024) return {};
+    auto envelope = nlohmann::json::parse(message.begin(), message.end(), nullptr, false);
+    auto invite = VerifiedDisplayInvite(envelope, PublicKey());
+    if (invite && invite->at("to").get_ref<const std::string&>() == local_id)
+      return invite->dump();
+  } catch (...) {}
+  return {};
+}
+
 std::string DeviceTrustIdentity::SignAccountBind(std::string_view username, std::string_view device_id,
                                                int64_t timestamp) const {
   return impl_->SignAccountBind(username, device_id, timestamp);

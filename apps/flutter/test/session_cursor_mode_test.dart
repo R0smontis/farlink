@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppLifecycleState;
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/main.dart';
+import 'package:flutter/foundation.dart' show ValueKey;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -38,8 +40,9 @@ class _Controller extends FarlinkController {
   final captures = <bool>[];
   final absolute = <int>[];
   final relative = <(double, double)>[];
+  void replaceTexture() => state = state.copyWith(activeTextureId: 77);
 
-  void publish(RemoteCursorState cursor, {int savedMode = 0}) {
+  void publish(RemoteCursorState cursor, {int savedMode = 0, bool portrait = false}) {
     state = state.copyWith(
       snapshot: CoreSnapshot(
         coreLoaded: true,
@@ -50,8 +53,8 @@ class _Controller extends FarlinkController {
             displayName: 'Windows',
             status: 'connected',
             platform: 'windows',
-            width: 1280,
-            height: 720,
+            width: portrait ? 720 : 1280,
+            height: portrait ? 1280 : 720,
             supportsRelativeMouse: true,
             cursor: cursor,
             cursorMode: savedMode,
@@ -96,10 +99,23 @@ class _Viewer {
   final locks = <bool>[];
   Completer<bool>? unlock;
   Map? cursor;
+  bool ordered = true;
+  int visibilityChecks = 0;
+  Future<Map<String, dynamic>?> Function()? videoStats;
 
   Future<void> mount(RemoteCursorState host, {int savedMode = 0}) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(_native, (call) async {
+      if (call.method == 'videoPullStats') {
+        expect(call.arguments['remoteId'], 'win');
+        expect(call.arguments['textureId'], 1);
+        return videoStats?.call();
+      }
+      if (call.method == 'isSessionWindowOrdered') {
+        visibilityChecks++;
+        expect(call.arguments['viewId'], tester.view.viewId);
+        return ordered;
+      }
       if (call.method == 'setPointerLock') {
         final enabled = call.arguments['enabled'] as bool;
         locks.add(enabled);
@@ -154,6 +170,66 @@ class _Viewer {
 
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
+
+  testWidgets('Mac reports unique pulls and ignores a stale texture response',
+      variant: mac, (tester) async {
+    final view = _Viewer(tester);
+    const report = {'fps': 113, 'skipped': 7, 'waitMs': 5.21, 'maxGapMs': 18.36};
+    await view.mount(RemoteCursorState.initial);
+    view.videoStats = () async => report;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
+    final text = view.ctrl.sessionNetworkSummary();
+    expect(text, contains('渲染取帧 113 fps'));
+    expect(text, contains('平均等待取帧 5.2 ms'));
+    expect(text, contains('最长取帧间隔 18.4 ms'));
+    expect(text, contains('取帧前跳过 7 帧'));
+    await tester.tap(find.byKey(const ValueKey('session-network-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('最长取帧间隔'), findsOneWidget);
+    final pending = Completer<Map<String, dynamic>?>();
+    view.videoStats = () => pending.future;
+    final request = view.ctrl.refreshVideoPullStats();
+    await tester.idle();
+    view.ctrl.replaceTexture();
+    pending.complete(report);
+    await request;
+    expect(view.ctrl.sessionNetworkSummary(), isNot(contains('渲染取帧')));
+  });
+
+  testWidgets(
+    'covered macOS session refreshes on rotation and clock ticks without acquiring focus',
+    variant: mac,
+    (tester) async {
+      final view = _Viewer(tester);
+      await view.mount(RemoteCursorState.initial);
+      final binding = tester.binding;
+      expect(view.visibilityChecks, 0);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      try {
+        await tester.pump();
+        view.ctrl.publish(RemoteCursorState.initial, portrait: true);
+        await tester.idle();
+        expect(view.visibilityChecks, 1);
+        expect(binding.hasScheduledFrame, isTrue);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(view.visibilityChecks, 2);
+        expect(binding.lifecycleState, AppLifecycleState.hidden);
+        expect(view.locks, isEmpty);
+        view.ordered = false;
+        view.ctrl.publish(RemoteCursorState.initial);
+        await tester.idle();
+        expect(view.visibilityChecks, 3);
+        expect(binding.hasScheduledFrame, isFalse);
+      } finally {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+      }
+    },
+  );
 
   testWidgets(
     'manual controller mode releases capture before a delayed native unlock',

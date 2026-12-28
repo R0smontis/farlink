@@ -109,6 +109,12 @@ typedef struct {
     didReceivePresence:(NSDictionary<NSString *, NSNumber *> *)presence
                snapshot:(BOOL)snapshot;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveDisplayInvite:(NSDictionary<NSString *, id> *)invite;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveVirtualDisplayStatus:(NSDictionary<NSString *, id> *)status;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didFailVirtualDisplayRequest:(uint32_t)requestID;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveDisplayResolutions:(NSData *)message;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didFailDisplayResolutionRequest:(uint32_t)requestID;
@@ -194,6 +200,8 @@ typedef struct {
 - (void)invalidatePresence;
 - (void)connectToRemoteID:(NSString *)remoteID password:(NSString *)password
       displayResolutions:(NSData *)displayResolutions;
+// Uses the current logged-in identity only. Never queues a LAN or password join.
+- (void)connectToTrustedRemoteID:(NSString *)remoteID;
 - (void)disconnect;
 // Close both session and signaling peers, including automatic reconnection.
 - (void)stopNetworking;
@@ -201,6 +209,7 @@ typedef struct {
 // Defaults to NO for the existing native UI. Releases are sent before teardown.
 - (void)setWatchOnly:(BOOL)enabled;
 - (void)releaseInput;
+- (void)sendControllerReport:(NSData *)packet;
 
 - (void)sendPointerAtX:(float)x
                      y:(float)y
@@ -213,6 +222,10 @@ typedef struct {
 - (void)sendText:(NSString *)text;
 - (void)sendCommittedText:(NSString *)text;
 - (void)switchToDisplay:(NSInteger)displayIndex;
+- (void)sendVirtualDisplayCreate:(BOOL)create
+                      displayKey:(NSString *)displayKey
+                            mode:(nullable NSArray<NSNumber *> *)mode
+                       requestID:(uint32_t)requestID;
 - (void)setAudioEnabled:(BOOL)enabled;
 - (void)sendClipboardText:(NSString *)text;
 - (void)sendFileAtURL:(NSURL *)fileURL;

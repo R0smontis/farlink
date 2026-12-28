@@ -6,6 +6,8 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -43,6 +45,8 @@ final class MobileUpdater {
     private final File directory;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "Farlink update"));
     private Download active;
+    private Map<String, Object> selection;
+    private boolean checking;
     private boolean closed;
 
     MobileUpdater(Context context, Handler main, Consumer<Map<String, Object>> progress) {
@@ -53,23 +57,35 @@ final class MobileUpdater {
         directory = new File(context.getCacheDir(), "updates");
     }
 
-    void check(String currentVersion, String channel, Consumer<Map<String, Object>> result) {
+    void check(String channel, Consumer<Map<String, Object>> result) {
+        if (active != null || checking) {
+            result.accept(AndroidRelease.failed("Update already in progress"));
+            return;
+        }
+        checking = true;
+        selection = null;
         worker.execute(() -> {
             Map<String, Object> response;
             try {
-                String version = currentVersion.isEmpty() ? BuildConfig.RELEASE_VERSION : currentVersion;
-                response = AndroidRelease.check(version, channel, new Request()::metadata);
+                response = AndroidRelease.check(BuildConfig.RELEASE_VERSION, channel, new Request()::metadata);
             } catch (IOException | JSONException | SecurityException error) {
                 response = AndroidRelease.failed(error.getMessage());
             }
             Map<String, Object> completed = response;
-            main.post(() -> { if (!closed) result.accept(completed); });
+            main.post(() -> {
+                if (closed) return;
+                checking = false;
+                selection = completed;
+                result.accept(completed);
+            });
         });
     }
 
     boolean download(String url, String checksums, String name, String expected) {
         if (active != null) return false;
-        if (!AndroidRelease.validDownload(url, checksums, name, expected)) {
+        if (!AndroidRelease.matchesSelection(selection, name) || !url.equals(selection.get("downloadUrl")) ||
+                !checksums.equals(selection.get("checksumUrl")) ||
+                !AndroidRelease.validDownload(url, checksums, name, expected)) {
             emit("failed", 0, 0, "Invalid Farlink release URL, filename or checksum");
             return false;
         }
@@ -88,7 +104,7 @@ final class MobileUpdater {
         if (active != null) return false;
         String name = settings.getString(PENDING_NAME, "");
         String hash = settings.getString(PENDING_HASH, "");
-        if (!AndroidRelease.validName(name) || !AndroidRelease.SHA256.matcher(hash).matches() ||
+        if (!AndroidRelease.matchesSelection(selection, name) || !AndroidRelease.SHA256.matcher(hash).matches() ||
                 !new File(directory, name).isFile()) {
             clearPending();
             emit("failed", 0, 0, "No verified APK is available");
@@ -102,6 +118,17 @@ final class MobileUpdater {
 
     private void clearPending() {
         settings.edit().remove(PENDING_NAME).remove(PENDING_HASH).apply();
+    }
+
+    // Android versionName is only X.Y.Z. Check the full CI tag inside the
+    // verified APK, including on retries after granting install permission.
+    private boolean matchesArchive(File apk) {
+        PackageInfo info = context.getPackageManager().getPackageArchiveInfo(
+                apk.getAbsolutePath(), PackageManager.GET_META_DATA);
+        return info != null && context.getPackageName().equals(info.packageName) &&
+                info.applicationInfo != null && info.applicationInfo.metaData != null &&
+                AndroidRelease.matchesArchive(apk.getName(), info.versionName,
+                        info.applicationInfo.metaData.getString("cn.farlink.releaseVersion"));
     }
 
     boolean cancel() {
@@ -183,7 +210,10 @@ final class MobileUpdater {
                     if (downloaded == 0 || total >= 0 && downloaded != total) throw new IOException("Incomplete APK download");
                     total = downloaded;
                     report("verifying");
-                    if (expected.isEmpty()) expected = AndroidRelease.checksum(text(checksums, 1024 * 1024), apk.getName());
+                    String published = AndroidRelease.checksum(text(checksums, 1024 * 1024), apk.getName());
+                    if (!expected.isEmpty() && !expected.equalsIgnoreCase(published))
+                        throw new IOException("APK checksum does not match release");
+                    expected = published;
                 }
                 checkCancelled();
                 if (!expected.equalsIgnoreCase(hex(digest.digest()))) {
@@ -193,8 +223,13 @@ final class MobileUpdater {
                     }
                     throw new IOException("APK SHA-256 checksum does not match");
                 }
+                if (!cached && !part.renameTo(apk)) throw new IOException("Cannot save verified APK");
+                if (!matchesArchive(apk)) {
+                    if (cached) clearPending();
+                    apk.delete();
+                    throw new IOException("APK package or release version does not match the selected update");
+                }
                 if (!cached) {
-                    if (!part.renameTo(apk)) throw new IOException("Cannot save verified APK");
                     String previous = settings.getString(PENDING_NAME, "");
                     settings.edit().putString(PENDING_NAME, apk.getName()).putString(PENDING_HASH, expected).apply();
                     if (!previous.equals(apk.getName()) && AndroidRelease.validName(previous)) new File(directory, previous).delete();

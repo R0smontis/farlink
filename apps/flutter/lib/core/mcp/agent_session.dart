@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 
 import 'desktop_action.dart';
 import 'pairing.dart';
+import 'jobs.dart';
+import 'workspace.dart';
 
 typedef AgentBinding = ({
   String remote,
@@ -25,7 +27,6 @@ typedef AgentTarget = ({
   bool mouse,
 });
 typedef AgentFrame = ({int width, int height, Uint8List bytes});
-typedef _Json = Map<String, dynamic>;
 
 /// One foreground remote window can grant access to one local stdio process.
 /// No credentials, local screens or persistent grants cross the interface.
@@ -38,6 +39,10 @@ class AgentSession extends ChangeNotifier {
     required this.typeText,
     required this.releaseInput,
     required this.confirmTerminal,
+    this.workspaceCommand,
+    this.confirmWorkspace,
+    this.sessionInfo,
+    this.sshStart,
   });
 
   final AgentTarget? Function() target;
@@ -47,6 +52,32 @@ class AgentSession extends ChangeNotifier {
   final bool Function(AgentBinding, String) typeText;
   final VoidCallback releaseInput;
   final Future<bool> Function(String) confirmTerminal;
+
+  final WorkspaceJson? Function(AgentBinding, WorkspaceJson)? workspaceCommand;
+  final WorkspaceReview? confirmWorkspace;
+  final WorkspaceJson Function()? sessionInfo;
+  final SshStart? sshStart;
+  AgentWorkspace? _workspace;
+  final _audit = <WorkspaceJson>[];
+  List<WorkspaceJson> get audit => List.unmodifiable(_audit);
+  int get runningJobs => _workspace?.jobs.running ?? 0;
+
+  void _record(String tool, String outcome) {
+    if (_audit.length >= 50) _audit.removeAt(0);
+    _audit.add({
+      'time': DateTime.now().toUtc().toIso8601String(),
+      'tool': tool,
+      'outcome': outcome,
+    });
+  }
+
+  void _reserve(String id) {
+    if (_used.length >= 4096) {
+      revoke();
+      throw const WorkspaceError('operation_limit');
+    }
+    if (!_used.add(id)) throw const WorkspaceError('duplicate_operation');
+  }
 
   Socket? _socket;
   AgentBinding? _binding;
@@ -90,7 +121,9 @@ class AgentSession extends ChangeNotifier {
     if (_mode != AgentPermission.view && !next.keyboard && !next.mouse) {
       return null;
     }
-    if (_mode == AgentPermission.terminal && !next.keyboard) return null;
+    if (_mode.index >= AgentPermission.terminal.index && !next.keyboard) {
+      return null;
+    }
     return next;
   }
 
@@ -102,9 +135,16 @@ class AgentSession extends ChangeNotifier {
     PairingRequest request,
     AgentBinding expected,
     AgentPermission granted,
-    Duration duration,
-  ) async {
+    Duration duration, {
+    bool files = false,
+    String sshAlias = '',
+  }) async {
     if (_closed ||
+        (sshAlias.isNotEmpty && !validSshAlias(sshAlias)) ||
+        ((files || sshAlias.isNotEmpty) &&
+            granted != AgentPermission.workspace) ||
+        (granted == AgentPermission.workspace &&
+            (workspaceCommand == null || confirmWorkspace == null)) ||
         _binding != null ||
         granted.index > request.mode.index ||
         duration <= Duration.zero ||
@@ -124,6 +164,16 @@ class AgentSession extends ChangeNotifier {
     _maxHeight = 900;
     count = 0;
     lastAction = '';
+    _audit.clear();
+    if (granted == AgentPermission.workspace) {
+      _workspace = AgentWorkspace(
+        backend: (command) => workspaceCommand!(expected, command),
+        files: files,
+        alias: sshAlias,
+        confirm: confirmWorkspace!,
+        start: sshStart,
+      );
+    }
     notifyListeners();
     void close() {
       if (!handshake.isCompleted) handshake.complete(false);
@@ -152,6 +202,7 @@ class AgentSession extends ChangeNotifier {
               return;
             }
             _paired = true;
+            _record('paired', granted.name);
             _watchdog = Timer.periodic(
               const Duration(seconds: 1),
               (_) => recheck(),
@@ -163,7 +214,7 @@ class AgentSession extends ChangeNotifier {
           if (busy ||
               message['id'] is! int ||
               message['tool'] is! String ||
-              message['args'] is! _Json) {
+              message['args'] is! WorkspaceJson) {
             close();
             return;
           }
@@ -196,6 +247,8 @@ class AgentSession extends ChangeNotifier {
   void pause() {
     if (!_paired || _paused) return;
     _paused = true;
+    _workspace?.interrupt();
+    _record('pause', 'paused');
     _interruption++;
     _frame = null;
     if (_sending) releaseInput();
@@ -209,6 +262,7 @@ class AgentSession extends ChangeNotifier {
       return;
     }
     _paused = false;
+    _record('resume', 'active');
     notifyListeners();
   }
 
@@ -216,6 +270,9 @@ class AgentSession extends ChangeNotifier {
     if (_binding == null) return;
     _generation++;
     _interruption++;
+    _workspace?.interrupt();
+    _workspace = null;
+    _record('release', 'closed');
     _binding = null;
     _watchdog?.cancel();
     _watchdog = null;
@@ -238,7 +295,11 @@ class AgentSession extends ChangeNotifier {
     super.dispose();
   }
 
-  Future<void> _answer(Socket connection, _Json request, int generation) async {
+  Future<void> _answer(
+    Socket connection,
+    WorkspaceJson request,
+    int generation,
+  ) async {
     final id = request['id'] as int;
     final interrupt = _interruption;
     bool active() =>
@@ -246,7 +307,7 @@ class AgentSession extends ChangeNotifier {
         _paired &&
         !_paused &&
         _interruption == interrupt;
-    void reply(_Json payload) {
+    void reply(WorkspaceJson payload) {
       if (generation != _generation || connection != _socket) return;
       try {
         connection.add(utf8.encode('${jsonEncode({'id': id, ...payload})}\n'));
@@ -257,7 +318,17 @@ class AgentSession extends ChangeNotifier {
       }
     }
 
-    void error(String reason) => reply({'ok': false, 'error': reason});
+    void error(String reason) {
+      if (generation != _generation) return;
+      final tool = request['tool'];
+      if (workspaceTools.contains(tool) ||
+          tool == 'farlink_terminal' ||
+          tool == 'farlink_action') {
+        _record(tool as String, reason);
+      }
+      reply({'ok': false, 'error': reason});
+    }
+
     try {
       if (!active()) {
         error('paused');
@@ -268,10 +339,73 @@ class AgentSession extends ChangeNotifier {
         revoke();
         return;
       }
-      final args = request['args'] as _Json;
+      final args = request['args'] as WorkspaceJson;
       final tool = request['tool'];
       var delay = 0;
       bool submitted = false;
+      if (tool == 'farlink_session') {
+        if (args.isNotEmpty) throw const FormatException();
+        final workspace = _workspace;
+        final fileAccess = workspace?.files == true;
+        reply({
+          'ok': true,
+          'data': {
+            'device': peer.name,
+            'mode': _mode.name,
+            'display': peer.binding.display,
+            'width': peer.width,
+            'height': peer.height,
+            'expires': _deadline!.millisecondsSinceEpoch,
+            'mouse': _mode != AgentPermission.view && peer.mouse,
+            'keyboard': _mode != AgentPermission.view && peer.keyboard,
+            'workspace': workspace != null,
+            'files': fileAccess,
+            'file_window_authorized':
+                fileAccess &&
+                workspace!.backend({
+                      'op': 'agent_files',
+                      'action': 'check',
+                    })?['ok'] ==
+                    true,
+            'ssh': workspace != null && workspace.alias.isNotEmpty,
+            'jobs_running': runningJobs,
+            'recent': _audit.reversed.take(12).toList(),
+            ...?sessionInfo?.call(),
+          },
+        });
+        return;
+      }
+      if (workspaceTools.contains(tool)) {
+        final workspace = _workspace;
+        if (_mode != AgentPermission.workspace || workspace == null) {
+          error('permission_denied');
+          return;
+        }
+        final data = await workspace.run(
+          tool as String,
+          args,
+          live: () => active() && _current() != null,
+          reserve: (operation) {
+            _reserve(operation);
+            _frame = null;
+          },
+        );
+        if (!active() || _current() == null) {
+          error('access_revoked');
+          return;
+        }
+        lastAction = tool.substring('farlink_'.length);
+        count++;
+        _record(
+          tool,
+          tool == 'farlink_job' || tool == 'farlink_exec'
+              ? (data['state'] as String? ?? 'ok')
+              : 'ok',
+        );
+        notifyListeners();
+        reply({'ok': true, 'data': data});
+        return;
+      }
       if (tool == 'farlink_screenshot') {
         if (args.keys.any((k) => k != 'max_width' && k != 'max_height')) {
           throw const FormatException();
@@ -282,7 +416,7 @@ class AgentSession extends ChangeNotifier {
         final terminal = tool == 'farlink_terminal';
         if ((!terminal && tool != 'farlink_action') ||
             _mode == AgentPermission.view ||
-            (terminal && _mode != AgentPermission.terminal)) {
+            (terminal && _mode.index < AgentPermission.terminal.index)) {
           error('permission_denied');
           return;
         }
@@ -291,14 +425,7 @@ class AgentSession extends ChangeNotifier {
             !RegExp(r'^[A-Za-z0-9_-]{8,64}$').hasMatch(operation)) {
           throw const FormatException();
         }
-        if (_used.length >= 4096) {
-          revoke();
-          return;
-        }
-        if (!_used.add(operation)) {
-          error('duplicate_operation');
-          return;
-        }
+        _reserve(operation);
         final frame = _frame;
         if (frame == null ||
             frame.id != args['frame_id'] ||
@@ -366,6 +493,7 @@ class AgentSession extends ChangeNotifier {
           return;
         }
         _frame = null;
+        _workspace?.invalidateViews();
         _sending = true;
         try {
           await action.dispatch(
@@ -396,6 +524,7 @@ class AgentSession extends ChangeNotifier {
         if (active()) {
           lastAction = terminal ? 'terminal' : action.type;
           count++;
+          _record(tool as String, 'submitted');
           notifyListeners();
         }
       }
@@ -465,16 +594,33 @@ class AgentSession extends ChangeNotifier {
         },
         'image': base64Encode(image.bytes),
       });
+    } on WorkspaceError catch (e) {
+      error(e.code);
     } on FormatException {
       error('invalid_arguments');
     } on StateError catch (e) {
-      error(e.message == 'access_revoked' ? 'access_revoked' : 'input_failed');
+      error(
+        const {
+              'access_revoked',
+              'job_limit',
+              'unknown_job',
+              'ssh_not_granted',
+            }.contains(e.message)
+            ? e.message
+            : 'input_failed',
+      );
     } catch (_) {
       error('operation_failed');
     }
   }
 
-  int _integer(_Json args, String key, int fallback, int low, int high) {
+  int _integer(
+    WorkspaceJson args,
+    String key,
+    int fallback,
+    int low,
+    int high,
+  ) {
     if (!args.containsKey(key)) return fallback;
     final value = args[key];
     if (value is! int || value < low || value > high) {

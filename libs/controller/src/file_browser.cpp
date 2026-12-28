@@ -574,7 +574,7 @@ void FileBrowser::Publish(const std::string& peer, uint32_t id, Json result) {
   auto& events = events_[peer];
   if (id) {
     for (auto& event : events) {
-      if (event.id == id && event.result.value("loading", false)) {
+      if (event.id == id && event.result.is_object() && event.result.value("loading", Json{}) == true) {
         event.result = std::move(result);
         return;
       }
@@ -582,9 +582,33 @@ void FileBrowser::Publish(const std::string& peer, uint32_t id, Json result) {
   }
   if (events.size() < 512) events.push_back({id, std::move(result)});
 }
-std::vector<FileBrowser::Event> FileBrowser::TakeEvents(const std::string& peer) {
+std::vector<FileBrowser::Event> FileBrowser::TakeEvents(const std::string& peer, uint32_t exclude) {
   std::lock_guard lock(mutex_);
-  std::vector<Event> result; result.swap(events_[peer]); return result;
+  std::vector<Event> result;
+  auto& queue = events_[peer];
+  result.swap(queue);
+  if (exclude) {
+    const auto item = std::find_if(result.begin(), result.end(),
+        [exclude](const Event& event) { return event.id == exclude; });
+    if (item != result.end()) {
+      queue.push_back(std::move(*item));
+      result.erase(item);
+    }
+  }
+  return result;
+}
+FileBrowser::Json FileBrowser::TakeResult(const std::string& peer, uint32_t request) {
+  std::lock_guard lock(mutex_);
+  auto it = events_.find(peer);
+  if (!request || it == events_.end()) return {};
+  auto& queue = it->second;
+  auto item = std::find_if(queue.begin(), queue.end(), [request](const Event& event) {
+    return event.id == request && (!event.result.is_object() || event.result.value("loading", Json{}) != true);
+  });
+  if (item == queue.end()) return {};
+  auto result = std::move(item->result);
+  queue.erase(item);
+  return result;
 }
 uint64_t FileBrowser::Generation(const std::string& peer) {
   std::lock_guard lock(mutex_);

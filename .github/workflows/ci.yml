@@ -33,6 +33,14 @@ jobs:
         with:
           submodules: false
 
+      - name: Set up Node for MCP and Flutter integration tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Check MCP protocol
+        run: node --test apps/mcp/server.test.mjs
+
       - name: Verify synchronized versions and release script tests
         run: |
           set -euo pipefail
@@ -142,8 +150,12 @@ jobs:
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
           xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test
           xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test pixel_scroll_and_dispatcher_test stream_prefs_cursor_trackpad_test
-          xmake b -y input_wire_test keyboard_platform_support_test macos_relative_mouse_injection_test game_mode_buttons_test
+          xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test macos_relative_mouse_injection_test game_mode_buttons_test
+          xmake r farlink_update_check_test
           xmake r input_wire_test
+          xmake b -y gamepad_test audio_output_trim_test
+          xmake r gamepad_test
+          xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r macos_relative_mouse_injection_test
           xmake r game_mode_buttons_test
@@ -165,12 +177,29 @@ jobs:
           xmake r remote_preview_test
           xmake r shell_drag_test
 
+      - name: Verify macOS video notifications during menu tracking
+        working-directory: apps/flutter/macos
+        run: |
+          swiftc -swift-version 5 Runner/FarlinkTextureMailbox.swift RunnerTests/FarlinkTextureMailboxCheck.swift -o "$RUNNER_TEMP/texture-test"
+          "$RUNNER_TEMP/texture-test"
+
       - name: Build Flutter macOS
         working-directory: apps/flutter
         run: |
           set -euo pipefail
           flutter pub get --enforce-lockfile
           flutter build macos --release --no-pub
+
+      - name: Verify macOS home toolbar and local connection history
+        working-directory: apps/flutter
+        run: |
+          set -euo pipefail
+          fw="$(dirname "$(command -v flutter)")/cache/artifacts/engine/darwin-x64-release/FlutterMacOS.xcframework/macos-arm64_x86_64"
+          flags=(-swift-version 5 -F "$fw" -Xlinker -rpath -Xlinker "$fw")
+          swiftc "${flags[@]}" macos/Runner/{HomeToolbar,HomeToolbarPanels,FarlinkTextureMailbox}.swift macos/RunnerTests/HomeToolbarCheck.swift -o "$RUNNER_TEMP/toolbar-test"
+          "$RUNNER_TEMP/toolbar-test"
+          swiftc "${flags[@]}" macos/Runner/ConnectionHistoryWindow.swift test/connection_history_store_test.swift -o "$RUNNER_TEMP/history-test"
+          "$RUNNER_TEMP/history-test"
 
   build-windows:
     name: CI Windows (Flutter + Core)
@@ -264,8 +293,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
           xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test windows_mouse_packet_test cursor_presentation_test
-          xmake b -y pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
+          xmake b -y farlink_update_check_test pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
+          xmake r farlink_update_check_test
           xmake r input_wire_test
+          xmake b -y gamepad_test audio_output_trim_test
+          xmake r gamepad_test
+          xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r windows_keyboard_injection_test
           xmake r pixel_scroll_and_dispatcher_test
@@ -387,8 +420,12 @@ jobs:
           set -euo pipefail
           xmake f -y -p linux -a x86_64 -m release --USE_CUDA=n --USE_WAYLAND=y
           xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test
-          xmake b -y input_wire_test keyboard_platform_support_test
+          xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test
+          xmake r farlink_update_check_test
           xmake r input_wire_test
+          xmake b -y gamepad_test audio_output_trim_test
+          xmake r gamepad_test
+          xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r server_tls_trust_test
           xmake r settings_cache_transaction_test

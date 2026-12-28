@@ -4,7 +4,11 @@ import static cn.crossdesk.mobile.FarlinkMobilePlugin.mapOf;
 
 import java.io.IOException;
 import java.net.URI;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -34,10 +38,29 @@ final class AndroidRelease {
 
     private final JSONObject release;
     private final Version version;
+    private final String published;
 
     private AndroidRelease(JSONObject release, Version version) {
         this.release = release;
         this.version = version;
+        this.published = publicationTime(release.optString("published_at"));
+    }
+
+    // Only GitHub's publication time can establish the order of a final
+    // release and CI runs on the same base. Editing notes must not affect it.
+    private static String publicationTime(String value) {
+        if (value.length() != 20 || value.charAt(10) != 'T' || !value.endsWith("Z") || value.startsWith("0000")) return "";
+        try {
+            LocalDateTime.parse(value.substring(0, 19));
+            return value;
+        } catch (DateTimeParseException invalid) {
+            return "";
+        }
+    }
+
+    private boolean newerThan(Version installed, String installedDate) {
+        if (!version.requiresPublicationOrder(installed)) return version.compareTo(installed) > 0;
+        return !installedDate.isEmpty() && published.compareTo(installedDate) > 0;
     }
 
     private static final class Version implements Comparable<Version> {
@@ -64,6 +87,18 @@ final class AndroidRelease {
         // SemVer numeric identifiers have no size limit and cannot have leading zeros.
         private static int compareNumber(String a, String b) {
             return a.length() == b.length() ? a.compareTo(b) : Integer.compare(a.length(), b.length());
+        }
+
+        private boolean workflowBuild() {
+            int last = pre.length - 1;
+            if (last < 1 || !NUMERIC.matcher(pre[last]).matches()) return false;
+            return pre[last - 1].equals("pre") || (last >= 2 && pre[last - 2].equals("pre")
+                    && NUMERIC.matcher(pre[last - 1]).matches());
+        }
+
+        boolean requiresPublicationOrder(Version other) {
+            return Arrays.equals(core, other.core) && ((pre.length == 0 && other.workflowBuild())
+                    || (other.pre.length == 0 && workflowBuild()));
         }
 
         @Override public int compareTo(Version other) {
@@ -106,22 +141,45 @@ final class AndroidRelease {
         if (channel.isEmpty()) channel = installed.pre.length > 0 ? "beta" : "stable";
         if (!channel.equals("stable") && !channel.equals("beta")) return failed("Invalid update channel");
         boolean stable = channel.equals("stable");
-        List<AndroidRelease> candidates = new ArrayList<>();
-        boolean recognized = false;
+        List<AndroidRelease> history = new ArrayList<>();
+        String installedDate = "";
         for (int i = 0; i < releases.length(); i++) {
             JSONObject release = releases.optJSONObject(i);
-            if (release == null || release.optBoolean("draft", true)) continue;
+            if (release == null || !Boolean.FALSE.equals(release.opt("draft")) ||
+                    !(release.opt("prerelease") instanceof Boolean)) continue;
             String tag = release.optString("tag_name", "");
             Version version = Version.parse(tag);
             if (version == null) continue;
             if (!(RELEASES + "tag/" + tag).equals(releasePath(release.optString("html_url")))) continue;
             if (!validName(PREFIX + version.name + ".apk")) continue;
-            recognized = true;
-            if (stable && (version.pre.length > 0 || release.optBoolean("prerelease"))) continue;
-            if (version.compareTo(installed) <= 0) continue;
-            candidates.add(new AndroidRelease(release, version));
+            AndroidRelease item = new AndroidRelease(release, version);
+            history.add(item);
+            if (installedDate.isEmpty() && version.compareTo(installed) == 0) installedDate = item.published;
         }
+        List<AndroidRelease> candidates = new ArrayList<>();
+        boolean missingDates = false;
+        for (AndroidRelease item : history) {
+            if (stable && (item.version.pre.length > 0 || item.release.optBoolean("prerelease"))) continue;
+            if (item.version.requiresPublicationOrder(installed) &&
+                    (installedDate.isEmpty() || item.published.isEmpty())) missingDates = true;
+            if (item.newerThan(installed, installedDate)) candidates.add(item);
+        }
+        // Mirror libs/update/include/release_order.h. Sorting by date would
+        // let a rerun of an older build displace a higher run number.
         candidates.sort((a, b) -> b.version.compareTo(a.version));
+        for (int first = 0; first < candidates.size();) {
+            AndroidRelease top = candidates.get(first);
+            int end = first + 1;
+            while (end < candidates.size() && Arrays.equals(top.version.core, candidates.get(end).version.core)) end++;
+            if (top.version.pre.length == 0) {
+                int preview = first + 1;
+                while (preview < end && candidates.get(preview).version.pre.length == 0) preview++;
+                int cut = preview;
+                while (cut < end && candidates.get(cut).newerThan(top.version, top.published)) cut++;
+                Collections.rotate(candidates.subList(first, cut), first - preview);
+            }
+            first = end;
+        }
         boolean missingChecksums = false;
         int remainingPages = 3;
         for (AndroidRelease candidate : candidates) {
@@ -157,7 +215,7 @@ final class AndroidRelease {
                     "notes", release.isNull("body") ? "" : release.optString("body"), "error", "");
         }
         // An unreadable page or unconfirmed assets need API confirmation, a filtered list does not.
-        if (web != null && (!recognized || !candidates.isEmpty())) return null;
+        if (web != null && (history.isEmpty() || missingDates || !candidates.isEmpty())) return null;
         if (missingChecksums) return failed("Release is missing SHA256SUMS");
         return result("current", installed.name, "");
     }
@@ -186,6 +244,18 @@ final class AndroidRelease {
         if (!name.startsWith(PREFIX) || !name.endsWith(".apk") || name.length() > 250) return false;
         String suffix = name.substring(PREFIX.length(), name.length() - 4);
         return !suffix.startsWith("v") && Version.parse(suffix) != null;
+    }
+
+    // A cached APK is only reusable after a fresh selection in this process.
+    static boolean matchesSelection(Map<String, Object> selection, String name) {
+        return selection != null && "available".equals(selection.get("status")) &&
+                validName(name) && name.equals(PREFIX + selection.get("version") + ".apk");
+    }
+
+    static boolean matchesArchive(String name, String versionName, String releaseVersion) {
+        if (!validName(name) || releaseVersion == null || !name.equals(PREFIX + releaseVersion + ".apk")) return false;
+        Version version = Version.parse(releaseVersion);
+        return version != null && String.join(".", version.core).equals(versionName);
     }
 
     static boolean validDownload(String download, String checksums, String name, String digest) {

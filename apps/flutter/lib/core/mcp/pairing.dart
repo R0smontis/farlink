@@ -5,7 +5,8 @@ import 'dart:typed_data';
 enum AgentPermission {
   view('仅查看'),
   control('查看和操作'),
-  terminal('操作与终端确认');
+  terminal('操作与终端确认'),
+  workspace('桌面与任务');
 
   const AgentPermission(this.label);
   final String label;

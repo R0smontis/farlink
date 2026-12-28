@@ -41,6 +41,8 @@ FARLINK_CORE_API uint32_t farlink_core_abi_version(void);
 FARLINK_CORE_API FarlinkCore* farlink_core_create(const char* app_version);
 FARLINK_CORE_API int32_t farlink_core_start(FarlinkCore* core);
 FARLINK_CORE_API void farlink_core_tick(FarlinkCore* core, int32_t lan_visible);
+// UI thread, only during a requested microphone session. Zero stops the pump.
+FARLINK_CORE_API int32_t farlink_core_pump_microphone(FarlinkCore* core);
 FARLINK_CORE_API void farlink_core_destroy(FarlinkCore* core);
 
 FARLINK_CORE_API uint64_t farlink_core_state_version(FarlinkCore* core);

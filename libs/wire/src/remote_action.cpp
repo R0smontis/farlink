@@ -186,6 +186,8 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_binary_input = false;
   info.supports_mouse_side_buttons = false;
   info.supports_cursor_modes = false;
+  info.voice_route = 0;
+  info.gamepad_ticket = 0;
   info.supports_microphone_playback = false;
   info.microphone_playback_allowed = false;
   info.true_color_444_ready = false;
@@ -601,6 +603,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_display_mode_restore", action.i.supports_display_mode_restore},
           {"supports_super_screen", action.i.supports_super_screen},
           {"supports_power_actions", action.i.supports_power_actions},
+          {"voice_route", action.i.voice_route},
+          {"gamepad_ticket", action.i.gamepad_ticket},
           {"supports_microphone_playback", action.i.supports_microphone_playback},
           {"microphone_playback_allowed", action.i.microphone_playback_allowed},
           {"true_color_444_ready", action.i.true_color_444_ready},
@@ -1196,6 +1200,12 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.file_clipboard_version = host_info_object.value("file_clipboard_version", 0);
         output.i.supports_relative_mouse =
             host_info_object.value("supports_relative_mouse", false);
+        const auto voice = host_info_object.find("voice_route");
+        output.i.voice_route = voice != host_info_object.end() && voice->is_number_unsigned() &&
+            *voice <= 3 ? voice->get<uint8_t>() : 0;
+        const auto ticket = host_info_object.find("gamepad_ticket");
+        output.i.gamepad_ticket = ticket != host_info_object.end() && ticket->is_number_unsigned()
+            ? ticket->get<uint64_t>() : 0;
         const auto pad = host_info_object.find("trackpad_backend");
         output.i.trackpad_backend = pad != host_info_object.end() && pad->is_number_unsigned() &&
             (*pad == 1 || *pad == 2) ? pad->get<uint8_t>() : 0;

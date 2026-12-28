@@ -47,9 +47,24 @@ List<QuickLaunchItem> _apps() => [
 ];
 
 class PreviewController extends FarlinkController {
-  PreviewController({this.windows = false})
+  PreviewController({this.windows = false, bool toolbarDemo = false})
     : super(autoStartCore: false, persistLocalUiPrefs: false) {
     attachSessionWindowHandlers();
+    _signedIn = windows || toolbarDemo;
+    if (toolbarDemo) {
+      _devices['120010005']!['display_name'] = 'Xiaomi 15S Pro';
+      _devices.addAll({
+        '120010007': {
+          'display_name': 'Xiaomi Pad 7S Pro 12.5',
+          'platform': 'android',
+        },
+        '120010008': {'display_name': 'iPad mini', 'platform': 'ios'},
+        '120010009': {
+          'display_name': 'Galaxy S23 Ultra',
+          'platform': 'android',
+        },
+      });
+    }
     state = FarlinkAppState(
       selectedDeviceId: '120010001',
       quickLaunchByDevice: {
@@ -61,6 +76,80 @@ class PreviewController extends FarlinkController {
   }
 
   final bool windows;
+  late bool _signedIn;
+  Timer? _sync;
+  Timer? _checking;
+  final _displayRequests = <String, Timer>{};
+  final _wirelessDisplays = <String, IncomingSession>{};
+
+  @override
+  void inviteWirelessDisplay(String deviceId) {
+    final d = _devices[deviceId];
+    if (!_signedIn || d == null || d['online'] != true ||
+        !const ['android', 'ios'].contains(d['platform']) ||
+        _wirelessDisplays.containsKey(deviceId) || _displayRequests.containsKey(deviceId)) {
+      return;
+    }
+    if (!_sameAccount || !_allowAssist) {
+      emitToast('请开启远程协助和同账号控制', isError: true);
+      return;
+    }
+    _displayRequests[deviceId] = Timer(const Duration(milliseconds: 950), () {
+      _displayRequests.remove(deviceId);
+      if (_signedIn && _sameAccount && _allowAssist && d['online'] == true) {
+        _wirelessDisplays[deviceId] = IncomingSession(
+          remoteId: 'C-$deviceId',
+          ticket: ++_nextTicket,
+          displayDeviceId: deviceId,
+          displayName: _name(deviceId),
+          startedAt: DateTime.now(),
+          elapsed: Duration.zero,
+          canDisconnect: true,
+        );
+        emitToast('无线副屏已开启');
+      }
+      _publish();
+    });
+    _publish();
+  }
+
+  void _stopPreviewDisplays() {
+    for (final timer in _displayRequests.values) {
+      timer.cancel();
+    }
+    _displayRequests.clear();
+    _wirelessDisplays.clear();
+  }
+
+  @override
+  void accountSync() {
+    if (!_signedIn || _sync != null) return;
+    _sync = Timer(const Duration(milliseconds: 800), () {
+      _sync = null;
+      _publish();
+    });
+    _publish();
+  }
+
+  @override
+  void accountLogout() {
+    _stopPreviewDisplays();
+    _signedIn = false;
+    _publish();
+  }
+
+  @override
+  void checkForUpdate() {
+    if (_checking != null) return;
+    _preferences['update_check_status'] = 'checking';
+    _checking = Timer(const Duration(milliseconds: 900), () {
+      _checking = null;
+      _preferences['update_check_status'] = 'current';
+      _publish();
+    });
+    _publish();
+  }
+
   final apps = _apps();
   final app = ValueNotifier('');
   final _files = <String, PreviewFiles>{};
@@ -216,6 +305,13 @@ class PreviewController extends FarlinkController {
 
   @override
   bool disconnectIncoming(String id, int ticket) {
+    final display = _wirelessDisplays.values
+        .where((r) => r.remoteId == id && r.ticket == ticket).firstOrNull;
+    if (display != null) {
+      _wirelessDisplays.remove(display.displayDeviceId);
+      _publish();
+      return true;
+    }
     if (_incoming?.remoteId != id || _incoming?.ticket != ticket) return false;
     _incoming = null;
     _publish();
@@ -286,14 +382,16 @@ class PreviewController extends FarlinkController {
       screenRecording: true,
       accessibility: true,
     ),
-    account: windows
+    account: _signedIn
         ? AccountState(
             signedIn: true,
             username: 'Demo',
+            busy: _sync != null,
             devices: [
               for (final id in _devices.keys)
                 AccountDeviceEntry(
                   deviceId: id,
+                  displayInvitePending: _displayRequests.containsKey(id),
                   name: _name(id),
                   platform: _platform(id),
                   publicKey: 'preview',
@@ -303,7 +401,7 @@ class PreviewController extends FarlinkController {
             ],
           )
         : const AccountState(),
-    incomingSessions: [if (_incoming case final session?) session],
+    incomingSessions: [if (_incoming case final session?) session, ..._wirelessDisplays.values],
     devices: [
       for (final item in _devices.entries)
         DeviceEntry.fromJson({
@@ -311,7 +409,8 @@ class PreviewController extends FarlinkController {
           'id': item.key,
           'presence_known': true,
           'auto_paired': true,
-          if (item.value['online'] != true)
+          if (item.value['online'] != true &&
+              !const {'ios', 'android'}.contains(_platform(item.key)))
             'wake_mac': '02:00:00:00:00:${item.key.substring(7)}',
         }),
     ],
@@ -781,6 +880,9 @@ class PreviewController extends FarlinkController {
 
   @override
   void dispose() {
+    _stopPreviewDisplays();
+    _checking?.cancel();
+    _sync?.cancel();
     _connecting?.cancel();
     FarlinkNativeBridge.setFileTransferWindowCloseHandler(null);
     app.dispose();

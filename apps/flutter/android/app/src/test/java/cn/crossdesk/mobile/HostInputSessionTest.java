@@ -9,9 +9,8 @@ public final class HostInputSessionTest {
 
     public static void main(String[] args) {
         if (!HostInputSessionTest.class.desiredAssertionStatus()) throw new AssertionError("Use -ea");
-        ticketAndWindow();
-        delayedPaneTeardown();
-        reorderedActivitySwitches();
+        ticketAndDisplay();
+        immediateInputWithoutWindowEvents();
         tapAndDrag();
         cancellationAndRotation();
         wheel();
@@ -20,79 +19,34 @@ public final class HostInputSessionTest {
 
     private static HostInputSession active() {
         HostInputSession s = new HostInputSession(41, 100);
-        s.window(true, 101);
         assert s.ready(1001, 2001, 0, 400);
         return s;
     }
 
-    private static void ticketAndWindow() {
+    private static void ticketAndDisplay() {
         HostInputSession s = new HostInputSession(41, 100);
         assert s.owns(41) && !s.owns(0) && !s.owns(42);
-        assert !s.ready(1001, 2001, 0, 400);
-        s.window(true, 401);
-        assert !s.ready(1001, 2001, 0, 410);
-        assert s.ready(1001, 2001, 0, 700);
-        s.window(false, 701);
-        assert !s.ready(1001, 2001, 0, 10000);
-        assert ordinaryWindow("host", "example.app", "example.MainActivity");
-        for (String pkg : new String[] {null, "", "host", "android", "com.android.systemui",
-                "com.android.settings", "com.google.android.permissioncontroller",
-                "com.android.packageinstaller", "com.vendor.securitycenter"}) {
-            assert !ordinaryWindow("host", pkg, "example.MainActivity");
-        }
-        for (String cls : new String[] {null, "", "android.view.View", "AlertDialog",
-                "PopupWindow", "AuthOverlay", "MediaProjectionActivity", "GrantPermissionsActivity"}) {
-            assert !ordinaryWindow("host", "example.app", cls);
-        }
+        assert !s.ready(0, 2400, 0, 100);
     }
 
-    private static void delayedPaneTeardown() {
-        HostInputSession s = new HostInputSession(42, 100);
-        assert !s.windowEvent(99, false, true, 110);
-        assert !s.windowEvent(110, true, true, 110);
-        assert !s.ready(1080, 2400, 0, 500);
-        // Real switch order: destination Activity, then the old Flutter
-        // FrameLayout disappears 229 ms later. No further event is guaranteed.
-        assert s.windowEvent(1480, false, true, 1480);
-        assert !s.windowEvent(1709, true, false, 1709);
-        assert !s.ready(1080, 2400, 0, 1729);
-        assert s.ready(1080, 2400, 0, 1730);
-        s.mouse(LEFT_DOWN, .25f, .5f, 0, false);
-        Step pressed = s.next();
-        assert !s.windowEvent(1750, true, false, 1750);
-        assert s.dragging() && s.complete(pressed);
-        // Farlink itself, a real overlay or a permission dialog still revokes
-        // the grant, and neither a stale Activity nor dismissal restores it.
-        assert s.windowEvent(1820, false, false, 1820);
-        assert !s.dragging() && !s.windowEvent(1819, false, true, 1821);
-        assert !s.windowEvent(1900, true, true, 1900);
-        assert !s.ready(1080, 2400, 0, 3000);
-        assert s.windowEvent(4475, false, true, 4475);
-        assert !s.windowEvent(4742, true, false, 4742);
-        assert s.ready(1080, 2400, 0, 4742);
-    }
-
-    private static void reorderedActivitySwitches() {
-        // Xiaomi 15S Pro: the splash FrameLayout is delivered out of order
-        // and the outgoing Farlink pane vanishes after the settle interval.
-        HostInputSession s = new HostInputSession(22, 0);
-        assert s.windowEvent(898, false, true, 898);
-        assert s.windowEvent(938, false, true, 938);
-        assert !s.windowEvent(776, false, false, 950);
-        assert !s.windowEvent(1419, true, false, 1419);
-        assert s.ready(1440, 3200, 0, 1420);
-        assert s.windowEvent(2462, false, false, 2462);
-        assert !s.windowEvent(2439, false, true, 2470);
-        assert s.windowEvent(2487, false, false, 2487);
-        assert !s.ready(1440, 3200, 0, 4000);
-        assert s.windowEvent(4320, false, true, 4320);
-        assert s.windowEvent(4345, false, true, 4345);
-        assert !s.windowEvent(4933, true, false, 4933);
-        assert s.ready(1440, 3200, 0, 4934);
-        s.mouse(LEFT_DOWN, .4f, .6f, 0, false);
-        assert s.complete(s.next());
-        s.mouse(LEFT_UP, .4f, .6f, 0, false);
-        assert s.complete(s.next());
+    private static void immediateInputWithoutWindowEvents() {
+        HostInputSession s = new HostInputSession(19, 0);
+        for (int i = 0; i < 6; ++i) {
+            int w = i % 2 == 0 ? 1440 : 3200, h = 4640 - w;
+            assert s.ready(w, h, i % 2, i);
+            s.mouse(LEFT_DOWN, 1, 1, 0, false);
+            Step down = s.next();
+            assert down.x == w - 1 && down.y == h - 1 && s.complete(down);
+            s.mouse(LEFT_UP, 1, 1, 0, false);
+            assert s.complete(s.next());
+        }
+        s.mouse(LEFT_DOWN, .3f, .6f, 0, false);
+        Step interrupted = s.next();
+        s.resetInput();
+        assert !s.complete(interrupted) && !s.dragging();
+        assert s.ready(3200, 1440, 1, 10);
+        assert s.key(0x1b, true) == BACK;
+        s.resetInput();
         assert s.key(0x1b, true) == BACK;
     }
 
@@ -147,7 +101,7 @@ public final class HostInputSessionTest {
         Step current = s.next();
         assert !s.complete(stale) && !active().complete(current);
         assert current.x == 2000 && current.y == 1000;
-        s.window(false, 900);
+        s.resetInput();
         assert !s.complete(current) && s.next() == null && s.release() == null;
     }
 

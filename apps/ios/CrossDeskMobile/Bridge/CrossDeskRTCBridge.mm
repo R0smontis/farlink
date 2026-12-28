@@ -23,6 +23,7 @@
 #include <display_stream_id.h>
 #include <app_version.h>
 #include <file_transfer_format.h>
+#include <gamepad_wire.h>
 #include <remote_action.h>
 #include <stream_names.h>
 #include "minirtc.h"
@@ -112,8 +113,10 @@ struct RTCState {
   std::unordered_set<NSUInteger> pressed_keys;
   std::unordered_set<int> pressed_buttons;
   bool supports_mouse_side_buttons = false;
+  uint64_t gamepad_ticket = 0;
   float pointer_x = 0;
   float pointer_y = 0;
+  uint64_t wallpaper_generation = 0;
   uint64_t wallpaper_chunk_id = 0;
   int wallpaper_chunk_w = 0;
   int wallpaper_chunk_h = 0;
@@ -368,6 +371,15 @@ KeyMapping MapASCII(unsigned char character) {
   }
 }
 
+NSDictionary *VerifiedDisplayInvitePayload(NSData *payload, const RTCState &state) {
+  const auto *bytes = static_cast<const char *>(payload.bytes);
+  const auto verified = state.trust->VerifyDisplayInvite(
+      std::string_view(bytes, payload.length), state.identity_base);
+  if (!verified) return nil;
+  NSData *body = [NSData dataWithBytes:verified->data() length:verified->size()];
+  return [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+}
+
 void DispatchMain(dispatch_block_t block) {
   if ([NSThread isMainThread]) {
     block();
@@ -399,7 +411,8 @@ void DispatchMain(dispatch_block_t block) {
 - (void)enqueueVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer
                            width:(NSInteger)width
                           height:(NSInteger)height
-                   captureUptime:(NSTimeInterval)captureUptime;
+                   captureUptime:(NSTimeInterval)captureUptime
+                      generation:(uint64_t)generation;
 - (void)resetVideoDelivery;
 - (void)notifyVideoSettings:(crossdesk::VideoSettings)settings
                 generation:(uint64_t)generation;
@@ -577,7 +590,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   NSInteger _pendingVideoHeight;
   NSTimeInterval _pendingVideoCaptureUptime;
   bool _videoDeliveryScheduled;
-  uint64_t _videoDeliveryGeneration;
+  std::atomic<uint64_t> _videoDeliveryGeneration;
   std::mutex _fileMutex;
   std::atomic<int> _selectedDisplay;
   std::atomic<uint64_t> _receivedVideoFrames;
@@ -964,6 +977,37 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   });
 }
 
+- (void)connectToTrustedRemoteID:(NSString *)remoteID {
+  const std::string identifier = remoteID.UTF8String ?: "";
+  const uint64_t signal = _signalGeneration.load();
+  const uint64_t identity = _identityGeneration.load();
+  const uint64_t previous = _controllerGenerationCounter.load();
+  dispatch_async(_rtcQueue, ^{
+    if (previous != self->_controllerGenerationCounter.load()) return;
+    auto &state = *self->_state;
+    if (state.controller_peer || !state.pending_remote_id.empty()) return;
+    // A disconnect or manual connect queued since admission wins.
+    uint64_t expected = previous;
+    const uint64_t generation = previous + 1;
+    if (!self->_controllerGenerationCounter.compare_exchange_strong(expected, generation)) return;
+    if (identifier.empty() || identifier.find_first_of(":@") != std::string::npos ||
+        identifier.size() != [remoteID lengthOfBytesUsingEncoding:NSUTF8StringEncoding] ||
+        signal != self->_signalGeneration.load() || identity != self->_identityGeneration.load() ||
+        !state.identity_ready || !state.identity_peer || state.identity_base.empty() ||
+        state.identity_base == identifier || !state.trust) {
+      [self handleConnectionState:CrossDeskConnectionStateFailed remoteID:identifier generation:generation];
+      return;
+    }
+    state.pending_remote_id = identifier;
+    state.pending_password.clear();
+    state.preferred_display_resolutions.clear();
+    state.pending_controller_generation = generation;
+    [self createControllerPeer];
+    // Never retry an invitation when a later identity login succeeds.
+    state.pending_remote_id.clear();
+  });
+}
+
 - (void)disconnect {
   _controllerGenerationCounter.fetch_add(1);
   _activeControllerGeneration.store(0);
@@ -1020,8 +1064,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 }
 
 - (void)requestKeyFrame {
+  const uint64_t generation = _activeControllerGeneration.load();
   dispatch_async(_rtcQueue, ^{
-    if (self->_state->controller_peer) {
+    if ([self isControllerGenerationActive:generation] && self->_state->controller_peer) {
       const std::string stream = crossdesk::MakeDisplayStreamId(
           static_cast<size_t>(self->_selectedDisplay.load()));
       MiniRtcRequestVideoKeyFrame(self->_state->controller_peer, stream.c_str());
@@ -1055,6 +1100,19 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   const int wheel = raw_delta > 0 ? 1 : -1;
   const std::string message = MouseJSON(x, y, wheel, flag);
   [self sendMessage:message reliable:YES stream:kMouseStream];
+}
+
+- (void)sendControllerReport:(NSData *)packet {
+  const uint64_t generation = _activeControllerGeneration.load();
+  NSData *bytes = packet.copy;
+  dispatch_async(_rtcQueue, ^{
+    crossdesk::pad::Frame frame;
+    const char *data = static_cast<const char *>(bytes.bytes);
+    if (![self isControllerGenerationActive:generation] || !self->_state->controller_peer ||
+        !crossdesk::pad::Decode(data, bytes.length, frame) ||
+        self->_state->gamepad_ticket != frame.ticket || (frame.attached && self->_watchOnly.load())) return;
+    MiniRtcSendReliableDataFrame(self->_state->controller_peer, data, bytes.length, kControlStream);
+  });
 }
 
 - (void)sendWindowsKeyCode:(NSUInteger)keyCode isDown:(BOOL)isDown {
@@ -1132,14 +1190,43 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 
 - (void)switchToDisplay:(NSInteger)displayIndex {
   if (displayIndex < 0 || displayIndex >= 8) return;
-  [self resetVideoDelivery];
   _selectedDisplay.store(static_cast<int>(displayIndex));
+  [self resetVideoDelivery];
   _receivedVideoFrames.store(0);
   RemoteAction action{};
   action.type = ControlType::display_id;
   action.d = static_cast<int>(displayIndex);
   [self sendMessage:action.to_json() reliable:YES stream:kControlStream];
   [self requestKeyFrame];
+}
+
+- (void)sendVirtualDisplayCreate:(BOOL)create
+                      displayKey:(NSString *)displayKey
+                            mode:(NSArray<NSNumber *> *)mode
+                       requestID:(uint32_t)requestID {
+  RemoteAction action{};
+  action.type = ControlType::session_virtual_display;
+  action.virtual_display.request_id = requestID;
+  action.virtual_display.create = create;
+  action.virtual_display.display_key = displayKey.UTF8String ?: "";
+  if (create && mode.count == 3) {
+    action.virtual_display.mode = crossdesk::SessionVirtualMode{
+        mode[0].intValue, mode[1].intValue, mode[2].intValue};
+  }
+  const auto message = action.to_json();
+  const uint64_t generation = _activeControllerGeneration.load();
+  dispatch_async(_rtcQueue, ^{
+    if (![self isControllerGenerationActive:generation]) return;
+    if (!self->_watchOnly.load() && self->_state->controller_peer && !message.empty() &&
+        MiniRtcSendReliableDataFrame(self->_state->controller_peer, message.data(),
+                                     message.size(), kControlStream) == 0) return;
+    DispatchMain(^{
+      if (![self isControllerGenerationActive:generation]) return;
+      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+      if ([delegate respondsToSelector:@selector(rtcBridge:didFailVirtualDisplayRequest:)])
+        [delegate rtcBridge:self didFailVirtualDisplayRequest:requestID];
+    });
+  });
 }
 
 - (void)setAudioEnabled:(BOOL)enabled {
@@ -1379,6 +1466,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   if (generation == 0 || generation != _controllerGenerationCounter.load()) return;
   _state->controller_context.generation = generation;
   _state->supports_mouse_side_buttons = false;
+  _state->gamepad_ticket = 0;
   _activeControllerGeneration.store(generation);
   _state->controller_login = "C-" + _state->identity_base;
   MiniRtcParams params = MakeParams(*_state, _state->controller_login,
@@ -1441,7 +1529,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   }
   const std::string join_id = _state->pending_remote_id + "@" +
                               _state->pending_password;
-  MiniRtcJoinConnection(_state->controller_peer, join_id.c_str());
+  if (MiniRtcJoinConnection(_state->controller_peer, join_id.c_str()) != 0) {
+    [self handleConnectionState:CrossDeskConnectionStateFailed
+                        remoteID:_state->pending_remote_id generation:generation];
+    return;
+  }
 
   // Joining authenticates with "remote-id@password", while leaving is routed
   // by the remote peer ID alone (the same contract used by the desktop app).
@@ -1573,6 +1665,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 
   const uint64_t signal_generation = _signalGeneration.load();
   const uint64_t presence_generation = _presenceGeneration.load();
+  const uint64_t controller_generation = _controllerGenerationCounter.load();
 
   NSData *payload = [NSData dataWithBytes:message length:size];
   id decoded = [NSJSONSerialization JSONObjectWithData:payload
@@ -1582,6 +1675,30 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   NSDictionary *object = static_cast<NSDictionary *>(decoded);
   NSString *type = object[@"type"];
   if (![type isKindOfClass:NSString.class]) return;
+
+  if ([type isEqualToString:@"display_invite"] || [type isEqualToString:@"account_device_updated"]) {
+    if (_activeControllerGeneration.load()) return;
+    dispatch_async(_rtcQueue, ^{
+      const auto &state = *self->_state;
+      if (generation != self->_identityGeneration.load() ||
+          signal_generation != self->_signalGeneration.load() ||
+          controller_generation != self->_controllerGenerationCounter.load() ||
+          !state.identity_ready || !state.identity_peer || !state.trust ||
+          state.identity_base.empty() || state.controller_peer || !state.pending_remote_id.empty()) return;
+      NSDictionary *invite = VerifiedDisplayInvitePayload(payload, state);
+      if (!invite) return;
+      DispatchMain(^{
+        if (generation != self->_identityGeneration.load() ||
+            signal_generation != self->_signalGeneration.load() ||
+            controller_generation != self->_controllerGenerationCounter.load() ||
+            self->_activeControllerGeneration.load()) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveDisplayInvite:)])
+          [delegate rtcBridge:self didReceiveDisplayInvite:invite];
+      });
+    });
+    return;
+  }
 
   NSMutableDictionary<NSString *, NSNumber *> *presence =
       [NSMutableDictionary dictionary];
@@ -1746,12 +1863,13 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                 sourceID:(const char *)sourceID
             sourceIDSize:(size_t)sourceIDSize {
   if (!frame || frame->width == 0 || frame->height == 0) return;
+  // A display switch can race with pixel conversion. Keep the generation
+  // that was current when the stream ID was checked, through to enqueue.
+  const uint64_t delivery = _videoDeliveryGeneration.load();
+  const int slot = _selectedDisplay.load();
   if (sourceID && sourceIDSize > 0) {
-    const std::string source(sourceID, sourceIDSize);
-    const std::string expected = crossdesk::MakeDisplayStreamId(
-        static_cast<size_t>(_selectedDisplay.load()));
-    if (source != expected) return;
-  }
+    if (std::string_view(sourceID, sourceIDSize) != crossdesk::MakeDisplayStreamId(slot)) return;
+  } else if (slot != 0) return;
   // Translate the transport's calibrated capture time once, while the peer is
   // alive. Carry it with the exact pixels through coalescing and UI submission.
   const NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -1777,7 +1895,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     [self enqueueVideoPixelBuffer:pixel_buffer
                             width:frame->width
                            height:frame->height
-                    captureUptime:capture_uptime];
+                    captureUptime:capture_uptime generation:delivery];
     return;
   }
 
@@ -1870,21 +1988,22 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   [self enqueueVideoPixelBuffer:pixel_buffer
                           width:frame_width
                          height:frame_height
-                  captureUptime:capture_uptime];
+                  captureUptime:capture_uptime generation:delivery];
   CVPixelBufferRelease(pixel_buffer);
 }
 
 - (void)enqueueVideoPixelBuffer:(CVPixelBufferRef)pixelBuffer
                            width:(NSInteger)width
                           height:(NSInteger)height
-                   captureUptime:(NSTimeInterval)captureUptime {
+                   captureUptime:(NSTimeInterval)captureUptime
+                      generation:(uint64_t)generation {
   if (!pixelBuffer) return;
 
-  CVPixelBufferRetain(pixelBuffer);
   bool should_schedule = false;
-  uint64_t generation = 0;
   {
     std::lock_guard<std::mutex> lock(_pendingVideoMutex);
+    if (generation != _videoDeliveryGeneration.load()) return;
+    CVPixelBufferRetain(pixelBuffer);
     if (_pendingVideoBuffer) {
       CVPixelBufferRelease(_pendingVideoBuffer);
     }
@@ -1892,7 +2011,6 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     _pendingVideoWidth = width;
     _pendingVideoHeight = height;
     _pendingVideoCaptureUptime = captureUptime;
-    generation = _videoDeliveryGeneration;
     if (!_videoDeliveryScheduled) {
       _videoDeliveryScheduled = true;
       should_schedule = true;
@@ -2022,7 +2140,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         DispatchMain(^{
           if (![self isControllerGenerationActive:generation] || !self->_state) return;
           auto *st = self->_state.get();
-          if (st->wallpaper_chunk_id != cid || st->wallpaper_chunk_total != total) {
+          if (st->wallpaper_generation != generation || st->wallpaper_chunk_id != cid ||
+              st->wallpaper_chunk_total != total) {
+            st->wallpaper_generation = generation;
             st->wallpaper_chunk_id = cid;
             st->wallpaper_chunk_w = w;
             st->wallpaper_chunk_h = h;
@@ -2105,7 +2225,29 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       });
       return;
     }
+    if (action.type == ControlType::session_virtual_display_status) {
+      // The wire parser reserves id zero for restored screens. Never let a
+      // restored flag on a nonzero id acknowledge a fresh creation.
+      const auto &reply = action.virtual_display;
+      NSDictionary *raw = [message isKindOfClass:NSDictionary.class] ? message[@"virtual_display"] : nil;
+      if (![raw isKindOfClass:NSDictionary.class] ||
+          (raw[@"restored"] && ![raw[@"restored"] isEqual:@(reply.request_id == 0)])) return;
+      NSString *key = [NSString stringWithUTF8String:reply.display_key.c_str()];
+      if (!key) return;
+      NSDictionary *status = @{@"request_id": @(reply.request_id), @"create": @(reply.create),
+                               @"accepted": @(reply.accepted), @"display_key": key,
+                               @"restored": @(reply.request_id == 0)};
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveVirtualDisplayStatus:)])
+          [delegate rtcBridge:self didReceiveVirtualDisplayStatus:status];
+      });
+      return;
+    }
     if (action.type == ControlType::display_resolution_status ||
+        action.type == ControlType::display_scale_status ||
+        action.type == ControlType::restore_display_resolution_status ||
         action.type == ControlType::host_infomation) {
       const auto message = action.to_json();
       NSData *payload = [NSData dataWithBytes:message.data() length:message.size()];
@@ -2115,7 +2257,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveDisplayResolutions:)])
           [delegate rtcBridge:self didReceiveDisplayResolutions:payload];
       });
-      if (action.type == ControlType::display_resolution_status) return;
+      if (action.type != ControlType::host_infomation) return;
     }
     if (action.type == ControlType::video_settings_status) {
       [self notifyVideoSettings:action.vs generation:generation];
@@ -2136,10 +2278,13 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     if (action.type != ControlType::host_infomation) return;
     const BOOL supports_video_settings = action.i.supports_video_settings;
     const BOOL supports_text_input = action.i.supports_text_input;
+    const auto gamepad_ticket = action.i.gamepad_ticket;
     const bool side_buttons = action.i.supports_mouse_side_buttons;
     dispatch_async(_rtcQueue, ^{
-      if ([self isControllerGenerationActive:generation])
+      if ([self isControllerGenerationActive:generation]) {
+        self->_state->gamepad_ticket = gamepad_ticket;
         self->_state->supports_mouse_side_buttons = side_buttons;
+      }
     });
     NSString *platform = [NSString stringWithUTF8String:
         crossdesk::HostPlatformName(action.i.platform)];

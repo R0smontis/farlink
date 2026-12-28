@@ -603,6 +603,7 @@ void FileTransferManager::SetControllerWatchOnly(const std::string& remote,
   {
     std::unique_lock lock(owner_.connection_status_mutex_);
     if (!owner_.incoming_sessions_.SetWatchOnly(remote, watch_only)) return;
+    if (watch_only) owner_.gamepad_host_.Release(remote);
 #ifdef _WIN32
     if (watch_only) trackpad::Release(remote);
 #endif

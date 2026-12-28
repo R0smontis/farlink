@@ -5,11 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
 import 'preview/app.dart';
+import 'preview/controller.dart';
 
 void main() {
   if (!kDebugMode || !Platform.isMacOS) {
     throw UnsupportedError('Use flutter run -d macos --debug.');
   }
   WidgetsFlutterBinding.ensureInitialized();
-  runWidget(const PreviewApp());
+  runWidget(PreviewApp(controller: PreviewController(toolbarDemo: true)));
 }

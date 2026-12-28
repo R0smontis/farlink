@@ -5,7 +5,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import java.nio.ByteBuffer;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -19,6 +21,9 @@ final class HostTransport implements AutoCloseable {
     private final Runnable failed;
     private volatile boolean closed, control;
     private long handle, interfacesAt;
+    private final AtomicBoolean wakeQueued = new AtomicBoolean();
+    private ScheduledFuture<?> poll; // Only touched on NativeSession.RTC.
+    private boolean awaitingUi, ended;
 
     HostTransport(Context context, String name, NativeSession signal,
                   Consumer<JSONObject> listener, Runnable failed) {
@@ -53,33 +58,73 @@ final class HostTransport implements AutoCloseable {
 
     void setControl(boolean allowed) { control = allowed; }
 
+    void configured(long requestId, int fps) {
+        NativeSession.RTC.execute(() -> {
+            if (!closed && handle != 0) nConfigured(handle, requestId, fps);
+        });
+    }
+
     private void fail() { main.post(() -> { if (!closed) failed.run(); }); }
 
-    // Bound the number of pending ticks and UI deliveries to one each.
+    // Keep one UI delivery in flight. Already approved video may continue
+    // on RTC while the UI handles e.g. a batch of gestures or a display change.
     private void tick() {
-        if (closed) return;
+        poll = null;
+        if (closed || ended) return;
         try {
-            if (SystemClock.uptimeMillis() >= interfacesAt) {
+            if (!awaitingUi && SystemClock.uptimeMillis() >= interfacesAt) {
                 NativeSession.refreshLocalInterfaces(context);
                 interfacesAt = SystemClock.uptimeMillis() + 5000;
             }
-            String json = nTick(handle, identity(), control);
-            if (json == null) {
-                NativeSession.RTC.schedule(this::tick, 10, TimeUnit.MILLISECONDS);
-            } else {
+            String json = nTick(handle, identity(), control, awaitingUi);
+            if (json != null) {
                 JSONObject event = new JSONObject(json);
+                ended = event.has("end");
+                awaitingUi = true;
                 main.post(() -> {
                     if (closed) return;
                     listener.accept(event);
-                    if (!closed) NativeSession.RTC.execute(this::tick);
+                    if (!closed) NativeSession.RTC.execute(() -> {
+                        if (closed || ended) return;
+                        awaitingUi = false;
+                        if (poll != null) poll.cancel(false);
+                        tick();
+                    });
                 });
+                if (ended) return;
             }
-        } catch (JSONException | RuntimeException | LinkageError e) { fail(); }
+            // A delayed access unit must drain even if the desktop goes
+            // static. Never sleep on the shared RTC thread to pace video.
+            poll = NativeSession.RTC.schedule(this::tick, nNextTickUs(handle), TimeUnit.MICROSECONDS);
+        } catch (JSONException | RuntimeException | LinkageError e) {
+            ended = true;
+            fail();
+        }
     }
 
     // Protect the lifetime of the native mailbox across a final capture callback.
     synchronized void frame(ByteBuffer rgba, int w, int h, int stride) {
-        if (!closed && handle != 0 && !nFrame(handle, rgba, w, h, stride)) fail();
+        if (closed || handle == 0) return;
+        if (!nFrame(handle, rgba, w, h, stride)) { fail(); return; }
+        wake();
+    }
+
+    synchronized int encoded(ByteBuffer data, HostCapturePlan plan, boolean enhanced,
+            long pts, int kind, long generation) {
+        if (closed || handle == 0) return 0;
+        int feedback = nEncoded(handle, data, plan.width, plan.height, plan.fps, enhanced,
+                pts, kind, generation);
+        if (feedback >= 0 && kind != 2) wake();
+        return feedback;
+    }
+
+    private void wake() {
+        // A new callback can shorten the pending deadline. The native queue
+        // checks it again so early wakes cannot submit two frames together.
+        if (wakeQueued.compareAndSet(false, true)) NativeSession.RTC.execute(() -> {
+            wakeQueued.set(false);
+            if (poll != null && poll.cancel(false)) tick();
+        });
     }
 
     @Override public void close() {
@@ -105,9 +150,13 @@ final class HostTransport implements AutoCloseable {
     }
 
     private static native long nStart(long identity, String directory, String name, String version);
-    private static native String nTick(long host, long identity, boolean control);
+    private static native String nTick(long host, long identity, boolean control, boolean videoOnly);
+    private static native int nNextTickUs(long host);
     private static native String nPassword(long host);
     private static native boolean nFrame(long host, ByteBuffer rgba, int w, int h, int stride);
+    private static native int nEncoded(long host, ByteBuffer data, int width, int height, int fps,
+            boolean enhanced, long pts, int kind, long generation);
+    private static native void nConfigured(long host, long requestId, int fps);
     private static native boolean nAnnounceStop(long host, long identity);
     private static native void nStop(long host, long identity);
 }

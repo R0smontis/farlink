@@ -320,6 +320,20 @@ func (s *Store) DeleteAccountDevice(userID int64, deviceID string) (*AccountDevi
 	return &removed[0], nil
 }
 
+// TrustedDevicePair checks both current ID/key bindings and trust settings in one snapshot.
+func (s *Store) TrustedDevicePair(fromID, fromKey, toID, toKey string) (bool, error) {
+	var trusted bool
+	err := s.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM account_devices a
+		JOIN signal_devices src ON src.device_id = a.device_id AND src.public_key = a.public_key
+		JOIN account_devices b ON b.user_id = a.user_id AND b.device_id != a.device_id
+		JOIN signal_devices dst ON dst.device_id = b.device_id AND dst.public_key = b.public_key
+		WHERE a.device_id = ? AND a.public_key = ? AND b.device_id = ? AND b.public_key = ?
+			AND a.auto_trust_enabled = 1 AND b.auto_trust_enabled = 1
+	)`, fromID, fromKey, toID, toKey).Scan(&trusted)
+	return trusted, err
+}
+
 // ListTrustMeshPeers returns peer devices in the same account that have auto_trust_enabled=true.
 func (s *Store) ListTrustMeshPeers(userID int64, excludeDeviceID string) ([]AccountDevice, error) {
 	return s.accountDevices(boundDevices+` WHERE a.user_id = ? AND a.device_id != ? AND a.auto_trust_enabled = 1

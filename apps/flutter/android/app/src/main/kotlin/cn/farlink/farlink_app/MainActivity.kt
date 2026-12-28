@@ -45,6 +45,12 @@ class MainActivity : FlutterActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        viewer?.dispatchGamepadKey(event) == true || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean =
+        viewer?.dispatchGamepadMotion(event) == true || super.dispatchGenericMotionEvent(event)
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         viewer?.setWindowFocused(hasFocus)

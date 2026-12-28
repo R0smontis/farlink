@@ -231,8 +231,8 @@ class LanHost {
     params.enable_srtp = true;
     params.turn_mode = MiniRtcTurnDisabled;
     params.video_content_type = MiniRtcVideoContentType::ScreenContent;
-    params.video_quality = MiniRtcVideoQualityMedium;
-    params.video_frame_rate = 30;
+    params.video_quality = MiniRtcVideoQualityHigh;
+    params.video_frame_rate = 60;
     params.video_degradation_preference =
         MiniRtcVideoDegradationPreference::MaintainResolution;
 

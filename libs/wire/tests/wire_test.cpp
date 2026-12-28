@@ -158,6 +158,8 @@ int main() {
   std::strcpy(host.i.capture_method, "ScreenCaptureKit");
   host.i.platform = crossdesk::HostPlatform::MacOS;
   host.i.data_only = true;
+  host.i.gamepad_ticket = 4294967299ULL;
+  host.i.voice_route = 1;
   host.i.host_name_size = std::strlen(host.i.host_name);
   host.i.display_list = display_names;
   host.i.display_num = 1;
@@ -168,6 +170,7 @@ int main() {
   crossdesk::RemoteAction parsed_host{};
   ok &= Expect(parsed_host.from_json(host.to_json()) &&
                    parsed_host.i.data_only && parsed_host.i.display_num == 1 &&
+                   parsed_host.i.gamepad_ticket == 4294967299ULL && parsed_host.i.voice_route == 1 &&
                    std::string(parsed_host.i.host_name) == "Test Mac" &&
                    std::string(parsed_host.i.app_version) == "1.5.3-2-20260928" &&
                    std::string(parsed_host.i.capture_method) == "ScreenCaptureKit" &&

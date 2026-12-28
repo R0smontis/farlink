@@ -123,6 +123,8 @@ Each connection opens its own control window. The first connection uses the defa
 | Peripherals → Release Mouse (Windows) | You can also press `Ctrl+Alt+G` while the session has focus. Click the remote picture or choose Control Mouse to resume. The first click to resume stays local |
 | Watch mode / Return to control | Switch with the title bar button or the button beside the fullscreen control. When the title starts with “Watch mode”, scroll to zoom, drag to pan, or double-click to fit. Keyboard and pointer input stay local |
 | Speaker | Play / mute remote audio |
+| Peripherals → Gamepad | Desktop, Android and iOS clients automatically forward up to four standard controllers while the control session is in the foreground. Watch and file-only sessions reject gamepad input |
+| Peripherals → Microphone | Send microphone audio from a desktop controller after the host grants access for this run and the connection is encrypted |
 | Folder | Open the dual-pane file browser and transfer files or folders between local and remote directories |
 | Video settings | Adjust video quality, capture frame rate, supported remote display resolution, and video preference |
 | Quality → Edit bitrate tiers | Drag a row by its handle to reorder it. Auto stays at the top. Reordering does not change any device’s selected bitrate cap |
@@ -131,6 +133,12 @@ Each connection opens its own control window. The first connection uses the defa
 | Privacy screen | Enable or disable the host's privacy screen; hover to see its status and available actions |
 | Fullscreen | Enter / exit fullscreen |
 | Disconnect | End the session. Updated hosts do not lock on disconnect. The operating system's own lock policy still applies |
+
+### Gamepads and voice
+
+Windows hosts emulate Xbox 360 controllers with an installed [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver. The project is [retired](https://docs.nefarius.at/projects/ViGEm/End-of-Life/). Check compatibility before installing. Linux hosts require write access to `/dev/uinput`. macOS hosts require a build signed with Apple's virtual HID entitlement. Farlink leaves drivers and OS permissions under your control. Sticks, triggers, the D-pad and standard buttons are supported. Rumble is currently unavailable.
+
+On a Windows host, install [VB-CABLE](https://vb-audio.com/Cable/) and restart if requested. Keep the actual speakers or headphones as the default playback device. Enable both **CABLE Input** (playback) and **CABLE Output** (recording). Start Farlink as the signed-in user, open **Settings → Security** and allow the controller microphone for this run. On the controller, enable the microphone under **Control Center → Peripherals** and grant the system recording permission. Select **CABLE Output** as the microphone in the host game or meeting app. The Windows route stops when the cable is unavailable. Check the destination before enabling on legacy or non-Windows hosts, which may play voice over speakers.
 
 Controller Mouse uses absolute coordinates, draws the remote cursor shape locally and disables automatic pointer lock. Switch back to Smart Mouse for games that lock the camera to the pointer. Smart Mouse checks pointer confinement and recentering. When a Windows game menu hides the system pointer, moving the mouse briefly reveals a local arrow. Host Mouse shows the cursor in the video. The controller remembers the choice per device and hides its local copy when the video already includes the system cursor.
 
@@ -205,6 +213,10 @@ Desktop and native mobile controllers remember confirmed resolutions per remote 
 <a id="settings"></a>
 
 ## Client settings and updates
+
+**Wireless display on macOS**. Sign in to the same account on the same server on both devices. Enable remote assistance and same-account control. Keep the updated mobile app open on an unlocked phone or tablet. On the Mac, click the two-display icon in the upper right and select the online device. Confirm on the Mac if prompted. The mobile app connects and switches to the new extended desktop. Use the layout option to arrange displays or click Disconnect next to the device to end the session. An existing mobile session stays in place.
+
+**Connection history on macOS**. Click the bell to open a separate window. Filter by direction or search by name or device ID. Each account and server has a separate local history with up to 200 completed connections. Clearing history keeps live sessions, devices, passwords and quick launch settings. Service status is in the More menu.
 
 Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save** applies your choices and **Cancel** discards them.
 
@@ -324,11 +336,15 @@ The [Farlink APK](https://github.com/R0smontis/farlink/releases) supports arm64 
 
 ### Share the Android screen
 
-1. Open **Remote assistance → Host this device**. For remote gestures, first enable Farlink in Android Accessibility settings. Viewing alone does not require accessibility permission.
-2. Start a session and keep Farlink in the foreground. The invitation expires after ten minutes. Share the device ID or direct IP address and the corresponding password only with someone you trust. ID and LAN passwords differ. Each invitation generates a new LAN password.
-3. Verify the requester. Viewing is the default. Allow control only if needed. Follow Android's prompts to enable the sharing notification and share the entire screen. Close sensitive content before sharing, including private notifications.
-4. Switch to the app you want to share. Left-click or drag for touch gestures, scroll to swipe, right-click to go back, and press Home to return to the home screen. Remote gestures are disabled on Farlink itself and protected system screens. This mode shares video and optional gestures. It does not provide remote text entry, file access or power controls.
-5. Tap **Stop sharing** or the ongoing notification. Locking the screen, revoking capture or disconnecting also ends sharing. A new session requires fresh approval.
+1. Open **Remote assistance → Host this device**. To allow remote control, first enable Farlink in Android Accessibility settings. If both builds are installed, choose the service for the build you are using. Viewing alone does not require accessibility permission.
+2. Standard mode is the default. For **Shizuku enhanced mode** on Android 14 or later, [start Shizuku](https://shizuku.rikka.app/guide/setup/) version 13 or newer using wireless debugging. Return to Farlink and enable the switch. You may need to start Shizuku again after a reboot.
+3. Start a session and keep Farlink in the foreground. The invitation expires after ten minutes. Share the device ID or direct IP address and its password only with someone you trust. ID and LAN passwords differ. Each invitation generates a new LAN password.
+4. Verify the requester. Viewing is the default. Allow control only if needed. Enable sharing notifications and follow the prompts to share the entire screen in standard mode or authorize Shizuku in enhanced mode. Hide sensitive content first, including personal notifications.
+5. After you allow control, Farlink returns to the home screen if it is still in the foreground when the connection starts. Left-click or drag for touch gestures, scroll to swipe, right-click to go back, and press Home to return to the home screen. Enhanced mode can send basic physical keys to the foreground app on supported systems. Farlink blocks remote input on its own hosting screen. Touches follow screen coordinates. Stop sharing before handling sensitive information or permission prompts locally. IME text, file transfer and power control are unavailable.
+6. If the input service stops, the session switches to view-only. Once the service is available again, tap **Allow control again** on the host and confirm. Sessions that started as view-only require a new connection for control.
+7. Tap **Stop sharing** or the ongoing notification to disconnect. Locking the screen, revoking capture or disconnecting also ends sharing. A new session requires fresh local approval. Stop the current session to change modes.
+
+Standard mode targets up to 60 fps. Enhanced mode adds 90 and 120 fps on supported displays and encoders. Both prefer MediaCodec Surface input and fall back to the compatibility path if needed. Choose Original for native resolution, up to 3840 pixels on the long edge and 2160 on the short edge. For example, the 1080p preset uses 1080×2400 on a 1440×3200 phone in portrait orientation. Actual frame rates depend on screen activity, system refresh rate, encoding and network conditions.
 
 ### Control another device
 

@@ -4,11 +4,6 @@
 
 namespace crossdesk::updates::detail {
 
-// Shared by the GitHub HTML, Atom and JSON readers.
-bool IsValidVersion(std::string_view tag);
-bool IsNewerVersion(std::string_view tag, std::string_view current);
-bool AcceptsRelease(UpdateChannel channel, std::string_view tag, bool prerelease);
-
 struct PlatformAssets {
   UpdateAssetKind kind = UpdateAssetKind::none;
   std::string filename;

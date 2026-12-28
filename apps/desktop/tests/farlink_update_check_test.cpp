@@ -342,10 +342,12 @@ const std::string kAssets = kList + "/expanded_assets/";
 const std::string kApi = "/repos/R0smontis/farlink/releases?per_page=100";
 const ReleasePlatform kMac{ReleasePlatform::Os::macos, "arm64", false};
 
-std::string Section(const std::string& tag, const std::string& badge = "") {
+std::string Section(const std::string& tag, const std::string& badge = "",
+                    const std::string& published = "") {
   return "<section data-release-anchor='release-" + tag + "'><a href='" + kList +
          "/tag/" + tag + "'>Farlink</a><span class='Label'> " + badge +
-         " </span><div class='markdown-body'><span>Pre-release</span></div>"
+         " </span><relative-time datetime='" + published + "'></relative-time>"
+         "<div class='markdown-body'><span>Pre-release</span></div>"
          "<include-fragment loading='lazy' src='https://github.com" +
          kAssets + tag + "'></include-fragment></section>";
 }
@@ -384,6 +386,90 @@ crossdesk::updates::CheckResult Replay(
       });
   Require(index == responses.size(), "Expected more requests during replay");
   return result;
+}
+
+void CheckPublicationOrder() {
+  const std::string early = "v1.8.1-pre.34.1", stable = "v1.8.1";
+  const std::string previous = "v1.8.1-pre.72.1", latest = "v1.8.1-pre.74.1";
+  const std::string t34 = "2026-12-16T14:41:43Z", final_time = "2026-12-18T02:16:55Z";
+  const std::string t72 = "2026-12-27T18:22:22Z", t74 = "2026-12-27T19:56:53Z";
+  const auto published = [](const std::string& tag, const std::string& time) {
+    auto release = Release(tag, tag.find('-') != tag.npos);
+    release["published_at"] = time;
+    for (const auto& name : {"farlink-macos-arm64-" + tag.substr(1) + ".dmg", std::string("SHA256SUMS")})
+      release["assets"].push_back({{"name", name},
+          {"browser_download_url", std::string(kDownloadBase) + tag + "/" + name}});
+    return release;
+  };
+  const auto beta = UpdateChannel::beta;
+  const auto history = json::array({published(stable, final_time), published(early, t34),
+                                    published(latest, t74), published(previous, t72)});
+  const auto payload = history.dump();
+  const auto local = "1.8.1-pre.72.1+local";
+  const auto update = SelectRelease(local, payload, kMac);
+  Require(update.tag == latest && update.IsUpdateFor(local) && !update.IsUpdateFor(latest) &&
+              update.HasVerifiedAsset(), "pre72 must upgrade to pre74, not the older final");
+  const std::atomic<bool> cancelled{true};
+  const auto stale = crossdesk::updates::DownloadVerifiedRelease(
+      latest, update, {}, cancelled, {});
+  Require(stale.error == crossdesk::updates::DownloadError::invalid_url,
+          "A check performed for another installed version must fail before downloading");
+  auto next_base = history;
+  next_base.push_back(published("v1.8.2-pre.75.1", "2026-12-28T04:30:00Z"));
+  Require(SelectRelease(latest, next_base.dump(), kMac).tag == "v1.8.2-pre.75.1" &&
+              SelectRelease(stable, next_base.dump(), kMac).tag.empty(),
+          "A new base can reach legacy pre builds without opting stable users into previews");
+  Require(SelectRelease(latest, payload, kMac).tag.empty() &&
+              SelectRelease(previous, payload, UpdateChannel::stable, kMac).tag.empty(),
+          "A final published before the installed workflow run cannot replace it");
+  Require(SelectRelease(early, payload, UpdateChannel::stable, kMac).tag == stable &&
+              SelectRelease(early, payload, kMac).tag == latest &&
+              SelectRelease("1.8.0", payload, beta, kMac).tag == latest &&
+              SelectRelease(stable, payload, beta, kMac).tag == latest &&
+              SelectRelease(stable, payload, kMac).tag.empty(),
+          "Publish order must work from both sides of a final without leaking beta to stable");
+  auto partial = history;
+  partial[2]["assets"] = json::array();
+  Require(SelectRelease(previous, partial.dump(), kMac).tag == latest &&
+              !SelectRelease(previous, partial.dump(), kMac).HasVerifiedAsset(),
+          "A missing package must not fall back to an old verified final");
+  for (const auto& date : {"", "2026-02-30T00:00:00Z", "2026-12-27T18:22:22Z"}) {
+    const auto unknown = json::array({published(stable, date), published(previous, t72)}).dump();
+    Require(SelectRelease(previous, unknown, kMac).tag.empty(),
+            "Missing, invalid and identical dates cannot prove an upgrade");
+  }
+  Require(SelectRelease("1.8.1-pre.73.1", json::array({published(stable, final_time)}).dump()).tag.empty(),
+          "An unpublished installed run cannot be downgraded by a same-base final");
+  Require(SelectRelease(latest, json::array({published(previous, "2027-01-01T00:00:00Z"),
+              published("v1.8.0", "2027-01-02T00:00:00Z")}).dump()).tag.empty(),
+          "Republishing a lower version later does not upgrade it");
+  const auto page = Section(stable, "Latest", final_time) + Section(latest, "Pre-release", t74) +
+                    Section(previous, "Pre-release", t72) + Section(early, "Pre-release", t34);
+  const auto links = AssetLink(latest, "farlink-macos-arm64-1.8.1-pre.74.1.dmg") +
+                     AssetLink(latest, "SHA256SUMS");
+  const auto web = Replay(local, beta, kMac, {{Kind::releases, kList, 200, page},
+      {Kind::assets, kAssets + latest, 200, links}});
+  Require(web.tag == latest && web.IsUpdateFor(local) && web.HasVerifiedAsset() &&
+              Replay(latest, beta, kMac, {{Kind::releases, kList, 200, page}}).tag.empty(),
+          "The public HTML page must select the same update without an API request");
+  const auto fallback = Replay(latest, UpdateChannel::stable, kMac, {
+      {Kind::releases, kList, 503, ""},
+      {Kind::latest, kList + "/latest", 302, "", kList + "/tag/" + stable},
+      {Kind::api, kApi, 200, payload}});
+  Require(fallback.tag.empty(), "A latest redirect is not publication evidence");
+  const auto newer_final = published(stable, "2026-12-28T04:00:00Z");
+  const auto promoted = Replay(latest, beta, kMac, {
+      {Kind::releases, kList, 200, Section(stable) + Section(latest)},
+      {Kind::api, kApi, 200, json::array({newer_final, published(latest, t74)}).dump()}});
+  Require(promoted.tag == stable && promoted.IsUpdateFor(latest),
+          "A confirmed later final must remain installable when HTML timestamps are missing");
+  const auto edited = Replay(latest, beta, kMac, {
+      {Kind::releases, kList, 503, ""},
+      {Kind::atom, kList + ".atom", 200, "<feed xmlns='http://www.w3.org/2005/Atom'>"
+       "<entry><link rel='alternate' href='" + kList + "/tag/" + stable + "'/>"
+       "<updated>2027-01-01T00:00:00Z</updated></entry></feed>"},
+      {Kind::api, kApi, 200, payload}});
+  Require(edited.tag.empty(), "Editing old release notes must never promote an older final");
 }
 
 void CheckWebReleases() {
@@ -432,8 +518,8 @@ void CheckWebReleases() {
   Require(current.error == CheckError::none && current.tag.empty(),
           "Stable must skip GitHub flags and prerelease tags, and reject external pagination");
   const auto flagged = Replay("1.8.1-pre.9", stable, kMac, {
-      {Kind::releases, kList, 200, filtered + next},
-      {Kind::releases, kList + "?page=2", 200, Section("v1.8.1")},
+      {Kind::releases, kList, 200, filtered + Section("v1.8.1-pre.9", "Pre-release", "2026-12-01T01:00:00Z") + next},
+      {Kind::releases, kList + "?page=2", 200, Section("v1.8.1", "", "2026-12-18T01:00:00Z")},
       {Kind::assets, kAssets + "v1.8.1", 200, AssetLink("v1.8.1", "SHA256SUMS") +
           AssetLink("v1.8.1", "farlink-macos-arm64-v1.8.1.dmg")}});
   Require(flagged.tag == "v1.8.1" && flagged.HasVerifiedAsset(),
@@ -577,6 +663,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   CheckSelection();
+  CheckPublicationOrder();
   CheckWebReleases();
   CheckAssetSelectionAndSecurity();
   CheckSessionRecoveryAndHostReconnect();

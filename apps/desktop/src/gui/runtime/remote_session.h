@@ -190,6 +190,13 @@ struct RemoteSession {
   static constexpr std::size_t kMaxAutomationResults = 64;
   std::mutex automation_results_mutex_;
   std::deque<std::string> automation_results_;
+  // MCP shares the transport with Quick Launch, never its completion queue.
+  uint64_t agent_automation_id_ = 0;
+  uint64_t agent_automation_binding_ = 0;
+  std::string agent_automation_result_;
+  // Accessed only on the FFI/UI thread, excluded from normal browser polls.
+  uint32_t agent_browser_request_ = 0;
+  uint64_t agent_browser_binding_ = 0;
   std::atomic<bool> clipboard_allowed_{false};
   std::atomic<bool> clipboard_requested_{true};
   // Focus may move to Finder/Explorer for a paste. Only consent changes
@@ -224,6 +231,8 @@ struct RemoteSession {
   bool turn_once_ = false;
   bool media_reconnect_queued_ = false;
   std::atomic<bool> host_true_color_ready_{false};
+  std::atomic<uint8_t> voice_route_{0};
+  std::atomic<uint64_t> gamepad_ticket_{0};
   std::atomic<bool> supports_microphone_playback_{false};
   std::atomic<bool> host_microphone_allowed_{false};
   std::atomic<bool> microphone_pending_{false};

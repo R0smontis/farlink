@@ -71,7 +71,8 @@ void GuiRuntime::QueueSessionVirtualDisplay(const std::string& id,
   const auto startup = initial_display_resolutions_.find(id);
   if (startup == initial_display_resolutions_.end() || startup->second.source.lock() != events ||
       !startup->second.state.connected || session_virtual_commands_.size() >= 8) return;
-  session_virtual_commands_.push_back({id, events, startup->second.generation, command});
+  session_virtual_commands_.push_back({id, events, startup->second.generation, command,
+      DisplayResolutionState::Clock::now() + std::chrono::seconds(3)});
 }
 
 bool GuiRuntime::SessionVirtualControllerActive(const PendingSessionVirtualDisplay& request) {
@@ -244,6 +245,23 @@ void GuiRuntime::HandleSessionVirtualDisplay(bool shutdown) {
   {
     std::lock_guard lock(display_resolution_commands_mutex_);
     if (shutdown) session_virtual_commands_.clear();
+#if defined(__APPLE__) || defined(_WIN32)
+    // HostInfo can reach a mobile viewer before UpdateInteractions starts
+    // capture. Keep early creates in the bounded queue, never delay releases.
+    // The normal path below still checks authorization and session generation.
+    else if (!screen_capturer_is_started_ && !session_virtual_commands_.empty() && !blocked()) {
+      const auto now = Clock::now();
+      auto& queue = session_virtual_commands_;
+      for (auto it = queue.begin(); it != queue.end();) {
+        if (it->command.create && now < it->capture_deadline) {
+          ++it;
+        } else {
+          commands.push_back(std::move(*it));
+          it = queue.erase(it);
+        }
+      }
+    }
+#endif
     else commands.swap(session_virtual_commands_);
   }
   for (auto& request : commands) {
@@ -618,13 +636,12 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   // Re-advertise after local changes/hotplug as well as remote requests. The
   // optional host-info extension is harmless to pre-feature controllers. The
   // wake station address is attached per direct LAN controller only.
-  std::string cloud_message, lan_message;
+  // Gamepad capabilities carry the individual admission ticket.
   for (const auto &id : controllers) {
     if (!IsAuthorizedController(id)) continue;
     const bool direct_controller = id.rfind("lan/", 0) == 0;
-    auto& message = direct_controller ? lan_message : cloud_message;
-    if (message.empty())
-      message = BuildHostInformation(false, {}, direct_controller, &last_display_resolutions_);
+    const auto message = BuildHostInformation(false, {}, direct_controller,
+                                              &last_display_resolutions_, false, id);
     if (message.empty()) continue;
     SendControllerData(id, message.data(), message.size(),
                        control_data_label_.c_str());

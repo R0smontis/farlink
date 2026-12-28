@@ -1,6 +1,7 @@
 package cn.crossdesk.mobile;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.view.Surface;
 import android.content.ClipData;
 import android.content.ClipDescription;
@@ -8,9 +9,11 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.media.MediaRouter;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.AtomicFile;
@@ -148,7 +151,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     break;
                 case "mobileCheckUpdate": {
                     Map<?, ?> args = call.arguments == null ? java.util.Collections.emptyMap() : arguments(call);
-                    updater.check(optionalString(args, "currentVersion"), optionalString(args, "channel"), result::success);
+                    updater.check(optionalString(args, "channel"), result::success);
                     break;
                 }
                 case "mobileDownloadAndInstallUpdate": {
@@ -557,8 +560,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         if (!started) throw new IllegalStateException("mobileStart is required");
     }
 
+    public boolean dispatchGamepadKey(android.view.KeyEvent event) {
+        return viewer != null && viewer.pads.key(event);
+    }
+    public boolean dispatchGamepadMotion(android.view.MotionEvent event) {
+        return viewer != null && viewer.pads.motion(event);
+    }
     public void setWindowFocused(boolean value) {
         focused = value;
+        if (viewer != null) viewer.syncGamepads();
+        if (value && receiver != null) receiver.windowFocused();
         if (viewer == null) return;
         if (!value) viewer.releaseInput();
         viewer.updateClipboardMonitor();
@@ -566,6 +577,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
     public void setForeground(boolean value) {
         foreground = value;
+        if (viewer != null) viewer.syncGamepads();
         if (receiver != null) receiver.foreground(value);
         if (viewer == null) return;
         if (!value) viewer.releaseInput();
@@ -606,6 +618,30 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         publishSignal("closed", "");
     }
 
+    private boolean interactive() {
+        if (!started || !foreground || !focused || activity == null || activity.isFinishing() ||
+                activity.isDestroyed() || !activity.hasWindowFocus() || receiver.active()) return false;
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager lock = context.getSystemService(KeyguardManager.class);
+        if (power == null || !power.isInteractive() || lock == null || lock.isKeyguardLocked()) return false;
+        MediaRouter router = context.getSystemService(MediaRouter.class);
+        MediaRouter.RouteInfo route = router == null ? null : router.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_VIDEO);
+        return route == null || route == router.getDefaultRoute() ||
+                route.getPlaybackType() != MediaRouter.RouteInfo.PLAYBACK_TYPE_REMOTE;
+    }
+
+    private boolean canStartDisplay() {
+        return viewer == null && probe == null && signaling != null && signaling.identityOnline(deviceId) &&
+                signalStatus.equals("connected") && interactive();
+    }
+
+    static Map<String, Object> displayInvitePayload(JSONObject invite, String localId) {
+        if (localId.isEmpty() || !localId.equals(invite.opt("to"))) return null;
+        return mapOf("from", invite.optString("from"), "to", localId,
+                "from_key", invite.optString("from_key"), "to_key", invite.optString("to_key"),
+                "nonce", invite.optString("nonce"), "time", invite.optLong("time"));
+    }
+
     private void ensureSignaling() {
         if (host.isEmpty()) {
             publishSignal("closed", "");
@@ -634,6 +670,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 if (state == 1 && probe != null && !probe.direct && probe.session != null)
                     probe.join();
             }
+            @Override public void displayInvite(JSONObject invite) {
+                if (generation != signalGeneration || !canStartDisplay()) return;
+                Map<String, Object> payload = displayInvitePayload(invite, deviceId);
+                if (payload != null) emit("mobileDisplayInvite", payload);
+            }
             @Override public void signalingEnded(String reason) {
                 if (generation != signalGeneration || !started) return;
                 boolean tlsError = signalStatus.equals("tls_cert_error");
@@ -645,6 +686,22 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
         });
         signaling.start();
+    }
+
+    static final class ViewerAccess {
+        final boolean accountTrustOnly, remember;
+        final String password, mode;
+
+        ViewerAccess(Map<?, ?> args, boolean direct) {
+            accountTrustOnly = args.containsKey("accountTrustOnly") && bool(args, "accountTrustOnly");
+            mode = direct ? "direct" : string(args, "connectionMode");
+            if (accountTrustOnly && !mode.equals("auto") && !mode.equals("p2p") && !mode.equals("relay"))
+                throw new IllegalArgumentException("Device trust requires a signaling connection");
+            password = accountTrustOnly ? "" : string(args, "password");
+            remember = !accountTrustOnly && bool(args, "rememberPassword");
+            if (password.length() > 128 || password.contains("@") || password.indexOf('\0') >= 0)
+                throw new IllegalArgumentException("Invalid access password");
+        }
     }
 
     private void connect(Map<?, ?> args, MethodChannel.Result result) {
@@ -661,6 +718,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         String remote = string(args, "remoteId").replace(" ", "");
         boolean direct = !address.isEmpty();
         if (direct == !remote.isEmpty()) throw new IllegalArgumentException("Supply either a LAN address or a device ID");
+        ViewerAccess access = new ViewerAccess(args, direct);
+        if (access.accountTrustOnly && (remote.equals(deviceId) || !canStartDisplay())) {
+            result.error("display_unavailable", "A foreground, idle device ID connection is required", null);
+            return;
+        }
         if (direct) {
             int directPort = integer(args, "port", 1, 65535);
             if (address.startsWith("[") && address.endsWith("]")) address = address.substring(1, address.length() - 1);
@@ -675,24 +737,25 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     remote.chars().anyMatch(ch -> ch <= 32 || ch == 127))
                 throw new IllegalArgumentException("Invalid device ID");
         }
-        String password = string(args, "password");
-        if (password.length() > 128 || password.contains("@") || password.indexOf('\0') >= 0)
-            throw new IllegalArgumentException("Invalid access password");
         boolean viewOnly = bool(args, "viewOnly");
-        boolean remember = bool(args, "rememberPassword");
+        int preset = integer(args, "preset", 0, 4);
+        int fps = integer(args, "fps", 30, 144);
         if (viewer != null) viewer.finish("closed", "superseded", false);
         if (probe != null && probe.remote.equals(remote)) probe.close();
         lastAttempt = attempt;
         String savedDeviceId = direct && args.get("savedDeviceId") instanceof String id ? id.trim() : "";
-        viewer = new Viewer(attempt, direct, remote, savedDeviceId, password, viewOnly, remember, result);
-        viewer.connectionMode = direct ? "direct" : string(args, "connectionMode");
-        viewer.videoSettings.requestedPreset = integer(args, "preset", 0, 4);
-        viewer.videoSettings.requestedFps = integer(args, "fps", 30, 144);
+        viewer = new Viewer(attempt, direct, remote, savedDeviceId, access, viewOnly, result);
+        viewer.videoSettings.requestedPreset = preset;
+        viewer.videoSettings.requestedFps = fps;
         viewer.begin();
     }
 
     private void probeConnect(Map<?, ?> args, MethodChannel.Result result) {
-        if (receiver.active()) { result.success(false); return; }
+        if (receiver.active() || (viewer != null && viewer.accountTrustOnly) ||
+                (args.containsKey("accountTrustOnly") && bool(args, "accountTrustOnly"))) {
+            result.success(false);
+            return;
+        }
         long attempt = whole(args, "attempt", 1, Long.MAX_VALUE);
         if (attempt <= lastProbeAttempt) {
             result.success(false);
@@ -946,11 +1009,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
     private final class Viewer extends Listener implements TextureRegistry.SurfaceProducer.Callback, AndroidHdrView.Sink {
         final long attempt;
-        final boolean direct, viewOnlyLocked, remember;
+        final boolean direct, viewOnlyLocked, remember, accountTrustOnly;
         final String remote, credentialScope;
         final Set<Integer> keys = new HashSet<>();
         final RemoteVideoSettings videoSettings = new RemoteVideoSettings(preferences);
-        String connectionMode;
+        final String connectionMode;
         boolean supportsSubscription;
         int maxCustomBitrateMbps;
         NativeSession session;
@@ -963,30 +1026,32 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         String connectionPhase, connectionDetail;
         boolean joining;
         boolean relayConnecting;
-        JSONArray displays = new JSONArray();
-        JSONArray displayResolutions = new JSONArray();
+        final DisplaySlots displays = new DisplaySlots();
         boolean supportsSuperScreen, supportsSessionVirtualDisplay, supportsPowerActions;
         boolean superScreenEnabled, superScreenActive, superScreenPending;
         String superScreenError = "";
         int superScreenWidth, superScreenHeight, superScreenFps;
-        final List<String> ownedVirtualKeys = new ArrayList<>();
+        final VirtualDisplays virtual = new VirtualDisplays();
         int virtualDisplayLimit = 4;
         final List<List<Integer>> virtualModes = new ArrayList<>();
-        long pendingVirtualRequest;
-        String pendingVirtualRelease = "";
         final Runnable virtualDisplayTimeout = () -> {
-            if (!current() || pendingVirtualRequest == 0) return;
-            pendingVirtualRequest = 0;
-            virtualDisplayError = "virtual_unconfirmed";
+            if (!current() || virtual.pending == 0) return;
+            virtual.pending = 0;
+            virtual.error = "virtual_unconfirmed";
             event(displayCapabilitiesState());
         };
-        String virtualDisplayError = "";
         long nextControlRequestId = 1;
         int selectedDisplay;
         final Set<Integer> heldMouseButtons = new HashSet<>();
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
         boolean watchOnly, ready, desiredPrivacy, usedSavedPassword;
+        final PhysicalGamepads pads = new PhysicalGamepads(main);
+        long gamepadTicket;
+        void syncGamepads() {
+            boolean allow = current() && ready && foreground && focused && !watchOnly && !viewOnlyLocked && !accountTrustOnly && !finishing;
+            pads.bind(allow ? session : null, allow ? gamepadTicket : 0);
+        }
         boolean audioEnabled = true;
         boolean shareClipboard = true;
         private final ClipboardManager clipboardManager = context.getSystemService(ClipboardManager.class);
@@ -1003,8 +1068,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             capturePreview();
         };
 
-        Viewer(long attempt, boolean direct, String remote, String savedDeviceId, String password,
-               boolean viewOnly, boolean remember, MethodChannel.Result result) {
+        Viewer(long attempt, boolean direct, String remote, String savedDeviceId, ViewerAccess access,
+               boolean viewOnly, MethodChannel.Result result) {
+            accountTrustOnly = access.accountTrustOnly;
+            connectionMode = access.mode;
+            password = access.password;
+            remember = access.remember;
             this.attempt = attempt;
             this.direct = direct;
             this.remote = remote;
@@ -1020,10 +1089,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 record.put("lan_port", Integer.parseInt(remote.substring(colon + 1)));
                 record.put("lan_device_id", savedDeviceId);
             }
-            this.password = password;
             this.watchOnly = viewOnly;
             this.viewOnlyLocked = false;
-            this.remember = remember;
             connectionResult = result;
             credentialScope = "remote-password:" + host.toLowerCase(java.util.Locale.ROOT) + ":" + port + ":" + remote;
         }
@@ -1127,7 +1194,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 session.videoSettings(target, request);
                 return;
             }
-            JSONObject display = displays.optJSONObject(selectedDisplay);
+            JSONObject display = displays.bounds.optJSONObject(selectedDisplay);
             int width = display == null ? 0 : display.optInt("right") - display.optInt("left");
             int height = display == null ? 0 : display.optInt("bottom") - display.optInt("top");
             try {
@@ -1214,12 +1281,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
 
         @Override public void wallpaperPreview(byte[] jpeg) {
-            if (!current() || !savePreviews || jpeg == null || jpeg.length == 0) return;
+            if (accountTrustOnly || !current() || !savePreviews || jpeg == null || jpeg.length == 0) return;
             wallpaper = jpeg;
             if (ready && previewSource.equals("wallpaper")) refreshPreview();
         }
 
         void refreshPreview() {
+            if (accountTrustOnly) return;
             main.removeCallbacks(previewTick);
             ++revision;
             copyPending = screenshotSaved = previewScheduled = false;
@@ -1230,14 +1298,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
 
         void schedulePreview() {
-            if (!ready || !savePreviews || !previewSource.equals("screenshot") ||
+            if (accountTrustOnly || !ready || !savePreviews || !previewSource.equals("screenshot") ||
                     videoWidth <= 0 || videoHeight <= 0) return;
             main.removeCallbacks(previewTick);
             previewScheduled = main.postDelayed(previewTick, 300);
         }
 
         void capturePreview() {
-            if (!current() || !ready || !savePreviews || !previewSource.equals("screenshot") ||
+            if (accountTrustOnly || !current() || !ready || !savePreviews || !previewSource.equals("screenshot") ||
                     copyPending || session == null || (!finishing && screenshotSaved)) return;
             long request = revision;
             long generation = previewGeneration;
@@ -1311,6 +1379,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         void begin() {
             event(mapOf("status", "connecting", "qualityPreset", videoSettings.requestedPreset,
                     "targetFps", videoSettings.requestedFps));
+            if (accountTrustOnly) {
+                startSession("", false);
+                return;
+            }
             credentials.execute(() -> {
                 final boolean fromStore = password.isEmpty();
                 String resolved;
@@ -1320,30 +1392,35 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 }
                 final boolean savedUsed = fromStore && !resolved.isEmpty();
-                main.post(() -> {
-                    if (!current()) return;
-                    usedSavedPassword = savedUsed;
-                    password = resolved;
-                    try {
-                        producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
-                        session = new NativeSession(context, host, port, remote, resolved, caCertPath, this);
-                        session.setConnectionMode(connectionMode);
-                        session.setWatchOnly(watchOnly);
-                        if (direct) session.setLocalDeviceId(deviceId);
-                        session.detachSurfaceSync();
-                        producer.setSize(1280, 720);
-                        producer.setCallback(this);
-                        session.start();
-                        attachSurface();
-                        if (!direct) {
-                            ensureSignaling();
-                            if (signalStatus.equals("connected")) join();
-                        }
-                    } catch (RuntimeException | LinkageError error) {
-                        finish("failed", "native_unavailable", false);
-                    }
-                });
+                main.post(() -> startSession(resolved, savedUsed));
             });
+        }
+
+        private void startSession(String resolved, boolean savedUsed) {
+            if (!current()) return;
+            usedSavedPassword = savedUsed;
+            password = resolved;
+            try {
+                producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
+                session = new NativeSession(context, host, port, remote, resolved, caCertPath, accountTrustOnly, this);
+                session.setConnectionMode(connectionMode);
+                session.setWatchOnly(watchOnly);
+                if (direct) session.setLocalDeviceId(deviceId);
+                session.detachSurfaceSync();
+                producer.setSize(1280, 720);
+                producer.setCallback(this);
+                session.start();
+                attachSurface();
+                if (accountTrustOnly) {
+                    // Use the current identity without reconnecting it or republishing its state.
+                    join();
+                } else if (!direct) {
+                    ensureSignaling();
+                    if (signalStatus.equals("connected")) join();
+                }
+            } catch (RuntimeException | LinkageError error) {
+                finish("failed", "native_unavailable", false);
+            }
         }
 
         void join() {
@@ -1358,7 +1435,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!hdr.requested()) session.surface(producer.getSurface());
             else if (hdrSurface != null && hdrSurface.isValid()) session.surface(hdrSurface);
         }
-        @Override public void onSurfaceAvailable() { if (!hdr.requested()) attachSurface(); }
+        @Override public void onSurfaceAvailable() { syncGamepads(); if (!hdr.requested()) attachSurface(); }
         @Override public void onSurfaceCleanup() {
             if (hdr.requested()) return;
             releaseInput();
@@ -1380,6 +1457,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         @Override public void connected() {
             if (!current() || ready) return;
             session.control(2, foreground && audioEnabled ? 1 : 0);
+            if (accountTrustOnly) {
+                publishConnected();
+                return;
+            }
             credentials.execute(() -> {
                 try {
                     if (remember) {
@@ -1391,21 +1472,24 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     main.post(() -> { if (current()) finish("failed", "credential_store", false); });
                     return;
                 } finally { password = ""; }
-                main.post(() -> {
-                    if (!current()) return;
-                    ready = true;
-                    updateClipboardMonitor();
-                    rememberDevice();
-                    Map<String, Object> connectedEvent = mapOf("status", "connected");
-                    connectedEvent.putAll(videoSettingsState());
-                    event(connectedEvent);
-                    reconcileInitialVideoSettings();
-                    if (connectionResult != null) {
-                        connectionResult.success(producer.id());
-                        connectionResult = null;
-                    }
-                });
+                main.post(this::publishConnected);
             });
+        }
+
+        private void publishConnected() {
+            if (!current()) return;
+            ready = true;
+            syncGamepads();
+            updateClipboardMonitor();
+            if (!accountTrustOnly) rememberDevice();
+            Map<String, Object> connectedEvent = mapOf("status", "connected");
+            connectedEvent.putAll(videoSettingsState());
+            event(connectedEvent);
+            reconcileInitialVideoSettings();
+            if (connectionResult != null) {
+                connectionResult.success(producer.id());
+                connectionResult = null;
+            }
         }
         @Override public void ended(String reason) {
             if (current()) finish(ready ? "disconnected" : "failed", "connection_failed", false, reason);
@@ -1415,6 +1499,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
         @Override public void passwordRejected(String reason) {
             if (!current()) return;
+            if (accountTrustOnly) {
+                finish("failed", "trust_rejected", false);
+                return;
+            }
             credentials.execute(() -> secrets.remove(credentialScope));
             finish("failed", "credential_rejected", true, reason);
         }
@@ -1503,12 +1591,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 }
                 record.put("platform", info.optString("platform", "unknown"));
                 if (info.opt("mac_address") instanceof String mac && !mac.isEmpty()) record.put("wake_mac", mac);
-                if (ready) { persistDevices(); publishPreviews(); }
-                JSONArray list = info.optJSONArray("displays");
-                if (list != null) displays = list;
-                if (selectedDisplay != 0 && !hasDisplaySlot(selectedDisplay)) selectedDisplay = 0;
-                JSONArray resList = info.optJSONArray("display_resolutions");
-                if (resList != null) displayResolutions = resList;
+                if (ready && !accountTrustOnly) { persistDevices(); publishPreviews(); }
+                gamepadTicket = info.optLong("gamepad_ticket", 0);
+                syncGamepads();
+                displays.update(info);
+                if (!displays.has(selectedDisplay)) selectedDisplay = 0;
                 supportsSuperScreen = info.optBoolean("supports_super_screen", false);
                 supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
                 int fallbackLimit = "macos".equals(info.optString("platform")) ? 1 : 4;
@@ -1543,7 +1630,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 }
                 observeHostVideoSettings(info);
                 Map<String, Object> hostEvent = mapOf("displayName", info.optString("host_name", ""),
-                        "platform", info.optString("platform", ""), "displayCount", Math.min(8, displays.length()),
+                        "platform", info.optString("platform", ""),
                         "remote_version", info.optString("app_version", ""),
                         "capture_method", info.optString("capture_method", ""),
                         "supports_power_actions", supportsPowerActions);
@@ -1564,9 +1651,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 return;
             }
             if (msgType == 16 || msgType == 31 || msgType == 37) {
-                JSONArray resList = message.optJSONArray("display_resolutions");
-                if (resList != null) {
-                    displayResolutions = resList;
+                if (message.optJSONArray("display_resolutions") != null) {
+                    displays.update(message);
                     event(displayCapabilitiesState());
                 }
             }
@@ -1591,33 +1677,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
             if (msgType == 33) {
                 JSONObject vd = message.optJSONObject("virtual_display");
-                if (vd != null) {
-                    boolean accepted = vd.optBoolean("accepted", false);
-                    boolean create = vd.optBoolean("create", false);
-                    String key = vd.optString("display_key", "");
-                    if (vd.optBoolean("restored") && vd.optLong("request_id", -1) == 0) {
-                        if (accepted && create && !key.isEmpty() && ownedVirtualKeys.size() < 4 &&
-                                !ownedVirtualKeys.contains(key)) {
-                            ownedVirtualKeys.add(key);
-                            event(displayCapabilitiesState());
-                        }
-                        return;
-                    }
-                    if (pendingVirtualRequest == 0 || vd.optLong("request_id", -1) != pendingVirtualRequest ||
-                            create != pendingVirtualRelease.isEmpty() || (!create && !pendingVirtualRelease.equals(key))) return;
-                    pendingVirtualRequest = 0;
-                    main.removeCallbacks(virtualDisplayTimeout);
-                    if (accepted) {
-                        virtualDisplayError = "";
-                        if (create && !key.isEmpty() && !ownedVirtualKeys.contains(key)) {
-                            ownedVirtualKeys.add(key);
-                        } else if (!create && !key.isEmpty()) {
-                            ownedVirtualKeys.remove(key);
-                        }
-                    } else {
-                        virtualDisplayError = "virtual_rejected";
-                    }
-                    event(displayCapabilitiesState());
+                Map<String, Object> delta = new HashMap<>();
+                if (vd != null && virtual.receive(vd, delta)) {
+                    if (virtual.pending == 0) main.removeCallbacks(virtualDisplayTimeout);
+                    delta.putAll(displayCapabilitiesState());
+                    event(delta);
                 }
             }
             if (supportsSubscription && "deskhub_preview_status".equals(message.optString("type"))) {
@@ -1727,6 +1791,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
 
         void releaseInput() {
+            pads.clear();
             if (session != null) {
                 for (int code : keys) session.key(code, false);
                 for (int down : heldMouseButtons)
@@ -1738,7 +1803,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
 
         void command(String action, Map<?, ?> args, MethodChannel.Result result) {
-            if (action.equals("releaseInput")) { releaseInput(); result.success(true); return; }
+            if (action.equals("releaseInput")) {
+                releaseInput();
+                syncGamepads();
+                result.success(true);
+                return;
+            }
             if (action.equals("watchOnly")) {
                 boolean enabled = bool(args, "enabled");
                 if (!enabled && viewOnlyLocked) { result.success(false); return; }
@@ -1746,6 +1816,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 if (enabled) files.close(session);
                 watchOnly = enabled;
                 if (session != null) session.setWatchOnly(enabled);
+                syncGamepads();
                 updateClipboardMonitor();
                 result.success(true);
                 return;
@@ -1796,6 +1867,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 return;
             }
             boolean canInput = !watchOnly && !viewOnlyLocked && foreground;
+            if (accountTrustOnly && (action.equals("display") || action.equals("virtualDisplay")) && !interactive()) {
+                result.success(false); return;
+            }
             switch (action) {
                 case "mouse": {
                     if (!canInput) { result.success(false); return; }
@@ -1856,17 +1930,20 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 case "display": {
                     int index = integer(args, "index", 0, 7);
-                    if (!canInput || !hasDisplaySlot(index)) { result.success(false); return; }
+                    String requestedKey = optionalString(args, "display_key");
+                    if (!canInput || !displays.has(index) || (!requestedKey.isEmpty() &&
+                            (!virtual.owned.contains(requestedKey) || !displays.matches(index, requestedKey)))) {
+                        result.success(false); return;
+                    }
                     releaseInput();
                     selectedDisplay = index;
                     session.control(4, index);
+                    syncGamepads();
                     if (supportsSubscription && !videoSettings.pending) {
                         initialSettingsResolved = false;
                         reconcileInitialVideoSettings();
                     }
-                    JSONObject display = displays.optJSONObject(index);
-                    String name = display == null ? displays.optString(index, "") : display.optString("name", "");
-                    event(mapOf("displayName", name));
+                    event(mapOf("displayName", displays.name(index), "selectedDisplay", index));
                     result.success(true);
                     return;
                 }
@@ -2021,16 +2098,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 }
                 case "virtualDisplay": {
-                    if (!canInput || !supportsSessionVirtualDisplay || pendingVirtualRequest != 0) {
+                    if (!canInput || !supportsSessionVirtualDisplay || virtual.pending != 0) {
                         result.success(false); return;
                     }
                     boolean create = bool(args, "create");
                     String displayKey = optionalString(args, "display_key");
                     if (displayKey.isEmpty()) displayKey = optionalString(args, "displayKey");
-                    if (!create && displayKey.isEmpty() && !ownedVirtualKeys.isEmpty()) {
-                        displayKey = ownedVirtualKeys.get(ownedVirtualKeys.size() - 1);
+                    if (!create && displayKey.isEmpty() && !virtual.owned.isEmpty()) {
+                        displayKey = virtual.owned.get(virtual.owned.size() - 1);
                     }
-                    if (create ? ownedVirtualKeys.size() >= virtualDisplayLimit : !ownedVirtualKeys.contains(displayKey)) {
+                    if (create ? virtual.owned.size() >= virtualDisplayLimit : !virtual.owned.contains(displayKey)) {
                         result.success(false); return;
                     }
                     long reqId = ++nextControlRequestId;
@@ -2050,10 +2127,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         msg.put("virtual_display", vd);
                         boolean ok = session.sendControlJson(msg.toString());
                         if (ok) {
-                            pendingVirtualRequest = reqId;
-                            pendingVirtualRelease = create ? "" : displayKey;
+                            virtual.pending = reqId;
+                            virtual.release = create ? "" : displayKey;
                             main.postDelayed(virtualDisplayTimeout, create ? 35000L : 17000L);
-                            virtualDisplayError = "";
+                            virtual.error = "";
                             event(displayCapabilitiesState());
                         }
                         result.success(ok);
@@ -2085,44 +2162,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
         }
 
-        boolean hasDisplaySlot(int slot) {
-            if (slot < 0 || slot >= displays.length()) return false;
-            JSONObject d = displays.optJSONObject(slot);
-            return d == null || !d.has("right") || d.optInt("right") > d.optInt("left");
-        }
-
         Map<String, Object> displayCapabilitiesState() {
-            List<Map<String, Object>> sources = new ArrayList<>();
-            Map<Integer, JSONObject> resBySlot = new HashMap<>();
-            for (int i = 0; i < displayResolutions.length(); i++) {
-                JSONObject r = displayResolutions.optJSONObject(i);
-                if (r != null) resBySlot.put(r.optInt("display_id", i), r);
-            }
-            int count = Math.min(8, Math.max(displays.length(), displayResolutions.length()));
-            for (int i = 0; i < count; i++) {
-                JSONObject d = displays.optJSONObject(i);
-                String name = d != null ? d.optString("name", "") : displays.optString(i, "");
-                JSONObject r = resBySlot.get(i);
-                // An unbound middle slot is retained on the wire so later
-                // streams keep their identifiers. Never offer it as a target.
-                if (r == null && !hasDisplaySlot(i)) continue;
-                Map<String, Object> item = new HashMap<>();
-                item.put("display_id", i);
-                item.put("name", name);
-                if (r != null) {
-                    String key = r.optString("display_key", "");
-                    if (!key.isEmpty()) {
-                        item.put("display_key", key);
-                        item.put("mode_key", key);
-                    }
-                    if (r.has("is_virtual") && !r.isNull("is_virtual")) {
-                        item.put("is_virtual", r.optBoolean("is_virtual"));
-                    }
-                    int sp = r.optInt("scale_percent", 0);
-                    if (sp > 0) item.put("scale_percent", sp);
-                }
-                sources.add(item);
-            }
             Map<String, Object> ss = new HashMap<>();
             ss.put("supported", supportsSuperScreen);
             ss.put("enabled", superScreenEnabled);
@@ -2133,14 +2173,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             ss.put("height", superScreenHeight);
             ss.put("fps", superScreenFps);
             Map<String, Object> out = new HashMap<>();
-            out.put("display_sources", sources);
+            out.put("displayCount", displays.count);
+            out.put("display_sources", displays.sources());
             out.put("can_create_virtual_display", supportsSessionVirtualDisplay);
             out.put("virtual_display_limit", virtualDisplayLimit);
             out.put("virtual_display_modes", new ArrayList<>(virtualModes));
-            out.put("owned_virtual_key", ownedVirtualKeys.isEmpty() ? null : ownedVirtualKeys.get(ownedVirtualKeys.size() - 1));
-            out.put("owned_virtual_keys", new ArrayList<>(ownedVirtualKeys));
-            out.put("virtual_display_pending", pendingVirtualRequest != 0);
-            out.put("virtual_display_error", virtualDisplayError);
+            out.put("owned_virtual_key", virtual.owned.isEmpty() ? null : virtual.owned.get(virtual.owned.size() - 1));
+            out.put("owned_virtual_keys", new ArrayList<>(virtual.owned));
+            out.put("virtual_display_pending", virtual.pending != 0);
+            out.put("virtual_display_error", virtual.error);
             out.put("super_screen", ss);
             return out;
         }
@@ -2205,6 +2246,111 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!detail.isEmpty()) payload.put("error", detail);
             event(payload);
             viewer = null;
+        }
+    }
+
+    // Stream IDs are stable slots. A compact resolution list can describe slots 0 and 7.
+    static final class DisplaySlots {
+        JSONArray bounds = new JSONArray();
+        private final JSONObject[] resolutions = new JSONObject[8];
+        int count;
+
+        void update(JSONObject message) {
+            JSONArray list = message.optJSONArray("displays");
+            JSONArray modes = message.optJSONArray("display_resolutions");
+            if (list != null) bounds = list;
+            count = Math.min(resolutions.length, bounds.length());
+            java.util.Arrays.fill(resolutions, null);
+            if (modes == null) return;
+            for (int i = 0; i < modes.length(); i++) {
+                JSONObject mode = modes.optJSONObject(i);
+                if (mode == null) continue;
+                int slot = mode.optInt("display_id", i);
+                if (slot < 0 || slot >= resolutions.length) continue;
+                resolutions[slot] = mode;
+                count = Math.max(count, slot + 1);
+            }
+        }
+
+        boolean has(int slot) {
+            if (slot < 0 || slot >= count) return false;
+            if (resolutions[slot] != null) return true;
+            JSONObject d = bounds.optJSONObject(slot);
+            if (d == null) return bounds.opt(slot) instanceof String name && !name.isEmpty();
+            if (!d.has("right")) return !d.optString("name").isEmpty();
+            return d.optInt("right") > d.optInt("left") &&
+                    (!d.has("bottom") || d.optInt("bottom") > d.optInt("top"));
+        }
+
+        boolean matches(int slot, String key) {
+            return has(slot) && resolutions[slot] != null &&
+                    key.equals(resolutions[slot].optString("display_key"));
+        }
+
+        String name(int slot) {
+            JSONObject d = bounds.optJSONObject(slot);
+            if (d != null) return d.optString("name", "");
+            return bounds.opt(slot) instanceof String name ? name : "";
+        }
+
+        List<Map<String, Object>> sources() {
+            List<Map<String, Object>> sources = new ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                if (!has(i)) continue;
+                JSONObject r = resolutions[i];
+                Map<String, Object> item = new HashMap<>();
+                item.put("display_id", i);
+                item.put("name", name(i));
+                if (r != null) {
+                    String key = r.optString("display_key", "");
+                    if (!key.isEmpty()) {
+                        item.put("display_key", key);
+                        item.put("mode_key", key);
+                    }
+                    if (r.has("is_virtual") && !r.isNull("is_virtual")) {
+                        item.put("is_virtual", r.optBoolean("is_virtual"));
+                    }
+                    int sp = r.optInt("scale_percent", 0);
+                    if (sp > 0) item.put("scale_percent", sp);
+                }
+                sources.add(item);
+            }
+            return sources;
+        }
+    }
+
+    static final class VirtualDisplays {
+        final List<String> owned = new ArrayList<>();
+        long pending;
+        String release = "", error = "";
+
+        boolean receive(JSONObject status, Map<String, Object> delta) {
+            long request = status.optLong("request_id", -1);
+            boolean accepted = status.optBoolean("accepted");
+            boolean create = status.optBoolean("create");
+            String key = status.optString("display_key", "");
+            if (status.optBoolean("restored")) {
+                if (request != 0 || !accepted || !create || key.isEmpty() || owned.size() >= 4 ||
+                        owned.contains(key)) return false;
+                owned.add(key);
+                return true;
+            }
+            if (pending == 0 || request != pending || create != release.isEmpty() ||
+                    (!create && !release.equals(key))) return false;
+            pending = 0;
+            if (!accepted || key.isEmpty() || (create && (owned.contains(key) || owned.size() >= 4))) {
+                error = "virtual_rejected";
+                return true;
+            }
+            error = "";
+            if (create) {
+                owned.add(key);
+                // Keep this key on the completion event only, never in a later snapshot.
+                delta.put("created_virtual_key", key);
+            } else {
+                owned.remove(key);
+            }
+            return true;
         }
     }
 

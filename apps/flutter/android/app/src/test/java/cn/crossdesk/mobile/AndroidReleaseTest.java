@@ -80,6 +80,72 @@ public class AndroidReleaseTest {
                 ROOT + "expanded_assets/v" + version), requests);
     }
 
+    private static String datedSection(String version, String time) {
+        return section("v" + version, version.contains("-") ? "Pre-release" : "Latest")
+                .replace("<div class=", "<relative-time prefix='' datetime='" + time + "'></relative-time><div class=");
+    }
+
+    @Test public void postFinalRunsAreOrderedByReleaseTimeOnlyAcrossTheFinal() throws Exception {
+        String early = "1.8.1-pre.34.1", stable = "1.8.1", previous = "1.8.1-pre.72.1", latest = "1.8.1-pre.74.1";
+        String t34 = "2026-12-16T14:41:43Z", tFinal = "2026-12-18T02:16:55Z";
+        String t72 = "2026-12-27T18:22:22Z", t74 = "2026-12-27T19:56:53Z";
+        JSONArray history = new JSONArray().put(release(stable).put("published_at", tFinal))
+                .put(release(latest).put("published_at", t74)).put(release(early).put("published_at", t34))
+                .put(release(previous).put("published_at", t72));
+        Map<String, Object> update = AndroidRelease.select(history, "v" + previous + "+local", "");
+        assertEquals(latest, update.get("version"));
+        assertEquals("current", AndroidRelease.select(history, latest, "").get("status"));
+        assertEquals("current", AndroidRelease.select(history, previous, "stable").get("status"));
+        assertEquals("current", AndroidRelease.select(history, stable, "").get("status"));
+        assertEquals(latest, AndroidRelease.select(history, stable, "beta").get("version"));
+        assertEquals(latest, AndroidRelease.select(history, "1.8.0", "beta").get("version"));
+        assertEquals(stable, AndroidRelease.select(history, early, "stable").get("version"));
+        assertEquals(latest, AndroidRelease.select(history, early, "beta").get("version"));
+        JSONArray nextBase = new JSONArray(history.toString()).put(release("1.8.2-pre.75.1"));
+        assertEquals("1.8.2-pre.75.1", AndroidRelease.select(nextBase, latest, "").get("version"));
+        assertEquals("current", AndroidRelease.select(nextBase, stable, "").get("status"));
+        assertTrue(AndroidRelease.matchesSelection(update, "farlink-android-arm64-" + latest + ".apk"));
+        String name = "farlink-android-arm64-" + latest + ".apk";
+        assertTrue(AndroidRelease.matchesArchive(name, stable, latest));
+        assertFalse(AndroidRelease.matchesArchive(name, stable, previous));
+        assertFalse(AndroidRelease.matchesArchive(name, stable, stable));
+        assertFalse(AndroidRelease.matchesArchive(name, stable, null));
+        assertFalse(AndroidRelease.matchesArchive(name, "1.8.0", latest));
+        assertFalse(AndroidRelease.matchesSelection(update, "farlink-android-arm64-" + stable + ".apk"));
+        assertFalse(AndroidRelease.matchesSelection(null, APK));
+        assertFalse(AndroidRelease.matchesSelection(AndroidRelease.select(history, latest, ""),
+                "farlink-android-arm64-" + latest + ".apk"));
+
+        AndroidRelease.Fetcher web = (url, limit) -> {
+            if (url.equals(AndroidRelease.WEB)) return datedSection(stable, tFinal) + datedSection(latest, t74)
+                    + "<a rel='next' href='/R0smontis/farlink/releases?page=2'>Next</a>";
+            if (url.equals(AndroidRelease.WEB + "?page=2")) return datedSection(early, t34) + datedSection(previous, t72);
+            assertEquals(ROOT + "expanded_assets/v" + latest, url);
+            return assets(latest);
+        };
+        assertEquals(latest, AndroidRelease.check(previous, "", web).get("version"));
+        assertEquals("current", AndroidRelease.check(latest, "", web).get("status"));
+        assertEquals("current", AndroidRelease.check(previous, "stable", web).get("status"));
+        assertEquals(latest, AndroidRelease.check(previous, "", (url, limit) -> {
+            if (url.equals(AndroidRelease.WEB)) return section("v" + stable, "Latest")
+                    .replace("<span>Draft</span>", "<relative-time datetime='2027-01-01T00:00:00Z'></relative-time>")
+                    + datedSection(previous, t72);
+            assertEquals(AndroidRelease.API, url);
+            return history.toString();
+        }).get("version"));
+        history.getJSONObject(1).put("assets", new JSONArray());
+        assertEquals("current", AndroidRelease.select(history, previous, "").get("status"));
+        for (String date : new String[]{"", "2026-02-30T00:00:00Z", t72}) {
+            history.getJSONObject(0).put("published_at", date);
+            assertEquals("current", AndroidRelease.select(history, previous, "").get("status"));
+        }
+        history.getJSONObject(0).put("published_at", "2027-01-01T00:00:00Z");
+        assertEquals(stable, AndroidRelease.select(history, latest, "").get("version"));
+        assertEquals("current", AndroidRelease.select(history, "1.8.1-pre.73.1", "").get("status"));
+        assertEquals("current", AndroidRelease.select(new JSONArray().put(release(previous)
+                .put("published_at", "2027-01-02T00:00:00Z")), latest, "").get("status"));
+    }
+
     @Test public void webHonorsChannelAndSkipsDraftsNotesAndMissingAndroidPackages() throws Exception {
         String page = section("v1.2.3", "Latest") + section("v1.2.4", "") + section("v2.0.0", "Pre-release")
                 + section("v3.0.0-pre.2", "") + section("v4.0.0", "Draft")

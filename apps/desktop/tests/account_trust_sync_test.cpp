@@ -9,6 +9,7 @@
 #include <unistd.h>
 #endif
 
+#include "display_invite.h"
 #include "gui/runtime/account_session_store.h"
 #include "gui/runtime/account_sync_client.h"
 #include "gui/runtime/account_sync_types.h"
@@ -58,6 +59,30 @@ int main() {
 
   {
     TrustedDevices host(trusted_a, dir_a / "cache");
+
+    // Addressed and legacy server deliveries carry the same signed intent.
+    using namespace crossdesk::mobile_controller;
+    constexpr int64_t now = 1796000000;
+    nlohmann::json invitation = {{"type", "display_invite"}, {"from", "100000003"},
+        {"to", "100000001"}, {"from_key", host.PublicKey()}, {"to_key", peer_b.PublicKey()},
+        {"nonce", TrustedDevices::Nonce()}, {"time", now}};
+    invitation["signature"] = host.Sign(DisplayInviteTranscript(invitation));
+    Expect(VerifiedDisplayInvite(invitation, peer_b.PublicKey(), now).has_value(), "fresh invitation");
+    Expect(!VerifiedDisplayInvite(invitation, peer_c.PublicKey(), now), "wrong recipient");
+    Expect(!VerifiedDisplayInvite(invitation, peer_b.PublicKey(), now + 31), "expired invitation");
+    Expect(!VerifiedDisplayInvite(invitation, peer_b.PublicKey(), now - 6), "future invitation");
+    nlohmann::json push = {{"type", "account_device_updated"}, {"device", {
+        {"device_id", "100000003"}, {"public_key", host.PublicKey()}, {"auto_trust_enabled", true},
+        {"device_info_json", nlohmann::json{{"display_invite", invitation}}.dump()}}}};
+    Expect(VerifiedDisplayInvite(push, peer_b.PublicKey(), now).has_value(), "legacy account event");
+    push["device"]["public_key"] = peer_c.PublicKey();
+    Expect(!VerifiedDisplayInvite(push, peer_b.PublicKey(), now), "wrong update owner");
+    invitation["to"] = "100000002";
+    Expect(!VerifiedDisplayInvite(invitation, peer_b.PublicKey(), now), "signed target changed");
+    invitation["from_key"] = nullptr;
+    Expect(!VerifiedDisplayInvite(invitation, peer_b.PublicKey(), now), "malformed invitation");
+    Expect(ParseServerCapabilities({{"capabilities", {"display_invite_v1"}}}).display_invite_v1,
+           "addressed delivery advertised");
 
     // Manual pair peer B.
     TrustedDevices::Device manual_b{peer_b.PublicKey(), "Manual-B", "100000001",

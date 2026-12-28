@@ -11,6 +11,7 @@
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
+#include "features/devices/virtual_microphone.h"
 #endif
 
 namespace crossdesk {
@@ -48,6 +49,31 @@ bool HasAudioDevice(bool recording) {
   return count > 0;
 }
 
+#ifdef _WIN32
+SDL_AudioDeviceID CableDevice(bool recording) {
+  int count = 0;
+  auto* list = recording ? SDL_GetAudioRecordingDevices(&count)
+                         : SDL_GetAudioPlaybackDevices(&count);
+  SDL_AudioDeviceID result = 0;
+  for (int i = 0; i < count; ++i) {
+    const char* name = SDL_GetAudioDeviceName(list[i]);
+    if (!name || !voice::CableEndpoint(std::string_view(name), recording)) continue;
+    if (result) { result = 0; break; }  // ambiguous route
+    result = list[i];
+  }
+  SDL_free(list);
+  return result;
+}
+#endif
+
+SDL_AudioDeviceID VoiceDestination() {
+#ifdef _WIN32
+  return CableDevice(true) ? CableDevice(false) : 0;
+#else
+  return HasAudioDevice(false) ? SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK : 0;
+#endif
+}
+
 bool HasPhysicalAudio() {
   const char* driver = SDL_GetCurrentAudioDriver();
   return driver && std::string_view(driver) != "dummy" &&
@@ -80,7 +106,11 @@ bool GuiRuntime::MicrophonePlaybackSupported() const {
 
 const char* GuiRuntime::MicrophonePlaybackUnavailable() const {
   if (!MicrophonePlaybackSupported()) return "host_playback_unavailable";
-  if (!HasAudioDevice(false)) return "host_no_speaker";
+#ifdef _WIN32
+  if (!VoiceDestination()) return "host_virtual_microphone_missing";
+#else
+  if (!VoiceDestination()) return "host_no_speaker";
+#endif
   return nullptr;
 }
 
@@ -237,7 +267,7 @@ void GuiRuntime::PollSessionMicrophone() {
     std::shared_lock peer_lock(remote_sessions_mutex_);
     std::lock_guard lock(microphone_mutex_);
     auto& capture = microphone_capture_;
-    if (capture.session.lock() != session || !capture.received_ready || !session->peer_ ||
+    if (capture.session.lock() != session || !capture.received_ready || !session->peer_ || !session->peer_events_ ||
         !session->peer_events_->DataAllowed() || !CanSendMicrophone(*session)) return;
     const auto target = session->peer_events_->WireId(session->remote_id_);
     constexpr int kFrameBytes = 2 * kMonoFrameBytes;
@@ -250,11 +280,14 @@ void GuiRuntime::PollSessionMicrophone() {
       // Prove the encrypted audio stream reaches the host's running output.
       // Input stays closed throughout this silence-only probe.
       static constexpr std::array<int16_t, kFrameBytes / sizeof(int16_t)> silence{};
+      const auto now = SDL_GetTicks();
+      if (now < capture.next_probe_ms) return;
+      capture.next_probe_ms = now + 10;
       if (send(silence.data())) capture.sent_probe = true;
       else error = "microphone_send_failed";
     } else {
       int available = SDL_GetAudioStreamAvailable(capture.stream);
-      if (available > 20 * kFrameBytes) {
+      if (available > 10 * kFrameBytes) {
         SDL_ClearAudioStream(capture.stream);
         return;
       }
@@ -297,7 +330,7 @@ void GuiRuntime::HandleMicrophoneRequest(const std::string& id, PeerEventHandler
   if ((managed_host_frontend_ && !source->IsDirect()) || unattended_host_ ||
       !IncomingAssistanceAllowed() || !IsAuthorizedController(id)) return;
   const auto events = ControllerEvents(id);
-  if (events.get() != source) return;
+  if (events.get() != source || (message.enable && !CanReceiveVoice(id))) return;
   MicrophoneReply reply = MicrophoneReply::off;
   {
     std::lock_guard lock(microphone_mutex_);
@@ -328,10 +361,15 @@ void GuiRuntime::HandleMicrophoneRequest(const std::string& id, PeerEventHandler
     } else if (MicrophonePlaybackUnavailable()) {
       reply = MicrophoneReply::no_output;
     } else {
-      auto* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-                                                &kVoiceStereo, nullptr, nullptr);
+      const auto destination = VoiceDestination();
+      auto* stream = destination ? SDL_OpenAudioDeviceStream(
+          destination, &kVoiceStereo, nullptr, nullptr) : nullptr;
       if (stream && SDL_ResumeAudioStreamDevice(stream)) {
         playback = {id, events, stream, message.id, SDL_GetTicks() + kVoiceTimeoutMs, 0};
+#ifdef _WIN32
+        playback.destination = destination;
+        playback.next_check_ms = SDL_GetTicks() + 500;
+#endif
         reply = MicrophoneReply::ready;
       } else {
         if (stream) SDL_DestroyAudioStream(stream);
@@ -346,7 +384,7 @@ void GuiRuntime::ReceiveMicrophone(const std::string& id, PeerEventHandler* sour
                                     const char* pcm, size_t size) {
   if (!microphone_playback_allowed_ || !IncomingAssistanceAllowed() ||
       (size != kMonoFrameBytes && size != 2 * kMonoFrameBytes) ||
-      !IsAuthorizedController(id)) return;
+      !IsAuthorizedController(id) || !CanReceiveVoice(id)) return;
   uint32_t request = 0;
   auto reply = MicrophoneReply::playing;
   {
@@ -363,7 +401,14 @@ void GuiRuntime::ReceiveMicrophone(const std::string& id, PeerEventHandler* sour
         (input.channels == spec.channels || SDL_SetAudioStreamFormat(playback.stream, &spec, nullptr));
     const int queued = SDL_GetAudioStreamQueued(playback.stream);
     const bool drained = queued >= 0 && queued < playback.last_queued;
-    if (!bound || queued < 0 || !HasPhysicalAudio() ||
+    bool connected = true;
+#ifdef _WIN32
+    if (now >= playback.next_check_ms) {
+      connected = playback.destination == VoiceDestination();
+      playback.next_check_ms = now + 500;
+    }
+#endif
+    if (!connected || !bound || queued < 0 || !HasPhysicalAudio() ||
         SDL_AudioDevicePaused(SDL_GetAudioStreamDevice(playback.stream)) ||
         queued > 30 * static_cast<int>(size) ||
         !SDL_PutAudioStreamData(playback.stream, pcm, static_cast<int>(size))) {
@@ -374,9 +419,11 @@ void GuiRuntime::ReceiveMicrophone(const std::string& id, PeerEventHandler* sour
     } else {
       playback.last_queued = queued + static_cast<int>(size);
       playback.deadline_ms = now + kVoiceTimeoutMs;
+#ifndef _WIN32
       // Loopback capture can include playback from our own process. Do not
       // echo it back to the sender or leak it to other connected viewers.
       suppress_system_audio_until_ms_ = now + 500;
+#endif
       if (drained && (!playback.last_report_ms || now - playback.last_report_ms >= kReportIntervalMs)) {
         playback.last_report_ms = now;
         request = playback.request;

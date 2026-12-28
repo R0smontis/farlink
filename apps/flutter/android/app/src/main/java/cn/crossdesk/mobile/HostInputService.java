@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.RemoteException;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.WindowManager;
@@ -27,23 +28,73 @@ import android.view.accessibility.AccessibilityEvent;
  */
 public final class HostInputService extends AccessibilityService {
     private static HostInputService connected;
+    private static final java.util.Set<Runnable> observers = new java.util.LinkedHashSet<>();
+
+    static void observe(Runnable observer) { observers.add(observer); }
+    static void unobserve(Runnable observer) { observers.remove(observer); }
+
+    private static void notifyAvailability() {
+        for (Runnable observer : new java.util.ArrayList<>(observers)) observer.run();
+    }
+
+    static boolean active(long ticket) {
+        return connected != null && connected.owns(ticket);
+    }
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Point size = new Point();
     private Context displayContext;
     private HostInputSession session;
     private StrokeDescription stroke;
+    private IHostMirror direct;
+    private boolean targeted, localPage;
+    private long lastRouteAt;
+    private String route;
+    // Local, per-session diagnostic totals only. No screen contents,
+    // app identifiers, coordinates or key codes enter the diagnostic report.
+    private int received, completed, rejected, interrupted, localDrops, displayDrops;
+    @Override protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter out, String[] args) {
+        out.println("Farlink gestures: active=" + (session != null)
+                + " local=" + localPage
+                + " size=" + size.x + "x" + size.y
+                + " down=" + received + " completed=" + completed
+                + " rejected=" + rejected + " cancelled=" + interrupted
+                + " localDrops=" + localDrops
+                + " displayDrops=" + displayDrops);
+    }
     private final Runnable releaseTimeout = this::release;
 
     static boolean available() {
         return connected != null;
     }
 
-    static boolean begin(long ticket) {
+    static boolean begin(long ticket, boolean hostVisible) {
         HostInputService service = connected;
         if (service == null || ticket == 0 || service.session != null || !service.unlocked()) return false;
         service.session = new HostInputSession(ticket, SystemClock.uptimeMillis());
-        if (!service.listen(true)) service.session = null;
+        service.lastRouteAt = service.session.startedAt;
+        service.localPage = hostVisible;
+        service.route = null;
+        // Only optional physical keys need an app target. Failure to receive
+        // package hints must never disable the approved gesture connection.
+        service.direct = HostProjectionService.input(ticket);
+        if (service.direct != null && !service.listen(true)) service.direct = null;
+        service.received = service.completed = service.rejected = service.interrupted = 0;
+        service.localDrops = service.displayDrops = 0;
         return service.session != null;
+    }
+
+    // Farlink's own lifecycle protects the local controls even on devices
+    // that emit no accessibility event when leaving the consent screen.
+    static void hostVisible(long ticket, boolean visible) {
+        HostInputService service = connected;
+        if (service == null || !service.owns(ticket) || service.localPage == visible) return;
+        service.localPage = visible;
+        if (visible) {
+            service.resetInput();
+            service.route = null;
+            service.setTarget(null);
+        }
     }
 
     static void end(long ticket) {
@@ -55,11 +106,21 @@ public final class HostInputService extends AccessibilityService {
         HostInputService service = connected;
         if (service == null || !service.owns(ticket)) return;
         if (flag == HostInputSession.MOVE && !service.session.dragging()) return;
-        if (!service.ready()) return;
+        if (!service.ready()) {
+            if (flag == HostInputSession.LEFT_DOWN) {
+                if (service.localPage) ++service.localDrops;
+                else ++service.displayDrops;
+            }
+            return;
+        }
+        if (flag == HostInputSession.LEFT_DOWN) ++service.received;
         if (!HostInputSession.valid(x, y)) {
             if (flag == HostInputSession.LEFT_UP) service.release();
             return;
         }
+        // Android owns hit testing. UID-targeted touch silently drops
+        // launcher gestures that also have to reach a wallpaper window.
+        // Use the same single gesture stream in both capture modes.
         HostInputSession.Navigation action = service.session.mouse(flag, x, y, delta, horizontal);
         if (action != null) service.navigate(action);
         else service.dispatchNext();
@@ -69,7 +130,21 @@ public final class HostInputService extends AccessibilityService {
         HostInputService service = connected;
         if (service == null || !service.owns(ticket) || !service.ready()) return;
         HostInputSession.Navigation action = service.session.key(vk, down);
-        if (action != null) service.navigate(action);
+        if (action != null) {
+            service.navigate(action);
+        } else if (service.targeted && HostTargetInput.keyCode(vk) != 0) {
+            try { service.direct.key(vk, down); }
+            catch (RemoteException | RuntimeException unavailable) { service.setTarget(null); }
+        }
+    }
+
+    // The target comes exclusively from the local accessibility event, never
+    // from the remote peer. Only a locally approved control ticket gets a binder.
+    private void setTarget(String name) {
+        targeted = false;
+        if (direct == null) return;
+        try { targeted = direct.target(name); }
+        catch (RemoteException | RuntimeException unavailable) { direct = null; }
     }
 
     private boolean owns(long ticket) {
@@ -80,9 +155,13 @@ public final class HostInputService extends AccessibilityService {
         super.onServiceConnected();
         if (connected != null) connected.disconnect();
         connected = this;
+        notifyAvailability();
     }
 
-    @Override public void onInterrupt() { stop(); }
+    @Override public void onInterrupt() {
+        stop();
+        notifyAvailability();
+    }
 
     @Override public boolean onUnbind(Intent intent) {
         disconnect();
@@ -96,13 +175,21 @@ public final class HostInputService extends AccessibilityService {
 
     private void disconnect() {
         stop();
-        if (connected == this) connected = null;
+        if (connected == this) {
+            connected = null;
+            notifyAvailability();
+        }
     }
 
     private void stop() {
         if (session == null) return;
         release();
+        setTarget(null);
+        direct = null;
         session = null;
+        route = null;
+        localPage = false;
+        size.set(0, 0);
         displayContext = null;
         listen(false);
     }
@@ -120,20 +207,25 @@ public final class HostInputService extends AccessibilityService {
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (session == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-                || event.getEventTime() < session.startedAt) return;
-        // Only transient metadata. Never request window trees, text or event sources.
-        // Only a pure disappearance is non-authoritative. Mixed changes
-        // (in particular an appearing pane) still need all safety checks.
-        boolean disappeared = Build.VERSION.SDK_INT >= 28 && event.getContentChangeTypes()
-                == AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED;
-        boolean safe = event.isFullScreen()
-                && (Build.VERSION.SDK_INT < 33 || event.getDisplayId() == Display.DEFAULT_DISPLAY)
-                && unlocked() && HostInputSession.ordinaryWindow(getPackageName(),
-                        event.getPackageName(), event.getClassName());
-        if (session.windowEvent(event.getEventTime(), disappeared, safe, SystemClock.uptimeMillis())) {
-            forgetStroke();
-        }
+        if (session == null || direct == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                || event.getEventTime() < lastRouteAt
+                || (Build.VERSION.SDK_INT >= 33 && event.getDisplayId() != Display.DEFAULT_DISPLAY)
+                || (Build.VERSION.SDK_INT >= 28 && event.getContentChangeTypes()
+                    == AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_DISAPPEARED)) return;
+
+        // Route enhanced keyboard events only. A launcher, overlay or
+        // rotation notification must never cancel a touch or disable input.
+        CharSequence pkg = event.getPackageName();
+        lastRouteAt = event.getEventTime();
+        String next = HostTargetInput.protectedPackage(getPackageName(), pkg) ? null : pkg.toString();
+        if (java.util.Objects.equals(route, next)) return;
+        route = next;
+        setTarget(next);
+    }
+
+    private void resetInput() {
+        forgetStroke();
+        session.resetInput();
     }
 
     private boolean unlocked() {
@@ -144,11 +236,11 @@ public final class HostInputService extends AccessibilityService {
     }
 
     private boolean ready() {
-        if (session == null) return false;
+        if (session == null || localPage) return false;
         try {
             if (displayReady()) return true;
         } catch (RuntimeException unavailable) {
-            session.window(false, SystemClock.uptimeMillis());
+            session.resetInput();
         }
         forgetStroke();
         return false;
@@ -159,7 +251,7 @@ public final class HostInputService extends AccessibilityService {
         DisplayManager manager = getSystemService(DisplayManager.class);
         Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
         if (!unlocked() || display == null || !display.isValid() || display.getState() != Display.STATE_ON) {
-            session.window(false, SystemClock.uptimeMillis());
+            session.resetInput();
             return false;
         }
         // Use the same full-display bounds as HostProjectionCapture, including system bars.
@@ -174,7 +266,8 @@ public final class HostInputService extends AccessibilityService {
         } else {
             display.getRealSize(size);
         }
-        return session.ready(size.x, size.y, display.getRotation(), SystemClock.uptimeMillis());
+        int rotation = display.getRotation();
+        return session.ready(size.x, size.y, rotation, SystemClock.uptimeMillis());
     }
 
     private void navigate(HostInputSession.Navigation action) {
@@ -187,6 +280,7 @@ public final class HostInputService extends AccessibilityService {
             performGlobalAction(global);
         } catch (RuntimeException disconnected) {
             stop();
+            notifyAvailability();
         }
     }
 
@@ -211,21 +305,29 @@ public final class HostInputService extends AccessibilityService {
             if (!dispatchGesture(gesture, new GestureResultCallback() {
                 @Override public void onCompleted(GestureDescription gesture) {
                     if (session == null || !session.complete(step)) return;
-                    if (!step.keepDown) main.removeCallbacks(releaseTimeout);
+                    if (!step.keepDown) {
+                        main.removeCallbacks(releaseTimeout);
+                        ++completed;
+                    }
                     if (ready()) dispatchNext();
                 }
 
                 @Override public void onCancelled(GestureDescription gesture) {
-                    if (session != null && session.complete(step)) cancel();
+                    if (session != null && session.complete(step)) {
+                        ++interrupted;
+                        cancel();
+                    }
                 }
             }, main)) {
+                ++rejected;
                 cancel();
                 return;
             }
             stroke = step.keepDown ? next : null;
             main.removeCallbacks(releaseTimeout);
             main.postDelayed(releaseTimeout, step.keepDown ? 10000 : 1000);
-        } catch (RuntimeException rejected) {
+        } catch (RuntimeException failure) {
+            ++rejected;
             cancel();
         }
     }
