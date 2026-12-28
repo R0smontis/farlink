@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -41,6 +41,11 @@ function fixture(t, shorten) {
   child.stderr.on('data', chunk => { stderr += chunk; });
   const pending = new Map();
   const received = [];
+  const replies = new EventEmitter();
+  async function waitForReplies(count) {
+    while (received.length < count) await once(replies, 'reply');
+    return received;
+  }
   createInterface({ input: child.stdout }).on('line', raw => {
     stdout += raw;
     const message = JSON.parse(raw);
@@ -48,7 +53,10 @@ function fixture(t, shorten) {
     if (callback) {
       pending.delete(message.id);
       callback(message);
-    } else received.push(message);
+    } else {
+      received.push(message);
+      replies.emit('reply');
+    }
   });
   const files = () => readdirSync(dir);
   const secrets = [];
@@ -115,7 +123,7 @@ function fixture(t, shorten) {
     child.stdin.end();
     assert.equal((await exited)[0], 0);
   }
-  return { child, exited, dir, files, send, rpc, call, init, request, tcp, authorize, received, eof };
+  return { child, exited, dir, files, send, rpc, call, init, request, tcp, authorize, received, waitForReplies, eof };
 }
 
 const check = (name, fn) => test(name, { timeout: 8000 }, fn);
@@ -133,9 +141,10 @@ for (const protocol of [version, '2025-06-18', '2025-03-26', '2024-11-05', 'unkn
     assert.deepEqual((await f.rpc('ping', {}, 'ping')).result, {});
     assert.equal((await f.rpc('unavailable')).error.code, -32601);
     f.child.stdin.write(line([{ id: 'a', jsonrpc: '2.0', method: 'ping' }]));
-    await f.rpc('ping');
-    if (protocol === '2025-03-26') assert.equal(f.received[0][0].id, 'a');
-    else assert.equal(f.received[0].error.code, -32600);
+    // A later ping may complete before the asynchronous batch does.
+    const [responseBatch] = await f.waitForReplies(1);
+    if (protocol === '2025-03-26') assert.equal(responseBatch[0].id, 'a');
+    else assert.equal(responseBatch.error.code, -32600);
     await f.eof();
   });
 }
@@ -378,12 +387,13 @@ check('stdio parse errors recover, overlong unterminated UTF-8 input fails close
   await f.init();
   f.child.stdin.write('{\n');
   f.child.stdin.write(Buffer.from([123, 255, 125, 10]));
-  await f.rpc('ping');
-  assert.deepEqual(f.received.map(msg => msg.error.code), [-32700, -32700]);
+  const errors = await f.waitForReplies(2);
+  assert.deepEqual(errors.map(msg => msg.error.code), [-32700, -32700]);
+  assert.deepEqual((await f.rpc('ping')).result, {});
   await f.request();
   f.child.stdin.write('界'.repeat(22000));
   assert.equal((await f.exited)[0], 0);
-  assert.equal(f.received.at(-1).error.message, 'Input too large');
+  assert.equal((await f.waitForReplies(3)).at(-1).error.message, 'Input too large');
   assert.deepEqual(f.files(), []);
 });
 

@@ -21,6 +21,47 @@ void main() {
     expect(validSshAlias('build-01.internal'), isTrue);
   });
 
+  test(
+    'system OpenSSH accepts the job options without a user profile',
+    () async {
+      // -G prints the effective config without connecting. Do not read any
+      // user's ssh_config or use an actual hostname in this regression test.
+      final jobs = AgentJobs(
+        start: (binary, args) =>
+            Process.start(binary, ['-G', '-F', '/dev/null', ...args]),
+      );
+      addTearDown(jobs.clear);
+      final result = await jobs.submit('example.invalid', 'status', 5000, 5000);
+      expect(result['exit_code'], 0);
+      final settings = <String, String>{};
+      for (final line in (result['stdout'] as String).split('\n')) {
+        final split = line.indexOf(' ');
+        if (split > 0) {
+          settings[line.substring(0, split)] = line.substring(split + 1);
+        }
+      }
+      for (final name in [
+        'batchmode',
+        'stricthostkeychecking',
+        'clearallforwardings',
+      ]) {
+        expect(settings[name], anyOf('yes', 'true'), reason: name);
+      }
+      for (final name in [
+        'forwardagent',
+        'forwardx11',
+        'passwordauthentication',
+        'kbdinteractiveauthentication',
+        'permitlocalcommand',
+        'controlmaster',
+        'updatehostkeys',
+      ]) {
+        expect(settings[name], anyOf('no', 'false'), reason: name);
+      }
+    },
+    skip: Platform.isWindows || !File('/usr/bin/ssh').existsSync(),
+  );
+
   final available =
       Process.runSync(Platform.isWindows ? 'where' : 'which', [
         'node',
