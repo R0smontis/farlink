@@ -86,6 +86,14 @@ sequenceDiagram
 
 对应代码：[桌面连接流程](../apps/desktop/src/gui/runtime/connection_runtime.cpp)、[本机 Peer 初始化](../apps/desktop/src/gui/runtime/gui_runtime.cpp)、[MiniRTC 登录与 Join](../deps/submodules/minirtc/src/pc/peer_connection.cpp)、[信令 TLS 与重连](../deps/submodules/minirtc/src/ws/ws_client.cpp)。
 
+### 2.3 双栈发现和公网直连
+
+ID 会话同时收集 IPv4 和 IPv6 候选。家庭路由器有时只在 LAN 下发 IPv6 本地唯一地址（ULA），用 NAT66 访问公网。客户端先保留对端的公网 IPv6 UDP 候选。只有本机同一个 UDP 套接字从 STUN 获得公网 IPv6 映射后，才用该本地地址尝试配对。映射和对端候选的到达顺序不影响配对。其他网卡的映射不能作为依据。
+
+当双方支持打洞协商时，MiniRTC 给实际候选和协商通道 900 毫秒的先行时间，随后按需检查预测端口。多出口环境按协商确认的对端公网地址归组。支持提前重试的两端在首轮选中协商通道约 8.8 秒和 17.6 秒后刷新地址映射，之后回到常规间隔。旧客户端沿用原有时序。强制中继和 IP 直连不参与这套调度。
+
+仅直连模式可以通过临时 TURN 路径进行握手、交换已认证的打洞控制消息。应用数据必须等到 ICE 选中非中继的候选对。诊断时分别记录首次候选、实际选中路径和收到应用数据的时间。仅收到协商消息或发现端口不能证明已直连。
+
 ## 3. IP 直连模式
 
 ### 3.1 网络拓扑与端口

@@ -39,20 +39,27 @@ RemoteSessionState outbound({
   lanDeviceId: lanId,
 );
 
-IncomingSession inbound({int ticket = 123, bool files = false}) =>
-    IncomingSession(
-      remoteId: '123456789',
-      ticket: ticket,
-      displayName: '书房电脑',
-      startedAt: DateTime.fromMillisecondsSinceEpoch(_start - 75000),
-      elapsed: const Duration(seconds: 75),
-      canDisconnect: true,
-      dataOnly: files,
-    );
+IncomingSession inbound({
+  int ticket = 123,
+  bool files = false,
+  bool watch = false,
+  String display = '',
+}) => IncomingSession(
+  remoteId: '123456789',
+  ticket: ticket,
+  displayName: '书房电脑',
+  startedAt: DateTime.fromMillisecondsSinceEpoch(_start - 75000),
+  elapsed: const Duration(seconds: 75),
+  canDisconnect: true,
+  dataOnly: files,
+  watchOnly: watch,
+  displayDeviceId: display,
+);
 
 FarlinkAppState state({
   List<RemoteSessionState> outgoing = const [],
   List<IncomingSession> incoming = const [],
+  String platform = 'unknown',
   String account = 'alice',
   String host = 'one.example',
   int port = 4100,
@@ -72,6 +79,7 @@ FarlinkAppState state({
     incomingSessions: incoming,
     appLock: locked ? _lock : null,
     local: LocalDeviceState(
+      platform: platform,
       serverHost: signal,
       password: 'do-not-record',
       lanAddress: '192.0.2.55',
@@ -181,6 +189,16 @@ void main() {
       }
     },
   );
+
+  test('macOS keeps watch-only metadata on live and ended rows', () {
+    recorder.observe(state(incoming: [inbound(watch: true)]));
+    expect(live().single, containsPair('kind', 'control'));
+    expect(live().single, containsPair('watchOnly', true));
+    recorder.observe(state());
+    expect(ended().single, containsPair('watchOnly', true));
+    recorder.observe(state(incoming: [inbound(ticket: 124)]));
+    expect(live().single.containsKey('watchOnly'), isFalse);
+  });
 
   test(
     'standalone file window, closing transition and shared control connection',
@@ -332,4 +350,200 @@ void main() {
     },
     skip: !Platform.isMacOS,
   );
+
+  group('local projection', () {
+    late ConnectionHistoryRecorder local;
+    setUp(() {
+      local = ConnectionHistoryRecorder(
+        channel: _channel,
+        preview: true,
+        useLocalStore: true,
+        clock: () => DateTime.fromMillisecondsSinceEpoch(now),
+      );
+    });
+    tearDown(() => local.dispose());
+
+    for (final platform in ['android', 'ios']) {
+      test(
+        '$platform active override, watch, shared control, reconnect and wireless display',
+        () async {
+          final session = outbound();
+          final mobile = state(platform: platform);
+          local.observe(
+            mobile.copyWith(
+              sessionOverrides: {
+                session.remoteId: session.copyWith(status: 'connecting'),
+              },
+            ),
+          );
+          expect(await local.show(), isTrue);
+          expect(local.store!.rows, isEmpty);
+          final viewing = mobile.copyWith(
+            sessionOverrides: {
+              session.remoteId: session.copyWith(watchOnly: true),
+            },
+          );
+          local.observe(viewing);
+          local.observe(viewing);
+          await local.show();
+          expect(local.store!.rows.single.kind, 'watch');
+          now += 2000;
+          final shared = state(
+            platform: platform,
+            outgoing: [session],
+            files: session.remoteId,
+          ).copyWith(sessionOverrides: {session.remoteId: session});
+          local.observe(shared);
+          await local.show();
+          expect(local.store!.rows.single.kind, 'control');
+          expect(local.store!.rows.single.start, _start - 16000);
+          local.observe(mobile);
+          final display = mobile.copyWith(
+            sessionOverrides: {session.remoteId: session},
+          );
+          local.observe(display.copyWith(preparingDisplay: true));
+          local.observe(display);
+          await local.show();
+          expect(local.store!.rows.map((e) => e.kind), ['display', 'control']);
+          expect(local.store!.rows.last.end, now);
+          expect(events, isEmpty);
+        },
+      );
+    }
+
+    test(
+      'Android host ignores prompts, transitions in-place and never stores own ID or LAN label',
+      () async {
+        final mobile = state(platform: 'android', active: null);
+        local.observe(mobile);
+        void report(String phase, {String peer = 'C-123456789'}) {
+          local.observeAndroidHost(mobile, {
+            'phase': phase,
+            'enabled': phase != 'off',
+            'peer': peer,
+            'deviceId': '999999999',
+            'lanEndpoint': '192.0.2.11:2334',
+            'credential': 'top-secret',
+          });
+        }
+
+        for (final phase in ['off', 'waiting', 'prompt', 'authorizing']) {
+          report(phase);
+        }
+        await local.show();
+        expect(local.store!.rows, isEmpty);
+        report('controlling');
+        now += 4500;
+        report('viewing');
+        report('viewing');
+        await local.show();
+        final row = local.store!.rows.single;
+        expect(row.id, '123456789');
+        expect(row.incoming, isTrue);
+        expect(row.kind, 'watch');
+        expect(row.start, _start);
+        report('off');
+        report('controlling', peer: 'office (192.0.2.99:1234)');
+        await local.show();
+        expect(local.store!.rows.first.id, isEmpty);
+        expect(local.store!.rows.last.end, now);
+        final wire = jsonEncode(
+          local.store!.rows.map((e) => e.toJson()).toList(),
+        );
+        for (final text in ['999999999', '192.0.2', 'top-secret']) {
+          expect(wire, isNot(contains(text)));
+        }
+      },
+    );
+
+    test(
+      'Android separate file link closes once and a previous close cannot end its successor',
+      () async {
+        final mobile = state(platform: 'android', active: null);
+        const device = DeviceEntry(
+          id: 'lan/random',
+          displayName: '目录 10.99.3.2',
+          lanDeviceId: '234 567 890',
+        );
+        local.observe(mobile);
+        final first = local.startFiles(mobile, device);
+        now += 500;
+        local.endFiles(mobile, first);
+        final last = local.startFiles(mobile, device);
+        local.endFiles(mobile, first);
+        await local.show();
+        expect(local.store!.rows, hasLength(2));
+        expect(local.store!.rows.first.kind, 'files');
+        expect(local.store!.rows.first.id, '234567890');
+        expect(local.store!.rows.first.name, '远程设备');
+        expect(local.store!.rows.first.end, isNull);
+        local.endFiles(mobile, last);
+        local.endFiles(mobile, last);
+        await local.show();
+        expect(local.store!.rows.where((e) => e.end != null), hasLength(2));
+      },
+    );
+
+    test(
+      'Linux file intent survives consumption and desktop overrides cannot revive ended sessions',
+      () async {
+        final session = outbound();
+        final connected = state(platform: 'linux', outgoing: [session]);
+        local.observe(connected, tool: SessionToolIntent.files);
+        local.observe(connected);
+        local.observe(
+          state(
+            platform: 'linux',
+          ).copyWith(sessionOverrides: {session.remoteId: session}),
+        );
+        await local.show();
+        expect(local.store!.rows.single.kind, 'files');
+        expect(local.store!.rows.single.end, now);
+      },
+    );
+
+    test(
+      'inbound watches, files, display, unsafe labels and ownership after lock',
+      () async {
+        final snapshot = state(
+          platform: 'windows',
+          incoming: [
+            inbound(watch: true),
+            inbound(ticket: 124, files: true),
+            inbound(ticket: 125, display: '123456789'),
+          ],
+          outgoing: [
+            outbound(name: 'desk (10.4.3.2)'),
+            outbound(peer: 'other', name: 'pc do-not-record'),
+            outbound(peer: 'do-not-record', name: '密码=secret'),
+          ],
+        );
+        local.observe(snapshot);
+        await local.show();
+        final first = local.store!;
+        expect(
+          first.rows.where((e) => e.incoming).map((e) => e.kind),
+          unorderedEquals(['watch', 'files', 'display']),
+        );
+        final wire = jsonEncode(first.rows.map((e) => e.toJson()).toList());
+        for (final text in ['10.4.3.2', 'do-not-record', 'secret']) {
+          expect(wire, isNot(contains(text)));
+        }
+        now += 3000;
+        local.observe(state(locked: true));
+        expect(await local.show(), isFalse);
+        now += 60000;
+        local.observe(
+          state(
+            account: 'bob',
+            outgoing: snapshot.snapshot.sessions,
+            incoming: snapshot.snapshot.incomingSessions,
+          ),
+        );
+        await local.show();
+        expect(local.store!.rows, isEmpty);
+        expect(first.rows.every((e) => e.end == _start + 3000), isTrue);
+      },
+    );
+  });
 }

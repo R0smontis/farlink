@@ -25,7 +25,7 @@ Future<void> main() async {
       titleBarStyle: TitleBarStyle.hidden,
     ),
   );
-  final controller = PreviewController(windows: true);
+  final controller = PreviewController(windows: true, toolbarDemo: true);
   HardwareKeyboard.instance.addHandler((event) {
     if (!controller.mounted || event is! KeyDownEvent) return false;
     if (event.logicalKey == LogicalKeyboardKey.f8) {

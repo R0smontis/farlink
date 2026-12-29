@@ -33,6 +33,8 @@ class _AndroidFilePage extends StatefulWidget {
 
 class _AndroidFilePageState extends State<_AndroidFilePage> {
   AndroidFileLink? _link;
+  VoidCallback? _historyClose;
+  bool _closed = false;
   String _path = '', _parent = '', _next = '', _message = '正在连接设备…';
   bool _busy = true, _readyToSave = false;
   final _rows = <Map<String, dynamic>>[];
@@ -45,7 +47,7 @@ class _AndroidFilePageState extends State<_AndroidFilePage> {
 
   Future<void> _connect() async {
     final link = await widget.open(_event);
-    if (!mounted) {
+    if (!mounted || _closed) {
       await link?.close();
       return;
     }
@@ -57,12 +59,24 @@ class _AndroidFilePageState extends State<_AndroidFilePage> {
       });
       return;
     }
+    if (link.independentDevice case final device?) {
+      _historyClose = ConnectionHistory.androidFilesOpened(device);
+    }
     await _command('filesList');
+  }
+
+  void _disconnect() {
+    _closed = true;
+    _historyClose?.call();
+    _historyClose = null;
+    final link = _link;
+    _link = null;
+    unawaited(link?.close());
   }
 
   @override
   void dispose() {
-    unawaited(_link?.close());
+    _disconnect();
     super.dispose();
   }
 
@@ -88,14 +102,13 @@ class _AndroidFilePageState extends State<_AndroidFilePage> {
   }
 
   void _event(Map<String, dynamic> event) {
-    if (!mounted) return;
+    if (!mounted || _closed) return;
     setState(() {
       if (event['closed'] == true) {
         _message = '文件传输连接已断开';
         _busy = false;
         _readyToSave = false;
-        unawaited(_link?.close());
-        _link = null;
+        _disconnect();
       } else if (event['listing'] case final String json) {
         _busy = false;
         _message = '目录数据无效，请刷新';
@@ -140,6 +153,7 @@ class _AndroidFilePageState extends State<_AndroidFilePage> {
     final colors = FarlinkTokens.of(context);
     final enabled = _link != null && !_busy;
     final roots = _path == '@roots';
+    final canSubmit = enabled && (_readyToSave || (!roots && _path.isNotEmpty));
     return MobileSecondaryPageScaffold(
       title: '文件传输 · ${widget.name}',
       scrollable: false,
@@ -155,9 +169,12 @@ class _AndroidFilePageState extends State<_AndroidFilePage> {
           child: Text(_message, maxLines: 2, overflow: TextOverflow.ellipsis),
         ),
         ShadButton(
-          onPressed: !enabled ? null : _readyToSave
+          key: const ValueKey('ft-mobile-submit'),
+          height: 44,
+          enabled: canSubmit,
+          onPressed: !canSubmit ? null : _readyToSave
               ? () => _command('filesSave')
-              : roots || _path.isEmpty ? null : () => _command('filesUpload', path: _path),
+              : () => _command('filesUpload', path: _path),
           child: Text(_readyToSave ? '保存到手机' : '发送文件到此目录'),
         ),
       ]),

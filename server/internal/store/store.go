@@ -96,6 +96,12 @@ CREATE TABLE IF NOT EXISTS users (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS account_control_policy (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    allow_multi_control INTEGER NOT NULL CHECK (allow_multi_control IN (0, 1)),
+    revision INTEGER NOT NULL CHECK (revision > 0)
+);
+
 CREATE TABLE IF NOT EXISTS invites (
 	code_hash TEXT PRIMARY KEY,
 	code_prefix TEXT NOT NULL,

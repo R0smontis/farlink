@@ -20,9 +20,11 @@ CrossDesk 重视您的个人信息与隐私保护。本政策说明我们在提�
 
 **设备连接与身份验证。** 为登记设备、验证连接权限、查询在线状态及建立远程连接，客户端与服务端会处理设备 ID、认证信息及在线状态。服务端还会保存设备身份及认证校验信息、在线与离线时间、客户端版本与平台、设备关联记录，并生成必要的运行和安全日志，用于维持服务、排查故障及防止滥用。
 
-**必要的网络信息。** 建立连接、网络地址转换穿透及中继转发需要处理 IP 地址、端口等网络信息。这些信息用于通信和网络诊断，不等同于读取设备的定位权限。连接服务、中继服务及网络请求可能产生相应日志。
+**必要的网络信息。** 建立连接、网络地址转换穿透及中继转发需要处理 IP 地址、端口等网络信息。这些信息用于通信和网络诊断，不等同于读取设备的定位权限。连接服务、中继服务及网络请求可能产生相应日志。服务端可向客户端提供第三方 STUN 服务器地址。客户端向这些服务器发送地址发现请求，对方会看到请求的公网 IP 地址和 UDP 端口。该请求不包含账号密码或远控内容。
 
 **远程会话内容。** 您发起或接受远程连接后，软件根据使用的功能在参与会话的设备之间传输画面、音频、键盘和鼠标操作、剪贴板文本及文件。会话内容可能包含个人或工作信息，请仅连接您拥有或已获授权使用的设备，并按需管理共享内容。
+
+**同账号远控状态。** 支持该功能的桌面被控端通过信令服务器向同账号在线设备报告当前画面会话、临时连接标识、观看模式和时长。已验证的同账号主控可由本地设备列表匹配备注，其他主控匿名显示。此状态不包含屏幕、音频、访问密码或文件内容。实时状态不保存为服务器端历史记录。允许多控一的设置和修订号按账号保存，并在设备上缓存以支持离线直连。
 
 **版本信息。** 使用信令服务器时，客户端会向该服务器报告客户端版本和平台。建立远程会话后，被控端可在设备信息中向控制端提供版本号。客户端不查询更新服务。
 
@@ -76,7 +78,7 @@ Android 远程会话优先使用系统画中画在切换应用后继续显示画
 
 ### 六、查询与删除请求
 
-您可以管理本地最近连接记录、保存的画面预览及接收文件。删除某条最近连接记录时，其预览及已保存的远程连接密码也会删除。
+您可以管理本地连接记录、最近设备、保存的画面预览及接收文件。「连接记录」按账号和服务器在本机保存最近 200 条连接的设备名称或标识、方向、类型和时间。删除或清空这些记录不会移除设备、画面预览或已记住的密码。从最近设备列表移除设备时，应用也会删除该设备的本地预览及已保存的远程连接密码。
 
 如需查询、获取数据摘要或删除默认服务中与您设备相关的记录，请通过下述邮箱联系我们，说明设备 ID 和请求范围。为避免未经授权的披露或删除，我们会核实请求权限；请勿通过邮件发送访问密码、私钥或其他敏感凭据。
 
@@ -108,9 +110,11 @@ If you deploy your own server or choose a server provided by another operator, t
 
 **Device connections and authentication.** To register devices, verify connection permissions, query availability and establish remote connections, the clients and server process device IDs, authentication information and presence. The server also retains device identity and authentication verification records, online and offline times, client versions and platforms, and device associations. Necessary operational and security logs support service operation, troubleshooting and abuse prevention.
 
-**Necessary network information.** Connections, network address translation traversal and relay forwarding require IP addresses, ports and other network information. This supports communication and network diagnostics and does not involve reading the device's location permission. Connection services, relay services and network requests may generate related logs.
+**Necessary network information.** Connections, network address translation traversal and relay forwarding require IP addresses, ports and other network information. This supports communication and network diagnostics and does not involve reading the device's location permission. Connection services, relay services and network requests may generate related logs. The signaling server may provide third-party STUN endpoints. A discovery request exposes the public IP address and UDP port to the STUN provider. It contains no account password or remote session content.
 
 **Remote-session content.** After you initiate or accept a remote connection, the software transfers content between participating devices according to the features used. This includes screens, audio, keyboard and mouse input, clipboard text and files. Such content may contain personal or work information. Connect only to devices you own or are authorized to access, and manage shared content accordingly.
+
+**Active sessions on the same account.** Supported desktop hosts report active screen sessions, temporary connection identifiers, viewing mode and elapsed time to online devices on the same account through the signaling server. Clients match verified account members to local aliases and show other controllers anonymously. Reports exclude screen contents, audio, access passwords and file contents. The server does not retain these reports as history. The account stores the concurrent control preference and its revision. Devices cache this setting for offline LAN connections.
 
 **Version information.** When a client uses a signaling server, it reports its version and platform to that server. During a remote session, the host can include its version in the device information it sends to the controller. The clients do not query an update service.
 
@@ -164,7 +168,7 @@ The app and its communication components use local file metadata, preferences an
 
 ### 6. Access and deletion requests
 
-You can manage local recent connections, saved previews and received files. Removing a recent connection also removes its preview and remembered remote connection password.
+You can manage connection history, recent devices, saved previews and received files. Connection History keeps up to 200 entries on this device for each account and server. Each entry includes a device name or identifier, direction, session type and timing. Deleting these entries preserves devices, previews and remembered passwords. Removing a device from the recent devices list also removes its local preview and remembered connection password.
 
 To request access to information, a data summary or deletion of records associated with your device in the default service, contact the email address below with the device ID and scope of your request. We verify the requester's authority to avoid unauthorized disclosure or deletion. Do not send access passwords, private keys or other sensitive credentials by email.
 

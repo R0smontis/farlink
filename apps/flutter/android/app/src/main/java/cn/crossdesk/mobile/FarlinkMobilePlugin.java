@@ -10,6 +10,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.media.MediaRouter;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -73,6 +75,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     private String host = "", deviceId = "", signalStatus = "closed", caCertPath = "", trustedCertFingerprint = "";
     private int port = DEFAULT_SIGNAL_PORT;
     private long signalGeneration, lastAttempt;
+    private final ForegroundSignal recovery = new ForegroundSignal();
+    private ConnectivityManager.NetworkCallback networks;
+    private boolean signalRejected;
+    private final Runnable recoverOnMain = () -> recoverSignal(false);
     private boolean started, foreground = true, focused = true;
 
     private Activity activity;
@@ -132,10 +138,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         caCertPath = preferences.getString("caCertPath", "");
                         refreshTrustedFingerprint();
                         started = true;
+                        observeNetwork();
                     }
                     deviceName = getDeviceName();
                     result.success(mobileLocalState());
-                    ensureSignaling();
+                    // A repeated startup request must not reclassify an online
+                    // identity while Android is still delivering network events.
+                    if (!recovery.waiting() && !signalRejected) ensureSignaling();
+                    else if (signaling == null && !signalRejected) publishSignal("closed", deviceId);
                     break;
                 case "mobileLocalState":
                 case "mobileRefreshDevices": {
@@ -211,6 +221,22 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     ++previewGeneration;
                     if (viewer != null) viewer.refreshPreview();
                     publishPreviews();
+                    result.success(true);
+                    break;
+                }
+                case "disconnectDeviceControls": {
+                    requireStarted();
+                    result.success(signaling != null && interactive() && signaling.identityOnline(deviceId)
+                            && signaling.disconnectDeviceControls(new JSONObject(arguments(call))));
+                    break;
+                }
+                case "mobileResumeSignal": {
+                    requireStarted();
+                    if (host.isEmpty() || receiver.active()) {
+                        result.success(false);
+                        break;
+                    }
+                    recoverSignal(true);
                     result.success(true);
                     break;
                 }
@@ -575,8 +601,99 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         viewer.updateClipboardMonitor();
     }
 
+    // This is a connectivity hint, not a server reconfiguration. In
+    // particular, neither an incoming session nor an established viewer is
+    // torn down just because Android delivered another onResume.
+    private void observeNetwork() {
+        if (networks != null) return;
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        networks = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                if (this == networks && recovery.available(network)) networkChanged("available");
+            }
+            @Override public void onLost(Network network) {
+                if (this == networks && recovery.lost(network)) networkChanged("lost");
+            }
+            @Override public void onBlockedStatusChanged(Network network, boolean blocked) {
+                if (this == networks && recovery.blocked(network, blocked))
+                    networkChanged(blocked ? "blocked" : "unblocked");
+            }
+        };
+        try {
+            manager.registerDefaultNetworkCallback(networks, main);
+            // Callbacks are delivered on the main looper after this method.
+            // There is no initial onLost if the device starts offline.
+            if (manager.getActiveNetwork() == null) recovery.initiallyOffline();
+        } catch (RuntimeException unavailable) {
+            // Per-UID callback quotas and OEM restrictions must not prevent
+            // explicit connect or foreground recovery on API 26+.
+            if (networks != null) {
+                try { manager.unregisterNetworkCallback(networks); }
+                catch (RuntimeException ignored) { }
+            }
+            networks = null;
+            recovery.reset();
+        }
+    }
+
+    private void networkChanged(String state) {
+        android.util.Log.i("FarlinkSignal", "default_network=" + state + " foreground=" + foreground);
+        scheduleRecovery();
+    }
+
+    private void scheduleRecovery() {
+        main.removeCallbacks(recoverOnMain);
+        if (!foreground || !started) return;
+        // Allow the blocked-status callback for a new default network to
+        // follow onAvailable. Do not require Internet validation for LAN.
+        main.postDelayed(recoverOnMain, 80);
+    }
+
+    private void joinWaitingSessions() {
+        if (!started || !foreground || receiver.active()) return;
+        boolean online = signalStatus.equals("connected") && signaling != null &&
+                signaling.identityOnline(deviceId);
+        if (viewer != null && viewer.session != null) {
+            if (ForegroundSignal.canJoin(viewer.ready, viewer.direct, viewer.joining, recovery.waiting(), online))
+                viewer.join();
+            else viewer.waitForIdentity();
+        }
+        if (probe != null && probe.session != null &&
+                ForegroundSignal.canJoin(probe.ready, probe.direct, probe.joining, recovery.waiting(), online))
+            probe.join();
+    }
+
+    private void recoverSignal(boolean explicit) {
+        if (!ForegroundSignal.canResumeIdentity(started, foreground, !host.isEmpty(),
+                receiver.active(), signalRejected, explicit)) return;
+        if (recovery.waiting()) {
+            if (viewer != null) viewer.waitForIdentity();
+            return;
+        }
+        boolean hint = recovery.takeHint(SystemClock.elapsedRealtime());
+        if (signaling == null || signaling.isClosed()) {
+            ensureSignaling();
+        } else if (hint) {
+            signaling.resumeSignal();
+        }
+        if (hint) {
+            if (viewer != null && !viewer.direct && viewer.joining && !viewer.ready &&
+                    viewer.session != null) viewer.session.resumeSignal();
+            if (probe != null && !probe.direct && probe.joining && !probe.ready &&
+                    probe.session != null) probe.session.resumeSignal();
+        }
+        joinWaitingSessions();
+    }
+
     public void setForeground(boolean value) {
+        boolean changed = foreground != value;
         foreground = value;
+        if (changed) {
+            if (started) android.util.Log.i("FarlinkSignal",
+                    value ? "foreground signal=" + signalStatus + " waiting=" + recovery.waiting() : "background");
+            scheduleRecovery();
+        }
         if (viewer != null) viewer.syncGamepads();
         if (receiver != null) receiver.foreground(value);
         if (viewer == null) return;
@@ -591,6 +708,15 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     }
 
     public void stop() {
+        main.removeCallbacks(recoverOnMain);
+        if (networks != null) {
+            var current = networks;
+            networks = null;
+            try {
+                context.getSystemService(ConnectivityManager.class).unregisterNetworkCallback(current);
+            } catch (RuntimeException ignored) { }
+        }
+        recovery.reset();
         if (viewer != null) viewer.finish("closed", "cancelled", false);
         if (probe != null) probe.close();
         stopSignaling();
@@ -604,6 +730,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     }
 
     private void publishSignal(String status, String id) {
+        if (!signalStatus.equals(status)) android.util.Log.i("FarlinkSignal", "identity=" + status);
         signalStatus = status;
         deviceId = id.split("@", 2)[0];
         receiver.signalState(signaling, deviceId, status.equals("connected"));
@@ -612,6 +739,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
     private void stopSignaling() {
         receiver.stop("");
+        signalRejected = false;
         ++signalGeneration;
         if (signaling != null) signaling.close();
         signaling = null;
@@ -652,6 +780,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             return;
         }
         long generation = ++signalGeneration;
+        signalRejected = false;
         publishSignal("connecting", "");
         signaling = new NativeSession(context, host, port, "", "", caCertPath, new Listener() {
             @Override public void signaling(int state, String id) {
@@ -664,11 +793,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     case 2 -> "failed";
                     default -> "closed";
                 };
+                signalRejected = state == 2 || state == 5 || state == 6;
                 publishSignal(status, id);
-                if (state == 1 && viewer != null && !viewer.direct && viewer.session != null)
-                    viewer.join();
-                if (state == 1 && probe != null && !probe.direct && probe.session != null)
-                    probe.join();
+                if (state == 1) joinWaitingSessions();
+            }
+            @Override public void controlActivity(JSONObject activity) {
+                if (generation != signalGeneration || !started) return;
+                if ("account_control_policy_changed".equals(activity.opt("type")))
+                    emit("mobileControlPolicyChanged", mapOf());
+                else if (deviceId.equals(activity.opt("to")))
+                    emit("mobileControlActivity", mapOf("report", activity.toString()));
             }
             @Override public void displayInvite(JSONObject invite) {
                 if (generation != signalGeneration || !canStartDisplay()) return;
@@ -831,10 +965,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         session.setConnectionMode(connectionMode);
                         if (direct) session.setLocalDeviceId(deviceId);
                         session.start();
-                        if (!direct) {
-                            ensureSignaling();
-                            if (signalStatus.equals("connected")) join();
-                        }
+                        if (!direct) recoverSignal(true);
                     } catch (RuntimeException | LinkageError error) {
                         fail("native_unavailable");
                     }
@@ -1025,6 +1156,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         String password;
         String connectionPhase, connectionDetail;
         boolean joining;
+        final long beganAt = SystemClock.elapsedRealtime();
+        String loggedPhase;
         boolean relayConnecting;
         final DisplaySlots displays = new DisplaySlots();
         boolean supportsSuperScreen, supportsSessionVirtualDisplay, supportsPowerActions;
@@ -1077,7 +1210,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             this.attempt = attempt;
             this.direct = direct;
             this.remote = remote;
-            connectionPhase = direct ? "lan_connecting" : "signaling";
+            connectionPhase = direct ? "lan_connecting" :
+                    recovery.waiting() ? "waiting_network" : "signaling_identity";
             connectionDetail = direct ? "LAN · " + remote : "";
             String id = direct ? "lan:" + (savedDeviceId.isEmpty() ? remote : savedDeviceId) : remote;
             record = mapOf("id", id, "scope", direct ? "" : previewScope(), "display_name", remote,
@@ -1370,6 +1504,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     connectionPhase = (String)status;
                 else if (ready) connectionPhase = videoWidth > 0 && videoHeight > 0 ? "connected" : "waiting_frame";
                 else if (value.get("connection_phase") instanceof String phase) connectionPhase = phase;
+                if (!connectionPhase.equals(loggedPhase)) {
+                    loggedPhase = connectionPhase;
+                    android.util.Log.i("FarlinkSignal", "attempt=" + attempt + " phase=" + loggedPhase +
+                            " elapsed_ms=" + (SystemClock.elapsedRealtime() - beganAt));
+                }
                 value.put("connection_phase", connectionPhase);
                 if (!connectionDetail.isEmpty()) value.put("connection_detail", connectionDetail);
             }
@@ -1415,18 +1554,23 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     // Use the current identity without reconnecting it or republishing its state.
                     join();
                 } else if (!direct) {
-                    ensureSignaling();
-                    if (signalStatus.equals("connected")) join();
+                    recoverSignal(true);
                 }
             } catch (RuntimeException | LinkageError error) {
                 finish("failed", "native_unavailable", false);
             }
         }
 
+        void waitForIdentity() {
+            if (!current() || direct || ready || joining) return;
+            String phase = recovery.waiting() ? "waiting_network" : "signaling_identity";
+            if (!connectionPhase.equals(phase)) event(mapOf("connection_phase", phase));
+        }
+
         void join() {
-            if (joining || deviceId.isEmpty()) return;
+            if (joining || deviceId.isEmpty() || session == null) return;
             joining = true;
-            event(mapOf("connection_phase", "authenticating"));
+            event(mapOf("connection_phase", "signaling"));
             session.connectAs(deviceId);
         }
 
@@ -1445,9 +1589,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (current() && !ready) event(mapOf("status", "connecting",
                     "connection_phase", direct ? "lan_connecting" : "signaling"));
         }
-        @Override public void signaling(int state, String id) {
-            if (current() && !ready && !direct && state == 1 && connectionPhase.equals("signaling"))
+        @Override public void authenticating() {
+            if (current() && !ready && !direct && connectionPhase.equals("signaling"))
                 event(mapOf("connection_phase", "authenticating"));
+        }
+        @Override public void signaling(int state, String id) {
+            if (current() && !ready && !direct && state == 1 &&
+                    (connectionPhase.equals("authenticating") || connectionPhase.equals("signaling")))
+                event(mapOf("connection_phase", "requesting"));
         }
         @Override public void connectionState(int state) {
             if (!current() || ready) return;
@@ -1583,6 +1732,26 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!current()) return;
             files.data(session, message);
             JSONObject info = message.optJSONObject("host_info");
+            int msgType = message.optInt("type", -1);
+            boolean resolutionUpdate = (msgType == 16 || msgType == 31 || msgType == 37)
+                    && message.optJSONArray("display_resolutions") != null;
+            if (info != null || resolutionUpdate) {
+                // Slot zero is the initial placeholder until the invited viewer
+                // selects its owned output. Bounds alone can outlive a hotplug.
+                JSONObject previous = displays.has(selectedDisplay) ? displays.resolutions[selectedDisplay] : null;
+                String key = previous == null ? "" : previous.optString("display_key", "");
+                boolean owned = !key.isEmpty() && virtual.owned.contains(key);
+                displays.update(info != null ? info : message);
+                if (accountTrustOnly && (selectedDisplay != 0 || owned)) {
+                    if (!owned || !displays.matches(selectedDisplay, key) ||
+                            Boolean.FALSE.equals(displays.resolutions[selectedDisplay].opt("is_virtual"))) {
+                        finish("closed", "display_removed", false);
+                        return;
+                    }
+                } else if (!accountTrustOnly && info != null && !displays.has(selectedDisplay)) {
+                    selectedDisplay = 0;
+                }
+            }
             if (info != null) {
                 String name = info.optString("host_name", "");
                 if (!name.isEmpty()) {
@@ -1594,8 +1763,6 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 if (ready && !accountTrustOnly) { persistDevices(); publishPreviews(); }
                 gamepadTicket = info.optLong("gamepad_ticket", 0);
                 syncGamepads();
-                displays.update(info);
-                if (!displays.has(selectedDisplay)) selectedDisplay = 0;
                 supportsSuperScreen = info.optBoolean("supports_super_screen", false);
                 supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
                 int fallbackLimit = "macos".equals(info.optString("platform")) ? 1 : 4;
@@ -1645,17 +1812,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 event(hostEvent);
                 reconcileInitialVideoSettings();
             }
-            int msgType = message.optInt("type", -1);
             if ("automation_result".equals(message.optString("type"))) {
                 emit("mobileEvent", mapOf("automation_result", message.toString()));
                 return;
             }
-            if (msgType == 16 || msgType == 31 || msgType == 37) {
-                if (message.optJSONArray("display_resolutions") != null) {
-                    displays.update(message);
-                    event(displayCapabilitiesState());
-                }
-            }
+            if (resolutionUpdate && info == null) event(displayCapabilitiesState());
             if (msgType == 40) {
                 JSONObject ss = message.optJSONObject("super_screen");
                 if (ss != null) {

@@ -10,8 +10,11 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  cupertino_ui: ^1.1.8
   shadcn_ui: ^0.61.2
   fluent_ui: ^4.18.2+1
+  flutter_svg: ^2.5.1
+  path_provider: ^2.1.6
   flutter_riverpod: ^2.6.1
   # Same widget and animation revision as FlClash v0.9.7 (plugins/prism_ui).
   prism_ui:
@@ -32,6 +35,9 @@ flutter:
   assets:
     - assets/app_icon.png
     - assets/home_icons/
+    - path: assets/windows_icons/
+      platforms:
+        - windows
     - path: assets/android_icons/
       platforms:
         - android

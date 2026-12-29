@@ -24,7 +24,8 @@ def plugin_dirs():
             raise ValueError('Expected a local dependency: ' + package)
         return (config.parent / unquote(url.path) / 'windows').resolve(strict=True)
 
-    return windows_dir('window_manager'), windows_dir('screen_retriever_windows')
+    return (windows_dir('window_manager'), windows_dir('screen_retriever_windows'),
+            windows_dir('url_launcher_windows'))
 
 
 def main():
@@ -38,11 +39,11 @@ def main():
     wrapper = engine / 'cpp_client_wrapper'
     out = options.out.resolve()
     out.mkdir(exist_ok=True, parents=True)
-    wm, screen = plugin_dirs()
+    wm, screen, launcher = plugin_dirs()
     repo = APP.parents[1]
     includes = [
         WIN, RUNNER, engine, wrapper / 'include', repo / 'core/farlink_core/include',
-        repo / 'apps/desktop/src', wm / 'include', screen / 'include',
+        repo / 'apps/desktop/src', wm / 'include', screen / 'include', launcher / 'include',
     ]
     system_headers = [sdk / 'crt/include'] + [
         sdk / 'sdk/include' / folder for folder in ('ucrt', 'um', 'shared', 'winrt', 'cppwinrt')
@@ -61,6 +62,8 @@ def main():
         WIN / 'flutter/generated_plugin_registrant.cc', wm / 'window_manager_plugin.cpp',
         screen / 'screen_retriever_windows_plugin.cpp',
         screen / 'screen_retriever_windows_plugin_c_api.cpp',
+        *(launcher / (name + '.cpp') for name in (
+            'url_launcher_windows', 'url_launcher_plugin', 'messages.g', 'system_apis')),
         *(wrapper / (name + '.cc') for name in (
             'core_implementations', 'standard_codec', 'plugin_registrar',
             'flutter_engine', 'flutter_view_controller')),

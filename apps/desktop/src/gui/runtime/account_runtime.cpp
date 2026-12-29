@@ -405,6 +405,8 @@ void GuiRuntime::AccountSignalChanged(bool connected, const PeerEventHandler* so
   if (!CanConfigureSameAccountControl()) return;
   std::lock_guard lock(account_state_mutex_);
   if ((source && !source->IsActive()) || !account_device_feed_.SetSubscribed(connected)) return;
+  control_activity_events_.clear();
+  control_end_requests_.clear();
   account_sync_retry_at_.reset();
   account_mesh_current_.store(false);
   if (account_session_ && account_session_->IsSignedIn()) {
@@ -477,6 +479,8 @@ bool GuiRuntime::HandleAccountEvents() {
 
 // Caller holds account_state_mutex_. The permission drops before any disk I/O.
 void GuiRuntime::ClearAccountSessionLocked() {
+  control_activity_events_.clear();
+  control_end_requests_.clear();
   account_mesh_current_.store(false);
   account_device_feed_.Invalidate();
   ++account_session_generation_;
@@ -615,6 +619,7 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
     if (verified_devices) {
       result.session.devices = std::move(devices.devices);
       result.session.router_state = devices.router_state;
+      result.session.control_policy = devices.control_policy;
     } else {
       followup_error = std::move(devices.error);
     }
@@ -653,6 +658,54 @@ void GuiRuntime::CompleteAccountLogin(const AccountEndpoint& endpoint, uint64_t 
   need_to_send_recent_connections_.store(true, std::memory_order_release);
 }
 
+AccountControlPolicy GuiRuntime::ControlPolicy() const {
+  std::lock_guard lock(account_state_mutex_);
+  if (!account_session_ || !account_session_->IsSignedIn()) return {};
+  return account_session_->control_policy;
+}
+
+bool GuiRuntime::StartControlPolicyUpdate(AccountControlPolicy change) {
+  const auto endpoint = CurrentAccountEndpoint();
+  AccountSession snapshot;
+  uint64_t generation;
+  {
+    std::lock_guard lock(account_state_mutex_);
+    if (!account_session_ || !account_session_->IsSignedIn() ||
+        !MatchesAccountServer(*account_session_, endpoint) ||
+        change.revision < 0 || change.revision != account_session_->control_policy.revision ||
+        account_busy_.exchange(true, std::memory_order_acq_rel)) return false;
+    generation = account_session_generation_;
+    snapshot = *account_session_;
+    ClearAccountErrorLocked();
+  }
+  PushAccountTask(std::async(std::launch::async,
+      [this, endpoint, generation, snapshot = std::move(snapshot), change]() mutable {
+    const auto save = [&] {
+      return AccountSyncClient::UpdateControlPolicy(endpoint, snapshot.access_token, change);
+    };
+    auto error = save();
+    if (error.http_status == 401 && !snapshot.refresh_token.empty()) {
+      error = AccountRuntime(*this).RefreshCredentials(endpoint, generation, snapshot);
+      if (error.Ok()) error = save();
+    }
+    std::lock_guard lock(account_state_mutex_);
+    if (account_session_ && generation == account_session_generation_ &&
+        SameAccountEndpoint(endpoint, CurrentAccountEndpoint())) {
+      if (error.Ok()) {
+        account_session_->control_policy = {change.allow_multi_control, change.revision + 1};
+        if (account_session_store_) account_session_store_->Save(*account_session_);
+        ClearAccountErrorLocked();
+      } else {
+        if (error.http_status == 401) ClearAccountSessionLocked();
+        if (error.http_status == 409) account_sync_requested_ = true;
+        SetAccountErrorLocked(error);
+      }
+    }
+    FinishAccountOperation();
+  }));
+  return true;
+}
+
 void GuiRuntime::StartAccountSync() {
   const AccountEndpoint ep = CurrentAccountEndpoint();
   AccountSession snapshot;
@@ -687,6 +740,7 @@ void GuiRuntime::StartAccountSync() {
     if (devs.error.Ok()) {
       snapshot.devices = std::move(devs.devices);
       snapshot.router_state = devs.router_state;
+      snapshot.control_policy = devs.control_policy;
       std::optional<AccountApiError> metadata_error;
       if (trusted_devices_) {
         metadata_error = SyncLocalMetadata(ep, snapshot, trusted_devices_->PublicKey(),

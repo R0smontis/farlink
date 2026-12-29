@@ -8,16 +8,21 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../core/android_host_events.dart';
 import '../../core/app_access_lock.dart';
+import '../../core/connection_history.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
+import '../dialogs/account_actions.dart';
+import '../dialogs/server_certificate_dialog.dart';
 import '../session/floating_ball.dart';
 import '../widgets/mobile_page_route.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/android_icon.dart';
 import 'all_devices_page.dart';
 import 'android_widgets.dart';
+import 'device_control_panel.dart';
 import 'device_tools.dart';
 import 'favorites_page.dart';
 import 'home_devices_provider.dart';
@@ -179,6 +184,14 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
     }
   }
 
+  Future<void> _openConnectionHistory() async {
+    if (!await ConnectionHistory.show(context) && mounted) {
+      ref
+          .read(farlinkControllerProvider.notifier)
+          .emitToast('连接记录暂时不可用', isError: true);
+    }
+  }
+
   String _formatId(String id) {
     if (id.length == 9) {
       return '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}';
@@ -326,6 +339,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                 ),
                 _AndroidMine(
                   actions: widget,
+                  onHistory: _openConnectionHistory,
                   state: state,
                   deviceId: _formatId(state.snapshot.local.deviceId),
                   onSettings: (index) =>
@@ -865,7 +879,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
             children: [
               // Account & status card
               GestureDetector(
-                onTap: widget.onOpenAccount,
+                onTap: account.signedIn || account.busy
+                    ? null
+                    : widget.onOpenAccount,
                 child: Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -882,9 +898,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              account.signedIn && account.username.isNotEmpty
-                                  ? account.username
-                                  : '点击登录账号',
+                              _accountTitle(account),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 15.5,
                                 fontWeight: FontWeight.w600,
@@ -914,7 +930,7 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                                               ? '本机 ID ${_formatId(local.deviceId)}'
                                               : '信令已连接')
                                         : local.signalTlsError
-                                        ? '服务器证书未受信任，请在服务器设置中查看'
+                                        ? '信令服务器证书未受信任'
                                         : (local.serverHost.isEmpty
                                               ? '尚未配置信令服务器'
                                               : '信令未连接'),
@@ -930,15 +946,17 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                           ],
                         ),
                       ),
-                      Icon(
-                        LucideIcons.chevronRight,
-                        size: 16,
-                        color: tokens.textMuted,
-                      ),
+                      if (!account.signedIn && !account.busy)
+                        Icon(
+                          LucideIcons.chevronRight,
+                          size: 16,
+                          color: tokens.textMuted,
+                        ),
                     ],
                   ),
                 ),
               ),
+              if (account.signedIn) const _MobileAccountActions(),
               const SizedBox(height: 14),
               Container(
                 decoration: BoxDecoration(
@@ -949,9 +967,9 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
                 child: Column(
                   children: [
                     _MobileMenuRow(
-                      icon: LucideIcons.circleUser,
-                      label: '账号与同步',
-                      onTap: widget.onOpenAccount,
+                      icon: LucideIcons.history,
+                      label: '连接记录',
+                      onTap: _openConnectionHistory,
                     ),
                     _MobileDivider(color: tokens.separator),
                     _MobileMenuRow(
@@ -1023,6 +1041,123 @@ class _MobileHomeShellState extends ConsumerState<MobileHomeShell> {
           ),
         ),
       ],
+    );
+  }
+}
+
+String _accountTitle(AccountState account) {
+  if (!account.signedIn) return account.busy ? '提交中…' : '点击登录账号';
+  return account.username.trim().isEmpty ? '已登录' : account.username;
+}
+
+class _MobileAccountActions extends ConsumerWidget {
+  const _MobileAccountActions();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final state = ref.watch(farlinkControllerProvider);
+    final snapshot = state.snapshot;
+    final account = snapshot.account;
+    final tokens = FarlinkTokens.of(context);
+    final enabled = state.canActOnAccount(snapshot);
+    final needsTrust = snapshot.accountNeedsTrust;
+
+    void sync() {
+      if (ref.read(farlinkControllerProvider).canActOnAccount(snapshot)) {
+        ref.read(farlinkControllerProvider.notifier).accountSync();
+      }
+    }
+
+    Future<void> inspectCertificate() async {
+      final endpoint = snapshot.accountServer;
+      final trusted = await showServerCertificateDialog(
+        context,
+        host: endpoint.host,
+        port: endpoint.port,
+      );
+      if (context.mounted && trusted) sync();
+    }
+
+    Future<void> logout() async {
+      final confirmed = await confirmAccountAction(
+        context,
+        title: '退出登录',
+        message: account.username.trim().isEmpty
+            ? '确定在本机退出当前账号吗？'
+            : '确定在本机退出账号「${account.username}」吗？',
+        confirmLabel: '确认退出',
+      );
+      if (context.mounted &&
+          confirmed &&
+          ref.read(farlinkControllerProvider).canActOnAccount(snapshot)) {
+        ref.read(farlinkControllerProvider.notifier).accountLogout();
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (needsTrust ||
+              account.tlsError ||
+              account.error.trim().isNotEmpty ||
+              account.errorCode.trim().isNotEmpty)
+            Semantics(
+              liveRegion: true,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        needsTrust
+                            ? '服务器证书未受信任，无法同步设备。'
+                            : '账号操作出现过错误，设备列表可能未更新。',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: needsTrust ? tokens.warning : tokens.danger,
+                        ),
+                      ),
+                    ),
+                    if (needsTrust)
+                      ShadButton.ghost(
+                        size: ShadButtonSize.sm,
+                        enabled: enabled,
+                        onPressed: inspectCertificate,
+                        child: const Text('查看证书'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          Row(
+            spacing: 10,
+            children: [
+              Expanded(
+                child: ShadButton.outline(
+                  enabled: enabled && !needsTrust,
+                  onPressed: sync,
+                  leading: const Icon(LucideIcons.refreshCw, size: 16),
+                  child: Text(account.busy ? '同步中…' : '立即同步'),
+                ),
+              ),
+              Expanded(
+                child: ShadButton.outline(
+                  enabled: enabled,
+                  onPressed: logout,
+                  leading: Icon(
+                    LucideIcons.logOut,
+                    size: 16,
+                    color: tokens.danger,
+                  ),
+                  child: Text('退出登录', style: TextStyle(color: tokens.danger)),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1599,6 +1734,7 @@ class _MobileDeviceCard extends StatelessWidget {
                                 size: 16,
                                 active: online,
                               ),
+                              ControlledBadge(device, mobile: true),
                               const SizedBox(width: 6),
                               Expanded(
                                 child: Text(
@@ -1774,6 +1910,7 @@ class _MobileDeviceDetailView extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                DeviceControlPanel(key: ValueKey(device.id), device: device, mobile: true),
                 DecoratedBox(
                   decoration: BoxDecoration(
                     color: surface,

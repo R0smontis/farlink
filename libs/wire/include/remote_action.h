@@ -424,6 +424,8 @@ struct SessionVirtualDisplayCommand {
 
 enum class MicrophoneReply : uint8_t {
   off, ready, playing, disabled, no_output, busy, not_allowed,
+  // Encoded as legacy no_output with an optional reason.
+  cable_input_silent, cable_output_silent, cable_app_silent,
 };
 
 struct MicrophoneMessage {

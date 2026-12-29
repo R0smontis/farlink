@@ -10,6 +10,9 @@ import 'mcp/agent_session.dart';
 
 class FarlinkNativeBridge {
   static const _channel = MethodChannel('cn.farlink.app/native');
+
+  static Future<bool> disconnectDeviceControls(Map<String, dynamic> request) async =>
+      await _channel.invokeMethod<bool>('disconnectDeviceControls', request) == true;
   static final aboutView = ValueNotifier<int?>(null);
   static Future<bool> openAboutWindow(String version) async {
     final engine = PlatformDispatcher.instance.engineId;
@@ -256,6 +259,9 @@ class FarlinkNativeBridge {
   static Future<Map<String, dynamic>> startMobile() async =>
       await _channel.invokeMapMethod<String, dynamic>('mobileStart') ??
       const {};
+
+  static Future<bool> resumeMobileSignal() async =>
+      await _channel.invokeMethod<bool>('mobileResumeSignal') == true;
 
   static Future<bool> configureMobile(
     String host,
@@ -537,7 +543,7 @@ class FarlinkNativeBridge {
       !Platform.isMacOS ||
       await _channel.invokeMethod<bool>('requestMicrophonePermission') == true;
 
-  static Future<int> macHdrStatus(int texture, int viewId) =>
+  static Future<int> macSurfaceStatus(int texture, int viewId) =>
       _hdrViewport({'texture': texture, 'viewId': viewId});
 
   static Future<int> hdrViewport(

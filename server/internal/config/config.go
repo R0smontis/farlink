@@ -22,6 +22,7 @@ type Config struct {
 	StunHost          string   `json:"stun_host"`
 	StunPort          int      `json:"stun_port"`
 	ExtraStunURLs     []string `json:"extra_stun_urls,omitempty"`
+	IPv6StunURLs      []string `json:"ipv6_stun_urls,omitempty"`
 	TurnHost          string   `json:"turn_host"`
 	TurnPort          int      `json:"turn_port"`
 	TurnSecret        string   `json:"turn_secret"`

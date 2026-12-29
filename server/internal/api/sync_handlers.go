@@ -53,11 +53,45 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		// The authenticated roster remains usable if a LAN snapshot is unavailable.
 		_ = s.store.EnrichWakeMACs(user.ID, devices)
 	}
+	policy, err := s.store.ControlPolicy(user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query control policy")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"control_policy":      policy,
 		"devices":             devices,
 		"router_online":       online > 0,
 		"online_router_count": online,
 	})
+}
+
+func (s *Server) handleControlPolicy(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Allow    *bool  `json:"allow_multi_control"`
+		Revision *int64 `json:"revision"`
+	}
+	if decodeJSON(r, &req) != nil || req.Allow == nil || req.Revision == nil || *req.Revision < 0 || *req.Revision >= 1<<53 {
+		writeError(w, http.StatusBadRequest, "invalid_policy", "Expected control policy and revision")
+		return
+	}
+	policy, saved, err := s.store.SetControlPolicy(user.ID, *req.Allow, *req.Revision)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to save control policy")
+		return
+	}
+	if !saved {
+		writeError(w, http.StatusConflict, "stale_control_policy", "Reload the account settings before changing them")
+		return
+	}
+	// Only the authenticated devices API supplies the setting. A notification
+	// invalidates a cache and cannot itself enable concurrent control.
+	s.hub.NotifyAccountEvent(user.ID, map[string]any{"type": "account_control_policy_changed"}, "", "")
+	writeJSON(w, http.StatusOK, policy)
 }
 
 func (s *Server) handleTrustMesh(w http.ResponseWriter, r *http.Request) {

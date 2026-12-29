@@ -391,10 +391,20 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
     case ControlType::microphone_request:
     case ControlType::microphone_status:
       object["microphone"] = {{"id", action.microphone.id}};
-      if (action.type == ControlType::microphone_request)
+      if (action.type == ControlType::microphone_request) {
         object["microphone"]["enable"] = action.microphone.enable;
-      else
-        object["microphone"]["reply"] = action.microphone.reply;
+      } else {
+        auto& voice = object["microphone"];
+        const auto reply = action.microphone.reply;
+        voice["reply"] = reply;
+        if (reply == MicrophoneReply::cable_input_silent ||
+            reply == MicrophoneReply::cable_output_silent ||
+            reply == MicrophoneReply::cable_app_silent) {
+          voice["reply"] = MicrophoneReply::no_output;
+          voice["silent"] = reply == MicrophoneReply::cable_input_silent ? "input" :
+                            reply == MicrophoneReply::cable_output_silent ? "output" : "app";
+        }
+      }
       break;
     case ControlType::super_screen_disconnect:
     case ControlType::super_screen_disconnect_status: {
@@ -686,6 +696,12 @@ bool RemoteAction::FromJson(const std::string& json_string,
           if (!ReadInteger(value, "reply", 0, static_cast<int>(MicrophoneReply::not_allowed), reply))
             return false;
           output.microphone.reply = static_cast<MicrophoneReply>(reply);
+          if (output.microphone.reply == MicrophoneReply::no_output && value.contains("silent")) {
+            const auto& reason = value.at("silent");
+            if (reason == "input") output.microphone.reply = MicrophoneReply::cable_input_silent;
+            if (reason == "output") output.microphone.reply = MicrophoneReply::cable_output_silent;
+            if (reason == "app") output.microphone.reply = MicrophoneReply::cable_app_silent;
+          }
         }
         break;
       }

@@ -49,6 +49,48 @@ private struct FarlinkPullStats {
   }
 }
 
+// A drawable can complete GPU work without ever being displayed. Only count
+// unique, positive Core Animation presentation times. The on-screen callbacks
+// can arrive out of order or after a surface was replaced. Each surface owns
+// its own counter so old callbacks cannot inflate a new session's rate.
+final class FarlinkSurfaceStats {
+  private let lock = NSLock()
+  private var first: TimeInterval?
+  private var times = Set<TimeInterval>()
+
+  func record(_ time: TimeInterval) {
+    guard time.isFinite, time > 0 else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    first = min(first ?? time, time)
+    // Remain bounded if the app stops polling while a session is hidden.
+    if times.count >= 512 {
+      times = times.filter { $0 > time - 1.2 }
+      if times.count >= 512 { times.removeAll(keepingCapacity: true) }
+    }
+    times.insert(time)
+  }
+
+  func sample(at now: TimeInterval) -> Int? {
+    lock.lock()
+    defer { lock.unlock() }
+    // Count a full second of actual display timestamps. A short reporting
+    // offset lets late notifications land without delaying any picture.
+    let end = now - 0.050
+    let start = end - 1
+    guard let first, first <= start else { return nil }
+    times = times.filter { $0 > start }
+    let count = times.lazy.filter { $0 <= end }.count
+    guard count > 0 else { return nil }
+    if traceTexturePulls {
+      DispatchQueue.global(qos: .utility).async {
+        NSLog("Farlink presented fps=%d", count)
+      }
+    }
+    return count
+  }
+}
+
 // Optional performance diagnostics. Independent of the network panel's
 // sampling window. Never log session identifiers or picture contents.
 private let traceTexturePulls = ProcessInfo.processInfo.environment["FARLINK_TRACE_PULLS"] == "1"
@@ -75,6 +117,7 @@ struct FarlinkFramePacer<Frame> {
   private var retried = false
 
   var hasPending: Bool { unread != 0 || redraw }
+  var hasFreshPicture: Bool { unread != 0 && !redraw }
 
   // Leave a little room for two uneven 120 Hz decodes crossing vsync.
   // Never keep an older picture through two refresh intervals.

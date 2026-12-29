@@ -11,6 +11,7 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/macos_dialog_button.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/home_spinner.dart';
 
 /// UU-Remote-style installed application picker for Quick Launch:
 /// - Displays discovered apps from the remote host (Start Menu + Desktop on
@@ -49,7 +50,7 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
 
   List<RemoteInstalledApp> _apps = const [];
   StreamSubscription<List<RemoteInstalledApp>>? _loader;
-  bool _loading = true;
+  bool _loading = false;
   bool _manualMode = false;
   String _query = '';
   String _loadError = '';
@@ -76,8 +77,8 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
   }
 
   Future<void> _loadApps() async {
-    await _loader?.cancel();
-    if (!mounted) return;
+    if (_loading) return;
+    // Refresh can still be cancelling the previous icon stream.
     setState(() {
       _apps = const [];
       _selectedIndices.clear();
@@ -85,22 +86,36 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
       _loading = true;
       _loadError = '';
     });
-    _loader = widget.loadApps().listen(
-      (apps) {
-        if (!mounted) return;
-        setState(() {
-          _apps = apps;
-          _loading = false;
-        });
-      },
-      onDone: () {
-        if (!mounted || !_loading) return;
-        setState(() {
-          _loading = false;
-          _loadError = '未获取到被控端的应用列表，请确认设备在线后点击「刷新」，或点击右上角「手动添加」。';
-        });
-      },
-    );
+    final previous = _loader;
+    _loader = null;
+    try {
+      await previous?.cancel();
+      if (!mounted) return;
+      _loader = widget.loadApps().listen(
+        (apps) {
+          if (!mounted) return;
+          setState(() {
+            _apps = apps;
+            _loading = false;
+          });
+        },
+        onDone: _finishEmptyScan,
+        onError: (Object _) => _finishEmptyScan(),
+        cancelOnError: true,
+      );
+    } catch (_) {
+      // Cancellation or creating the new stream can fail before onError.
+      _finishEmptyScan();
+    }
+  }
+
+  void _finishEmptyScan() {
+    // Once names have arrived, a failed icon pass must keep the list usable.
+    if (!mounted || !_loading) return;
+    setState(() {
+      _loading = false;
+      _loadError = '未获取到被控端的应用列表，请确认设备在线后点击「刷新」，或点击右上角「手动添加」。';
+    });
   }
 
   Uint8List? _iconBytes(RemoteInstalledApp app) {
@@ -434,17 +449,20 @@ class _QuickLaunchPickerDialogState extends State<QuickLaunchPickerDialog> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          HomeIcon(
-                            HomeGlyph.loading,
+                          HomeSpinner(
                             size: 26,
                             color: tokens.brandBlue,
+                            semanticLabel: null,
                           ),
                           const SizedBox(height: 10),
-                          Text(
-                            '正在扫描被控端已安装应用与图标…',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: tokens.textSecondary,
+                          Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              '正在扫描被控端已安装应用与图标…',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: tokens.textSecondary,
+                              ),
                             ),
                           ),
                         ],

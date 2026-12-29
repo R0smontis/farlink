@@ -57,7 +57,9 @@ class FavoritesPage extends ConsumerWidget {
         : GestureDetector(
             onTap: onAddFavorite,
             child: MouseRegion(
-              cursor: SystemMouseCursors.click,
+              cursor: WindowsHome.enabled
+                  ? SystemMouseCursors.basic
+                  : SystemMouseCursors.click,
               child: Container(
                 height: 34,
                 padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -79,7 +81,9 @@ class FavoritesPage extends ConsumerWidget {
           );
 
     Widget centeredEmptyState({required Widget child}) => Center(
-      child: macOS ? SingleChildScrollView(child: child) : child,
+      child: macOS || WindowsHome.enabled
+          ? SingleChildScrollView(child: child)
+          : child,
     );
 
     return _pagePadding(

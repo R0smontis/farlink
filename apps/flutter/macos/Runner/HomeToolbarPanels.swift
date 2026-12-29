@@ -15,6 +15,7 @@ struct HomeToolbarState: Equatable {
   let username: String
   let busy: Bool
   let accountError: Bool
+  let accountTls: Bool
   let deviceCount: Int
   let canCheck: Bool
   let mobiles: [Device]
@@ -26,6 +27,7 @@ struct HomeToolbarState: Equatable {
     username = fields["username"] as? String ?? ""
     busy = fields["busy"] as? Bool == true
     accountError = fields["accountError"] as? Bool == true
+    accountTls = fields["accountTls"] as? Bool == true
     deviceCount = fields["count"] as? Int ?? 0
     canCheck = fields["canCheck"] as? Bool == true
     mobiles = (fields["mobiles"] as? [[String: Any]] ?? []).compactMap { entry in
@@ -84,9 +86,9 @@ struct HomeToolbarPanel: View {
         }
         Spacer(minLength: 0)
         Button {
-          action(state.signedIn ? "sync" : "account", nil)
+          action(state.signedIn ? (state.accountTls ? "certificate" : "sync") : "account", nil)
         } label: {
-          Text(state.signedIn ? (state.busy ? "同步中" : "立即同步") : "登录")
+          Text(state.signedIn ? (state.accountTls ? "查看证书" : state.busy ? "同步中" : "立即同步") : "登录")
             .frame(minWidth: 46)
         }
         .disabled(state.busy)
@@ -113,10 +115,10 @@ struct HomeToolbarPanel: View {
       }
       .padding(.horizontal, 8)
       HStack(spacing: 0) {
-        Button(state.signedIn ? "账号管理" : "服务器设置") {
-          action(state.signedIn ? "account" : "network", nil)
-        }.frame(maxWidth: .infinity)
-        Divider().frame(height: 10)
+        if !state.signedIn || state.accountError {
+          Button("服务器设置") { action("network", nil) }.frame(maxWidth: .infinity)
+          Divider().frame(height: 10)
+        }
         Button("全部设备") { action("devices", nil) }.frame(maxWidth: .infinity)
       }
       .buttonStyle(.link)
@@ -146,6 +148,7 @@ struct HomeToolbarPanel: View {
 
   private var syncDescription: String {
     if !state.signedIn { return "同步设备与快速启动" }
+    if state.accountTls { return "请核对服务器证书" }
     if state.accountError { return "同步失败，请重试" }
     return "已绑定 \(state.deviceCount) 台设备"
   }
@@ -167,7 +170,10 @@ struct HomeToolbarPanel: View {
         Spacer()
         if state.signedIn {
           if state.busy {
-            ProgressView().controlSize(.small)
+            if !state.mobiles.isEmpty {
+              Text("刷新中").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            DisplaySpinner()
           } else {
             Button { action("sync", nil) } label: { Image("HomeRefresh") }
               .buttonStyle(.plain).help("刷新设备").accessibilityLabel("刷新设备")
@@ -178,7 +184,7 @@ struct HomeToolbarPanel: View {
       }
       .padding(.horizontal, 14).frame(height: 32)
       if state.mobiles.isEmpty {
-        Text(state.signedIn ? "暂无已绑定的移动设备" : "登录后查看同账号的手机和平板")
+        Text(emptyDisplayDescription)
           .font(.system(size: 12)).foregroundStyle(.secondary)
           .frame(maxWidth: .infinity).frame(height: 52)
       } else {
@@ -211,10 +217,16 @@ struct HomeToolbarPanel: View {
     .frame(width: 282)
   }
 
+  private var emptyDisplayDescription: String {
+    if !state.signedIn { return "登录后查看同账号的手机和平板" }
+    return state.busy ? "正在查找可连接设备…" : "暂无已绑定的移动设备"
+  }
+
   @ViewBuilder
   private func deviceList(_ devices: [HomeToolbarState.Device]) -> some View {
     if !devices.isEmpty {
       let rows = ForEach(devices) { device in
+        let hint = device.active ? "断开无线副屏连接" : device.online ? "开启无线副屏" : "查看设备详情"
         Button {
           if !device.pending {
             action(device.active ? "displayStop" : device.online ? "displayStart" : "device", device.id)
@@ -228,8 +240,8 @@ struct HomeToolbarPanel: View {
             Text(device.name).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             if device.pending {
-              ProgressView().controlSize(.small)
-              Text("连接中").font(.system(size: 11)).foregroundStyle(.secondary)
+              DisplaySpinner()
+              Text("连接中").font(.system(size: 11)).fixedSize()
             } else if device.active {
               Text("断开").font(.system(size: 12)).foregroundStyle(Color.accentColor)
             } else if device.online {
@@ -240,8 +252,8 @@ struct HomeToolbarPanel: View {
         }
         .buttonStyle(.plain)
         .disabled(device.pending)
-        .help(device.active ? "断开无线副屏连接" : device.online ? "开启无线副屏" : "查看设备详情")
-        .accessibilityHint(device.active ? "断开无线副屏连接" : device.online ? "开启无线副屏" : "查看设备详情")
+        .help(device.pending ? "正在连接无线副屏" : hint)
+        .accessibilityHint(device.pending ? "" : hint)
       }
       if devices.count > 4 {
         ScrollView { LazyVStack(spacing: 0) { rows } }.frame(height: 128)
@@ -258,6 +270,25 @@ struct HomeToolbarPanel: View {
       Link("在 GitHub 上反馈问题", destination: URL(string: "https://github.com/R0smontis/farlink/issues")!)
     }
     .padding(16)
+  }
+}
+
+/// Derive the angle from the clock so popover updates and disabled device
+/// buttons don't need to start or restart an implicit animation.
+private struct DisplaySpinner: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tick in
+      let elapsed = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9)
+      Circle()
+        .trim(from: 0, to: 0.75)
+        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        .padding(1)
+        .rotationEffect(.degrees(reduceMotion ? 0 : elapsed / 0.9 * 360))
+    }
+    .frame(width: 16, height: 16)
+    .accessibilityHidden(true) // The accompanying text conveys the status.
   }
 }
 

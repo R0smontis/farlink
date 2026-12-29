@@ -682,6 +682,8 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                               ? '${s.fps} fps' : '—'),
                           if (s.rasterFps case final fps?)
                             metricRow('渲染取帧', '$fps fps'),
+                          if (s.pullStats?.presentedFps case final fps?)
+                            metricRow('系统呈现', '$fps fps'),
                           if (s.pullStats?.waitMs case final wait?)
                             metricRow('平均等待取帧', '${wait.toStringAsFixed(1)} ms'),
                           if (s.pullStats?.maxGapMs case final gap?)

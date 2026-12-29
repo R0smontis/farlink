@@ -171,16 +171,28 @@ class _Viewer {
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
 
+  testWidgets('layout hover cannot warp the Windows cursor', variant: mac, (tester) async {
+    final view = _Viewer(tester);
+    await view.mount(RemoteCursorState.initial);
+    view.ctrl.absolute.clear();
+    await tester.sendEventToBinding(view.mouse.hover(const Offset(535, 324)).copyWith(synthesized: true));
+    await tester.pump();
+    expect(view.ctrl.absolute, isEmpty);
+    await view.move(const Offset(538, 330));
+    expect(view.ctrl.absolute, [0]);
+  });
+
   testWidgets('Mac reports unique pulls and ignores a stale texture response',
       variant: mac, (tester) async {
     final view = _Viewer(tester);
-    const report = {'fps': 113, 'skipped': 7, 'waitMs': 5.21, 'maxGapMs': 18.36};
+    const report = {'fps': 113, 'presentedFps': 111, 'skipped': 7, 'waitMs': 5.21, 'maxGapMs': 18.36};
     await view.mount(RemoteCursorState.initial);
     view.videoStats = () async => report;
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     final text = view.ctrl.sessionNetworkSummary();
     expect(text, contains('渲染取帧 113 fps'));
+    expect(text, contains('系统呈现 111 fps'));
     expect(text, contains('平均等待取帧 5.2 ms'));
     expect(text, contains('最长取帧间隔 18.4 ms'));
     expect(text, contains('取帧前跳过 7 帧'));

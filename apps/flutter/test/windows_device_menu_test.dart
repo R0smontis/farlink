@@ -129,7 +129,8 @@ void main() {
     final menu = tester.getRect(_menu);
     expect(menu.width, 200);
     expect(menu.center.dx, more.dx);
-    expect(menu.top, more.dy + 13 + 4);
+    expect(tester.getSize(_icon(HomeGlyph.titleMore)), const Size.square(32));
+    expect(menu.top, more.dy + 16 + 4);
     expect(
       (tester.widget<fluent.FlyoutContent>(_menu).shape
               as RoundedRectangleBorder)

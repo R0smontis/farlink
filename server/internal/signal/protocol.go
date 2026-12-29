@@ -103,6 +103,10 @@ func (h *Hub) dispatch(c *Client, typeName string, msg map[string]any) {
 		h.handlePresenceSubscribe(c, msg)
 	case "presence_unsubscribe":
 		h.handlePresenceUnsubscribe(c, msg)
+	case "control_activity":
+		h.handleControlActivity(c, msg)
+	case "control_disconnect":
+		h.handleControlDisconnect(c, msg)
 	case "display_invite":
 		h.handleDisplayInvite(c, msg)
 	case "join_transmission":
@@ -152,7 +156,7 @@ func splitIDPassword(raw string) (id, password string, hasAt bool) {
 }
 
 func serverCapabilities() []string {
-	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "display_invite_v1"}
+	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "display_invite_v1", "control_activity_v1"}
 }
 
 func (h *Hub) handleLogin(c *Client, msg map[string]any) {
@@ -429,7 +433,7 @@ func (h *Hub) handleDeviceKeyLogin(c *Client, rawUserID string, dk map[string]an
 				return
 			}
 		}
-		h.registerClient(c, assignedID, pubKey, iceVer, resumeVer)
+		h.registerIdentity(c, assignedID, pubKey, iceVer, resumeVer, true)
 		resp := map[string]any{
 			"type":               "login",
 			"status":             "success",
@@ -483,7 +487,7 @@ func (h *Hub) handleDeviceKeyLogin(c *Client, rawUserID string, dk map[string]an
 		_ = h.store.TouchDevice(id, now)
 	}
 
-	h.registerClient(c, id, pubKey, iceVer, resumeVer)
+	h.registerIdentity(c, id, pubKey, iceVer, resumeVer, true)
 	resp := map[string]any{
 		"type":               "login",
 		"status":             "success",
@@ -648,7 +652,7 @@ func (h *Hub) attachSessionICE(msg map[string]any, id string, version int, direc
 			cfg.TurnSecret = ""
 		}
 	}
-	ice, legacy := auth.BuildIceConfig(cfg, id, now)
+	ice, legacy := auth.BuildIceConfig(cfg, id, now, h.stun6.urls(now)...)
 	if version == 1 {
 		msg["ice"] = ice
 	} else if legacy != nil {

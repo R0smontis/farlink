@@ -51,6 +51,7 @@
 #include "platform/video_renderer.h"
 #ifdef _WIN32
 #include "platform/windows/service/input_service_security.h"
+#include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/service_host.h"
 #include "platform/windows/service/shared_identity.h"
 #include "platform/windows/service/unattended_config.h"
@@ -58,6 +59,8 @@
 #include "privacy_report_snapshot.h"
 #ifdef __APPLE__
 #include "platform/macos/virtual_display/mac_headless_display_options.h"
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
 #include "display_invite.h"
 #endif
 #include "rd_log.h"
@@ -238,8 +241,11 @@ const char* ConnectionPhase(const gui_detail::RemoteSession& session,
     switch (direct->phase) {
       case lan::Session::AwaitAuth:
       case lan::Session::AwaitTrustProof:
-      case lan::Session::Authenticating:
-      case lan::Session::AwaitAuthResult: return "authenticating";
+      case lan::Session::Authenticating: return "authenticating";
+      case lan::Session::AwaitAuthResult:
+        return direct->auth_started ? "authenticating" : "lan_connecting";
+      case lan::Session::Preparing: return "preparing_media";
+      case lan::Session::AwaitAnswer: return "requesting";
       case lan::Session::Negotiating: return "ice_checking";
       default: return "lan_connecting";
     }
@@ -247,6 +253,7 @@ const char* ConnectionPhase(const gui_detail::RemoteSession& session,
   using Phase = gui_detail::RemoteSession::NegotiationPhase;
   switch (session.negotiation_phase_.load()) {
     case Phase::authenticating: return "authenticating";
+    case Phase::logged_in: return session.join_submitted_ ? "requesting" : "signaling";
     case Phase::ice_checking: return relay ? "turn_connecting" : "ice_checking";
     case Phase::failed: return "failed";
     default: return "signaling";
@@ -670,6 +677,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (HandleAccountEvents()) {
       BumpVersion();
     }
+    TickControlActivity();
     const std::string host_credentials_digest =
         settings_.ActiveIdentity() + "|" +
         (LanAvailable() ? lan_->access_password() : std::string{}) + "|" +
@@ -686,6 +694,9 @@ class FarlinkCoreEngine : public GuiRuntime {
       BumpVersion();
     }
     PollSessionMicrophone();
+#ifdef _WIN32
+    if (microphone_cable_dirty_.exchange(false)) BumpVersion();
+#endif
     SyncGamepads();
     if (devices_.IsHostScreenLocked() || !IncomingAssistanceAllowed() || remote_input_.InputPaused())
       gamepad_host_.Release();
@@ -749,15 +760,6 @@ class FarlinkCoreEngine : public GuiRuntime {
       signal_rebuild_pending_ = false;
       CreateConnectionPeer();
     }
-#ifdef __APPLE__
-    const bool prev_sr = mac_screen_recording_permission_granted_;
-    const bool prev_ax = mac_accessibility_permission_granted_;
-    RefreshMacPermissionStatus(false);
-    if (prev_sr != mac_screen_recording_permission_granted_ ||
-        prev_ax != mac_accessibility_permission_granted_) {
-      BumpVersion();
-    }
-#endif
     if (!app_lock_.locked()) {
       AttachVideoBridgesToSessions();
       ConfirmDisplaySources();
@@ -1428,6 +1430,11 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (LocalClientLocked() && op != "disconnect_incoming" &&
         !(op == "incoming_confirmation_ui" && command.value("enabled", Json{}) == false))
       return reply(false, "app_locked");
+    if (op == "disconnect_device_controls") {
+      if (!started_ || stopping_ || command.value("to", Json{}) != remote_id ||
+          !RequestControlDisconnect(command)) return reply(false, "control_changed");
+      return reply(true);
+    }
     if (op == "check_agent_access" || op == "session_text" || op == "agent_automation" ||
         op == "agent_result" || op == "agent_files") {
       if (!started_ || stopping_ || unattended_host_ || remote_id.empty() ||
@@ -2776,13 +2783,40 @@ class FarlinkCoreEngine : public GuiRuntime {
     return 0;
   }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
+  // Resolve before taking the account lock. A restored display (request 0)
+  // cannot complete a new invitation from the same mobile device.
+  std::map<std::string, std::string> ActiveDisplayOwners() {
+    std::map<std::string, std::string> owners;
+    for (const auto& lease : session_virtual_leases_) {
+      if (lease.releasing || lease.detached || lease.pending || lease.key.empty() ||
+          !lease.owner.command.request_id || !SessionVirtualControllerActive(lease.owner)) continue;
+      if (const auto verified = VerifiedController(lease.owner.remote_id))
+        owners.emplace(lease.owner.remote_id, verified->public_key);
+    }
+    return owners;
+  }
+
   int InviteDisplay(const std::string& target) {
     using namespace mobile_controller;
-    if (!started_ || !peer_ || !signal_connected_ || !display_invite::ValidId(target) ||
+    // Only the interactive owner of the signaling identity can invite. On
+    // Windows AttachSharedGui claims it from the unattended service.
+    if (!started_ || stopping_ || unattended_host_ || managed_host_frontend_ ||
+        !peer_ || !signal_connected_ || !display_invite::ValidId(target) ||
         target == client_id_ || !display_invite::ValidId(client_id_)) return -1;
     if (!IncomingAssistanceAllowed() || !AllowAccountTrust()) return -4;
+#ifdef __APPLE__
     if (!mac_screen_recording_permission_granted_) return -5;
+#else
+    if (!devices_.SessionVirtualSupported() || devices_.SuperScreenOwnsTopology() ||
+        !IsCurrentSessionUserDesktopActive() ||
+        privacy_.Requested() || privacy_.Engaged() || config_center_->IsEnablePrivacyScreen()) return -8;
+    // Windows appends its reserved streams after the original outputs.
+    // The mobile display command only addresses slots 0 through 7.
+    constexpr size_t kMobileDisplaySlots = 8;
+    const auto first_slot = devices_.HostVideoStreamCount() - devices_.SessionVirtualLimit();
+    if (first_slot + session_virtual_leases_.size() >= kMobileDisplaySlots) return -6;
+#endif
     if (devices_.SessionVirtualSupported() &&
         session_virtual_leases_.size() >= devices_.SessionVirtualLimit()) return -6;
     const auto now = std::chrono::steady_clock::now();
@@ -2790,6 +2824,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     std::string nonce;
     try {
       const auto presence = device_presence_cache_.GetOnline(target);
+      const auto owners = ActiveDisplayOwners();
       std::lock_guard lock(account_state_mutex_);
       if (!account_session_ || !account_session_->IsSignedIn() ||
           account_session_->bound_device_id != client_id_ || !AllowAccountTrust() ||
@@ -2800,6 +2835,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       });
       if (it == devices.end() || !presence.value_or(it->online)) return -1;
       if (!it->auto_trust_enabled || !trusted_devices_->Contains(it->public_key, true)) return -4;
+      if (std::any_of(owners.begin(), owners.end(),
+                      [&](const auto& entry) { return entry.second == it->public_key; })) return -7;
       if (const auto old = display_invitations_.find(target); old != display_invitations_.end() &&
           old->second.generation == account_session_generation_ && now < old->second.deadline) return -7;
       nonce = TrustedDevices::Nonce();
@@ -2807,7 +2844,8 @@ class FarlinkCoreEngine : public GuiRuntime {
                 {"from_key", trusted_devices_->PublicKey()}, {"to_key", it->public_key},
                 {"time", DisplayInviteNow()}, {"nonce", nonce}};
       invite["signature"] = trusted_devices_->Sign(DisplayInviteTranscript(invite));
-      display_invitations_[target] = {nonce, account_session_generation_, now + std::chrono::seconds(45), {}};
+      display_invitations_[target] = {nonce, it->public_key, account_session_generation_,
+                                      now + std::chrono::seconds(45), {}};
     } catch (...) { return -1; }
     if (GetServerCapabilities().display_invite_v1) {
       const auto raw = invite.dump();
@@ -2834,13 +2872,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   // A successful signal write is not a connected screen. Match the actual
   // bound display lease to the admitted, verified mobile device instead.
   void AppendDisplayState(nlohmann::json& root) {
-    std::map<std::string, TrustedDevices::Device> owners;
-    for (const auto& lease : session_virtual_leases_) {
-      if (lease.releasing || lease.detached || lease.pending || lease.key.empty() ||
-          !SessionVirtualControllerActive(lease.owner)) continue;
-      if (const auto verified = VerifiedController(lease.owner.remote_id))
-        owners.emplace(lease.owner.remote_id, *verified);
-    }
+    const auto owners = ActiveDisplayOwners();
     std::lock_guard lock(account_state_mutex_);
     if (!account_session_ || !account_session_->IsSignedIn()) {
       display_invitations_.clear();
@@ -2848,21 +2880,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     const auto& devices = account_session_->devices;
     const auto now = std::chrono::steady_clock::now();
-    for (auto& row : root["incoming_sessions"]) {
-      const auto owner = owners.find(row.at("remote_id").get_ref<const std::string&>());
-      if (owner == owners.end()) continue;
-      for (const auto& d : devices) {
-        if (d.public_key != owner->second.public_key || d.public_key.empty() ||
-            (d.platform != "android" && d.platform != "ios")) continue;
-        row["display_device_id"] = d.device_id;
-        const auto pending = display_invitations_.find(d.device_id);
-        if (pending != display_invitations_.end() && pending->second.generation == account_session_generation_) {
-          device_action_results_.push_back({{"op", "wireless_display"}, {"device_id", d.device_id}, {"ok", true}});
-          display_invitations_.erase(pending);
-        }
-        break;
-      }
-    }
     std::erase_if(display_invitations_, [&](const auto& item) {
       const auto& request = item.second;
       if (request.generation != account_session_generation_) return true;
@@ -2871,6 +2888,21 @@ class FarlinkCoreEngine : public GuiRuntime {
           {"error", now >= request.deadline ? "timeout" : request.status}});
       return true;
     });
+    for (auto& row : root["incoming_sessions"]) {
+      const auto owner = owners.find(row.at("remote_id").get_ref<const std::string&>());
+      if (owner == owners.end()) continue;
+      for (const auto& d : devices) {
+        if (d.public_key != owner->second || d.public_key.empty() ||
+            (d.platform != "android" && d.platform != "ios")) continue;
+        row["display_device_id"] = d.device_id;
+        const auto pending = display_invitations_.find(d.device_id);
+        if (pending != display_invitations_.end() && pending->second.target_key == d.public_key) {
+          device_action_results_.push_back({{"op", "wireless_display"}, {"device_id", d.device_id}, {"ok", true}});
+          display_invitations_.erase(pending);
+        }
+        break;
+      }
+    }
     for (auto& d : root["account"]["devices"]) {
       if (display_invitations_.contains(d.at("device_id").get_ref<const std::string&>()))
         d["display_invite_pending"] = true;
@@ -2883,10 +2915,24 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!config_center_) return -1;
     auto j = nlohmann::json::parse(patch_str, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return -2;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     if (const auto field = j.find("wireless_display"); field != j.end()) {
       if (j.size() != 1 || !field->is_string()) return -2;
       return InviteDisplay(field->get<std::string>());
+    }
+#endif
+    if (const auto policy = j.find("control_policy"); policy != j.end()) {
+      if (j.size() != 1 || !started_ || !CanConfigureSameAccountControl()) return -1;
+      if (!StartControlPolicyUpdate(AccountControlPolicy::Parse(*policy))) return -1;
+      BumpVersion();
+      return 0;
+    }
+#ifdef _WIN32
+    if (const auto unmute = j.find("unmute_cable_input"); unmute != j.end()) {
+      if (!started_ || j.size() != 1 || !unmute->is_boolean() || !unmute->get<bool>() ||
+          !UnmuteCableInputFromSettings()) return -1;
+      BumpVersion();
+      return 0;
     }
 #endif
     if (const auto setting = j.find("allow_microphone_playback"); setting != j.end()) {
@@ -3207,6 +3253,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     local["remote_preview_source"] = config_center_ ? config_center_->GetRemotePreviewSource() : "wallpaper";
     if (started_ && !unattended_host_ && !managed_host_frontend_) {
       local["microphone_playback_allowed"] = microphone_playback_allowed_.load();
+#ifdef _WIN32
+      if (const auto* warning = CableWarning()) local["microphone_cable_warning"] = warning;
+#endif
       if (const auto* reason = !IncomingAssistanceAllowed() ? "assistance_disabled" :
           MicrophonePlaybackUnavailable()) local["microphone_playback_unavailable"] = reason;
       local["host_true_color_444"] = config_center_->IsVideoTrueColor444();
@@ -3324,6 +3373,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto router = AccountRuntime(*this).Snapshot();
     acct["router_online"] = router.router_online;
     acct["online_router_count"] = router.online_router_count;
+    acct["control_policy"] = ControlPolicy().ToJson();
     nlohmann::json acct_devices = nlohmann::json::array();
     const bool signal_up = signal_connected_.load(std::memory_order_relaxed);
     for (const auto& d : AccountSyncedDevices()) {
@@ -3448,7 +3498,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     root["devices"] = std::move(devices_arr);
 
     AppendIncomingSessions(root, false);
-#ifdef __APPLE__
+    AppendControlEvents(root);
+#if defined(__APPLE__) || defined(_WIN32)
     AppendDisplayState(root);
 #endif
     {

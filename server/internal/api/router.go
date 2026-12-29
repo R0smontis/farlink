@@ -86,6 +86,7 @@ func (s *Server) registerRoutes() {
 
 	// Cloud device sync & Auto-Mesh trust
 	s.mux.HandleFunc("GET /api/v1/devices", s.handleListDevices)
+	s.mux.HandleFunc("PUT /api/v1/account/control-policy", s.handleControlPolicy)
 	s.mux.HandleFunc("GET /api/v1/devices/trust-mesh", s.handleTrustMesh)
 	s.mux.HandleFunc("PUT /api/v1/devices/{device_id}", s.handleUpdateDevice)
 	s.mux.HandleFunc("DELETE /api/v1/devices/{device_id}", s.handleDeleteDevice)

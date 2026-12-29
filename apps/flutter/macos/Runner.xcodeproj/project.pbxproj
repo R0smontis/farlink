@@ -30,6 +30,7 @@
 		33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC11122044BFA00003C045 /* MainFlutterWindow.swift */; };
 		F1A2B3C42044BFA00003C046 /* FarlinkNativePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */; };
 		F1A2B3C42044BFA00003C04A /* FarlinkTextureMailbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */; };
+		B7ACE3E528FF4116B7946513 /* FarlinkVideoTexture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7ACE3E528FF4116B7946512 /* FarlinkVideoTexture.swift */; };
 		F1A2B3C42044BFA00003C052 /* SessionControlMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */; };
 		F1A2B3C42044BFA00003B912 /* HomeToolbarPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003B911 /* HomeToolbarPanels.swift */; };
 		F1A2B3C42044BFA00003B922 /* ConnectionHistoryWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1A2B3C42044BFA00003B921 /* ConnectionHistoryWindow.swift */; };
@@ -94,6 +95,7 @@
 		33CC11122044BFA00003C045 /* MainFlutterWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainFlutterWindow.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FarlinkNativePlugin.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FarlinkTextureMailbox.swift; sourceTree = "<group>"; };
+		B7ACE3E528FF4116B7946512 /* FarlinkVideoTexture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FarlinkVideoTexture.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionControlMenu.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003B911 /* HomeToolbarPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeToolbarPanels.swift; sourceTree = "<group>"; };
 		F1A2B3C42044BFA00003B921 /* ConnectionHistoryWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionHistoryWindow.swift; sourceTree = "<group>"; };
@@ -199,6 +201,7 @@
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				F1A2B3C42044BFA00003C045 /* FarlinkNativePlugin.swift */,
 				F1A2B3C42044BFA00003C049 /* FarlinkTextureMailbox.swift */,
+				B7ACE3E528FF4116B7946512 /* FarlinkVideoTexture.swift */,
 				F1A2B3C42044BFA00003C051 /* SessionControlMenu.swift */,
 				F1A2B3C42044BFA00003B911 /* HomeToolbarPanels.swift */,
 				F1A2B3C42044BFA00003B921 /* ConnectionHistoryWindow.swift */,
@@ -394,6 +397,7 @@
 				33CC11132044BFA00003C045 /* MainFlutterWindow.swift in Sources */,
 				F1A2B3C42044BFA00003C046 /* FarlinkNativePlugin.swift in Sources */,
 				F1A2B3C42044BFA00003C04A /* FarlinkTextureMailbox.swift in Sources */,
+				B7ACE3E528FF4116B7946513 /* FarlinkVideoTexture.swift in Sources */,
 				F1A2B3C42044BFA00003C052 /* SessionControlMenu.swift in Sources */,
 				F1A2B3C42044BFA00003B912 /* HomeToolbarPanels.swift in Sources */,
 				F1A2B3C42044BFA00003B922 /* ConnectionHistoryWindow.swift in Sources */,

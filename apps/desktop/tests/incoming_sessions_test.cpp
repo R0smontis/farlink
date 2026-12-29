@@ -82,6 +82,41 @@ int TestIncomingConfirmation() {
 int main() {
   if (TestIncomingConfirmation() != EXIT_SUCCESS) return EXIT_FAILURE;
 
+  {
+    using Sessions = crossdesk::IncomingSessions;
+    Sessions s;
+    s.SetAllowMultiControl(false);
+    for (auto id : {"files", "observer", "lan/owner", "next", "other"}) s.Connected(id, 1);
+    s.SetWatchOnly("observer", true);
+    s.SetMedia("observer", true, false);
+    s.SetMedia("lan/owner", true, true);
+    const auto ticket = s.rows().at("next").ticket;
+    s.SetMedia("next", true, true);
+    s.SetMedia("other", true, false);
+    if (s.WatchOnly("lan/owner") || !s.WatchOnly("next") ||
+        s.SetWatchOnly("next", false) || s.ClipboardGrant("next") ||
+        s.AcceptGamepad("next", ticket, 0, 1) || s.rows().at("observer").pending_control ||
+        !s.rows().at("files").data_only()) return EXIT_FAILURE;
+    s.Remove("lan/owner");
+    s.ReconcileControl(Sessions::Clock::now());
+    if (s.WatchOnly("next") || !s.WatchOnly("other") || !s.ClipboardGrant("next") ||
+        !s.AcceptGamepad("next", ticket, 0, 1)) return EXIT_FAILURE;
+    s.SetAllowMultiControl(true);
+    s.ReconcileControl(Sessions::Clock::now());
+    if (s.WatchOnly("other") || !s.WatchOnly("observer")) return EXIT_FAILURE;
+    s.SetAllowMultiControl(false);
+    s.SetWatchOnly("observer", false);
+    if (!s.WatchOnly("observer") || s.WatchOnly("next") || s.WatchOnly("other"))
+      return EXIT_FAILURE;
+    const auto timed_out = s.ReconcileControl(Sessions::Clock::now() + std::chrono::seconds(16));
+    if (timed_out.size() != 1 || timed_out.front().first != "observer" ||
+        !s.Find("observer", timed_out.front().second)) return EXIT_FAILURE;
+    s.Remove("next");
+    s.Remove("other");
+    if (!s.ReconcileControl(Sessions::Clock::now()).empty() || !s.WatchOnly("observer"))
+      return EXIT_FAILURE;
+  }
+
   crossdesk::IncomingSessions sessions;
   const auto admission = sessions.Connected("a", 12);
   sessions.Connected("b", 27);

@@ -20,6 +20,8 @@ struct HistoryEntry: Codable {
   let name: String
   let incoming: Bool
   let kind: Kind
+  let watchOnly: Bool?
+  var typeLabel: String { watchOnly == true ? "仅观看" : kind.label }
   let start: Int64
   var end: Int64?
 
@@ -33,6 +35,7 @@ struct HistoryEntry: Codable {
     self.name = name
     self.incoming = incoming
     self.kind = kind
+    self.watchOnly = kind == .control && values["watchOnly"] as? Bool == true ? true : nil
     self.start = start
     self.end = end.map { max(start, $0) }
   }
@@ -465,7 +468,7 @@ private struct HistoryLine: View {
   var body: some View {
     HStack(spacing: 12) {
       HStack(spacing: 10) {
-        Image(systemName: row.kind == .files ? "folder" : row.kind == .tool ? "wrench" :
+        Image(systemName: row.watchOnly == true ? "eye" : row.kind == .files ? "folder" : row.kind == .tool ? "wrench" :
                 row.kind == .display ? "display.2" : "desktopcomputer")
           .font(.system(size: 16)).foregroundStyle(accent)
           .frame(width: 32, height: 32)
@@ -485,7 +488,7 @@ private struct HistoryLine: View {
           .foregroundStyle(row.incoming ? Color.secondary : accent)
         Text(row.incoming ? "被控" : "主控")
       }.frame(width: 60, alignment: .leading)
-      Text(row.kind.label).frame(width: 80, alignment: .leading)
+      Text(row.typeLabel).frame(width: 80, alignment: .leading)
       Group {
         if row.end == nil {
           TimelineView(.periodic(from: .now, by: 1)) { tick in Text(row.duration(at: tick.date)) }

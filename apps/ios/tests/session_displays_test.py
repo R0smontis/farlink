@@ -9,6 +9,89 @@ import unittest
 
 @unittest.skipUnless(sys.platform == "darwin", "requires Apple Foundation")
 class SessionDisplaysTest(unittest.TestCase):
+    def test_invited_display_never_follows_a_hotplug(self):
+        plugin = Path(__file__).resolve().parents[2] / "flutter/ios/Runner/FarlinkMobilePlugin.mm"
+        source = plugin.read_text()
+        helpers = source[source.index("static NSNumber *Number("):source.index("static NSString *const Skip")]
+        state = source[source.index("static BOOL IsBoolean("):source.index("@interface FarlinkMobilePlugin ()")]
+        start = source.index("- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveDisplayResolutions:")
+        callback = source[start:source.index("- (void)rtcBridge:", start + 1)]
+        program = "#import <Foundation/Foundation.h>\n#include <cassert>\n" + helpers + state + r'''
+@class CrossDeskRTCBridge;
+@interface Viewer : NSObject {
+ @public
+  CrossDeskRTCBridge *_bridge;
+  NSNumber *_attempt;
+  NSMutableDictionary *_previewDevice;
+  uint64_t _padTicket;
+  FarlinkSessionDisplays *_displays;
+  BOOL _accountTrustOnly, _awaitingDisplay, _watchOnly, _viewOnlyLocked, closed;
+  NSInteger switched;
+}
+@end
+@implementation Viewer
+- (void)stopGamepads {}
+- (void)syncGamepads {}
+- (void)emitSession:(NSDictionary *)event {}
+- (void)selectDisplay:(NSInteger)slot { switched = slot; }
+- (void)endSession:(BOOL)notify { assert(notify); closed = YES; }
+''' + callback + r'''
+@end
+
+static void update(Viewer *v, NSDictionary *payload) {
+  NSData *bytes = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+  [v rtcBridge:nil didReceiveDisplayResolutions:bytes];
+}
+int main() {
+  @autoreleasepool {
+    NSDictionary *panel = @{@"left": @0, @"right": @800, @"top": @0, @"bottom": @600};
+    NSDictionary *screen = @{@"display_id": @1, @"display_key": @"owned", @"is_virtual": @YES,
+                             @"width": @1920, @"height": @1080};
+    NSDictionary *info = @{@"displays": @[panel, panel], @"display_resolutions": @[screen],
+                           @"supports_session_virtual_display": @YES};
+    NSMutableDictionary *reused = [screen mutableCopy], *physical = [screen mutableCopy];
+    reused[@"display_key"] = @"replacement";
+    physical[@"is_virtual"] = @NO;
+    for (NSDictionary *change in @[
+        @{@"host_info": @{@"displays": @[panel]}},
+        @{@"display_resolutions": @[]},
+        @{@"display_resolutions": @[reused]},
+        @{@"host_info": @{@"displays": @[panel, panel], @"display_resolutions": @[physical]}}]) {
+      Viewer *v = [Viewer new];
+      v->_attempt = @1;
+      v->switched = -1;
+      v->_displays = [FarlinkSessionDisplays new];
+      v->_accountTrustOnly = v->_awaitingDisplay = YES;
+      update(v, @{@"host_info": info});
+      assert(!v->closed && v->switched == -1);
+      assert([v->_displays begin:@{@"create": @YES} requestID:1]);
+      assert(([v->_displays acceptStatus:@{@"request_id": @1, @"create": @YES,
+                                            @"accepted": @YES, @"display_key": @"owned"}]));
+      v->_displays.selected = 1;
+      v->_awaitingDisplay = NO;
+      update(v, @{@"host_info": @{@"displays": @[panel, panel, panel], @"display_resolutions": @[screen]}});
+      update(v, @{@"display_resolutions": @[screen]});
+      assert(!v->closed && v->switched == -1);
+      update(v, change);
+      assert(v->closed && v->switched == -1);
+    }
+    Viewer *ordinary = [Viewer new];
+    ordinary->_attempt = @1;
+    ordinary->switched = -1;
+    ordinary->_displays = [FarlinkSessionDisplays new];
+    ordinary->_displays.selected = 1;
+    update(ordinary, @{@"host_info": @{@"displays": @[panel]}});
+    assert(!ordinary->closed && ordinary->switched == 0);
+  }
+}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / "display_hotplug"
+            subprocess.run(["xcrun", "--sdk", "macosx", "clang++", "-std=c++17", "-fobjc-arc",
+                            "-framework", "Foundation", "-x", "objective-c++", "-", "-o", str(exe)],
+                           input=program, text=True, check=True)
+            subprocess.run([exe], check=True)
+
     def test_trusted_target_and_display_lifecycle(self):
         plugin = Path(__file__).resolve().parents[2] / "flutter/ios/Runner/FarlinkMobilePlugin.mm"
         source = plugin.read_text()

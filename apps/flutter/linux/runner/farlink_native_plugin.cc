@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -17,6 +18,7 @@
 
 namespace {
 constexpr char kNativeChannel[] = "cn.farlink.app/native";
+constexpr char kHistoryChannel[] = "cn.farlink.app/connection-history";
 constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
 
 using VideoCallbackSetter =
@@ -242,6 +244,8 @@ gboolean CopyPixels(FlPixelBufferTexture* texture, const uint8_t** buffer,
 
 void farlink_pixel_buffer_texture_class_init(
     FarlinkPixelBufferTextureClass* klass) {
+  // G_DEFINE_TYPE sets this pointer even when there is no parent vfunc to chain.
+  static_cast<void>(farlink_pixel_buffer_texture_parent_class);
   FL_PIXEL_BUFFER_TEXTURE_CLASS(klass)->copy_pixels = CopyPixels;
 }
 void farlink_pixel_buffer_texture_init(FarlinkPixelBufferTexture*) {}
@@ -275,6 +279,20 @@ bool ReadInt64(FlValue* args, const char* key, int64_t* output) {
   return true;
 }
 
+int WindowDimension(FlValue* args, const char* key, int fallback, int minimum,
+                    int available) {
+  FlValue* value = MapValue(args, key);
+  double requested = fallback;
+  if (value && fl_value_get_type(value) == FL_VALUE_TYPE_FLOAT) {
+    requested = fl_value_get_float(value);
+  } else if (value && fl_value_get_type(value) == FL_VALUE_TYPE_INT) {
+    requested = static_cast<double>(fl_value_get_int(value));
+  }
+  const double maximum = std::max<double>(minimum, available * 0.85);
+  return static_cast<int>(std::clamp(std::isfinite(requested) ? requested : fallback,
+                                     static_cast<double>(minimum), maximum));
+}
+
 }  // namespace
 
 struct FarlinkNativePlugin::VideoRegistration {
@@ -296,6 +314,8 @@ FarlinkNativePlugin::FarlinkNativePlugin(FlPluginRegistrar* registrar)
             delete registration;
             if (texture) g_object_unref(texture);
           })) {
+  // The primary FlView owns this plugin. Avoid a cycle back to that view.
+  g_weak_ref_init(&main_view_, registrar ? fl_plugin_registrar_get_view(registrar) : nullptr);
   if (!registrar) return;
   texture_registrar_ = fl_plugin_registrar_get_texture_registrar(registrar);
   if (texture_registrar_) g_object_ref(texture_registrar_);
@@ -309,9 +329,21 @@ FarlinkNativePlugin::FarlinkNativePlugin(FlPluginRegistrar* registrar)
         static_cast<FarlinkNativePlugin*>(user_data)->HandleMethodCall(nullptr,
                                                                          call);
       }, this, nullptr);
+  history_channel_ = fl_method_channel_new(messenger, kHistoryChannel,
+                                           FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      history_channel_, [](FlMethodChannel*, FlMethodCall* call, gpointer user_data) {
+        static_cast<FarlinkNativePlugin*>(user_data)->HandleHistoryCall(call);
+      }, this, nullptr);
 }
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
+  if (history_channel_) {
+    fl_method_channel_set_method_call_handler(history_channel_, nullptr, nullptr, nullptr);
+    CloseHistoryWindow();
+    g_object_unref(history_channel_);
+  }
+  g_weak_ref_clear(&main_view_);
   if (channel_) fl_method_channel_set_method_call_handler(channel_, nullptr,
                                                             nullptr, nullptr);
   while (g_hash_table_size(registrations_) != 0) {
@@ -324,6 +356,113 @@ FarlinkNativePlugin::~FarlinkNativePlugin() {
   if (registrations_) g_hash_table_unref(registrations_);
   if (channel_) g_object_unref(channel_);
   if (texture_registrar_) g_object_unref(texture_registrar_);
+}
+
+// GTK and Flutter platform messages share the main context. Only create a
+// secondary FlView, never a second engine or another set of plugins.
+int64_t FarlinkNativePlugin::OpenHistoryWindow(FlValue* args) {
+  if (history_window_) return history_view_id_;
+  g_autoptr(FlView) main_view = static_cast<FlView*>(g_weak_ref_get(&main_view_));
+  if (!main_view || gtk_widget_in_destruction(GTK_WIDGET(main_view))) return -1;
+  GtkWidget* parent = gtk_widget_get_toplevel(GTK_WIDGET(main_view));
+  if (!GTK_IS_WINDOW(parent) || gtk_widget_in_destruction(parent)) return -1;
+  FlEngine* engine = fl_view_get_engine(main_view);
+  if (!engine) return -1;
+
+  GdkRectangle work{0, 0, 1440, 900};
+  if (GdkWindow* surface = gtk_widget_get_window(parent)) {
+    GdkMonitor* monitor = gdk_display_get_monitor_at_window(
+        gtk_widget_get_display(parent), surface);
+    if (monitor) gdk_monitor_get_workarea(monitor, &work);
+  }
+  const int min_width = std::min(480, work.width);
+  const int min_height = std::min(320, work.height);
+  const int width = WindowDimension(args, "width", 920, min_width, work.width);
+  const int height = WindowDimension(args, "height", 600, min_height, work.height);
+  std::string title;
+  ReadString(args, "title", &title);
+  GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_title(GTK_WINDOW(window), title.empty() ? "连接记录" : title.c_str());
+  gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(parent));
+  gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+  gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER_ON_PARENT);
+  gtk_window_set_default_size(GTK_WINDOW(window), width, height);
+  gtk_widget_set_size_request(window, min_width, min_height);
+  if (GdkPixbuf* icon = gtk_window_get_icon(GTK_WINDOW(parent))) {
+    gtk_window_set_icon(GTK_WINDOW(window), icon);
+  }
+
+  FlView* view = fl_view_new_for_engine(engine);
+  if (view) gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  const int64_t id = view ? fl_view_get_id(view) : -1;
+  if (id < 0 || id == fl_view_get_id(main_view)) {
+    gtk_widget_destroy(window);
+    return -1;
+  }
+  history_window_ = window;
+  history_view_id_ = id;
+  g_signal_connect(window, "destroy", G_CALLBACK(HistoryDestroyed), this);
+  gtk_widget_show(GTK_WIDGET(view));
+  gtk_widget_grab_focus(GTK_WIDGET(view));
+  return id;
+}
+
+void FarlinkNativePlugin::HistoryDestroyed(GtkWidget* widget, gpointer user_data) {
+  auto* self = static_cast<FarlinkNativePlugin*>(user_data);
+  if (widget != self->history_window_) return;
+  const int64_t id = self->history_view_id_;
+  self->history_window_ = nullptr;
+  self->history_view_id_ = -1;
+  // A transient can also be destroyed as the main window is torn down.
+  g_autoptr(FlView) main_view = static_cast<FlView*>(g_weak_ref_get(&self->main_view_));
+  if (!main_view || gtk_widget_in_destruction(GTK_WIDGET(main_view)) ||
+      !fl_view_get_engine(main_view)) return;
+  g_autoptr(FlValue) value = fl_value_new_int(id);
+  fl_method_channel_invoke_method(self->history_channel_, "closed", value,
+                                  nullptr, nullptr, nullptr);
+}
+
+void FarlinkNativePlugin::CloseHistoryWindow() {
+  if (!history_window_) return;
+  GtkWidget* window = history_window_;
+  history_window_ = nullptr;
+  history_view_id_ = -1;
+  // A Dart-initiated close has already revoked this view. Never call back
+  // into a shutting-down engine or leave a pointer to this plugin in GTK.
+  g_signal_handlers_disconnect_by_data(window, this);
+  gtk_widget_hide(window);
+  gtk_widget_destroy(window);
+}
+
+void FarlinkNativePlugin::HandleHistoryCall(FlMethodCall* call) {
+  if (!g_main_context_is_owner(g_main_context_default())) {
+    fl_method_call_respond_error(call, "wrong_thread",
+                                 "History requires the GTK main context", nullptr, nullptr);
+    return;
+  }
+  const char* method = fl_method_call_get_name(call);
+  FlValue* args = fl_method_call_get_args(call);
+  if (g_strcmp0(method, "open") == 0) {
+    const int64_t id = OpenHistoryWindow(args);
+    g_autoptr(FlValue) value = id >= 0 ? fl_value_new_int(id) : fl_value_new_null();
+    // Return the ID before mapping the window. A GTK allocation may wait
+    // for a frame, and Dart needs the ID to attach its view first.
+    if (!fl_method_call_respond_success(call, value, nullptr)) {
+      if (history_view_id_ == id) CloseHistoryWindow();
+      return;
+    }
+    if (history_window_ && history_view_id_ == id) {
+      gtk_window_present(GTK_WINDOW(history_window_));
+    }
+  } else if (g_strcmp0(method, "close") == 0) {
+    int64_t id = -1;
+    if (ReadInt64(args, "viewId", &id) && id == history_view_id_) {
+      CloseHistoryWindow();
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else {
+    fl_method_call_respond_not_implemented(call, nullptr);
+  }
 }
 
 int64_t FarlinkNativePlugin::RegisterVideoTexture(const char* remote_id,

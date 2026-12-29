@@ -436,8 +436,10 @@ struct RemoteSession {
   std::deque<uint64_t> remote_cursor_image_order_;
   // Shared by minirtc callbacks, Slint rendering and SDL audio callbacks.
   // Separate the UI's initial Connecting state from an actual ICE callback.
-  enum class NegotiationPhase { signaling, authenticating, ice_checking, failed };
+  enum class NegotiationPhase { signaling, authenticating, logged_in, ice_checking, failed };
   std::atomic<NegotiationPhase> negotiation_phase_{NegotiationPhase::signaling};
+  // Join may be queued before login, or submitted on an already logged-in peer.
+  std::atomic<bool> join_submitted_{false};
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
   std::string requested_connection_mode_ = "auto";

@@ -3,13 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show listEquals;
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart' show MissingPluginException, PlatformException;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 
 import '../theme/farlink_theme.dart';
 import 'app_access_lock.dart';
+import 'control_activity.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'foreground_shortcuts.dart';
@@ -28,6 +29,7 @@ import 'signaling_binding.dart';
 import 'wireless_display.dart';
 
 typedef AndroidFileLink = ({
+  DeviceEntry? independentDevice,
   Future<bool> Function(String, Map<String, dynamic>) command,
   Future<void> Function() close,
 });
@@ -236,6 +238,7 @@ class FarlinkAppState {
     this.pendingError,
     this.latestToast,
     this.sessionOverrides = const {},
+    this.controlReports = const {},
   });
 
   final CoreSnapshot snapshot;
@@ -302,6 +305,25 @@ class FarlinkAppState {
   final ConnectErrorReport? pendingError;
   final ToastMessage? latestToast;
   final Map<String, RemoteSessionState> sessionOverrides;
+  final Map<String, ControlActivity> controlReports;
+
+  ControlActivity? activityFor(DeviceEntry device) {
+    if (controlReports.isEmpty || appLocked) return null;
+    final host = device.lan ? device.lanDeviceId : device.id;
+    final report = controlReports[host];
+    return report != null && report.matches(snapshot) && report.viewers.isNotEmpty ? report : null;
+  }
+
+  Map<String, ControlActivity> _retainedControls(CoreSnapshot? next) {
+    if (next == null || controlReports.isEmpty) return controlReports;
+    if (next.account.username != snapshot.account.username ||
+        next.account.serverHost != snapshot.account.serverHost ||
+        next.account.serverPort != snapshot.account.serverPort) {
+      return const {};
+    }
+    if (controlReports.values.every((r) => r.matches(next))) return controlReports;
+    return {for (final e in controlReports.entries) if (e.value.matches(next)) e.key: e.value};
+  }
 
   DeviceEntry? get selectedDevice {
     final devices = snapshot.unifiedDevices;
@@ -319,8 +341,10 @@ class FarlinkAppState {
   // A background file or tunnel session has no interactive window. Prefer
   // authenticated identifiers and only fall back to a complete LAN endpoint
   // when the peer did not supply a stable LAN ID.
-  RemoteSessionState? windowForDevice(DeviceEntry device) {
-    if (sessionViewId == null) return null;
+  RemoteSessionState? windowForDevice(DeviceEntry device) =>
+      sessionViewId == null ? null : _inputForDevice(device);
+
+  RemoteSessionState? _inputForDevice(DeviceEntry device) {
     final row = _activeInputSession;
     if (row == null) return null;
     if (row.remoteId == device.id && device.id.isNotEmpty) return row;
@@ -331,6 +355,26 @@ class FarlinkAppState {
         ((row.lanAddress == device.lanAddress && row.lanPort == device.lanPort) ||
          (row.lanAddress == device.preferredLanAddress && row.lanPort == device.preferredLanPort))) {
       return row;
+    }
+    return null;
+  }
+
+  // The first host heartbeat can race a connection from a typed ID,
+  // particularly just after the viewer returns to the foreground.
+  ControlActivity? get waitingControl {
+    if (controlReports.isEmpty || appLocked ||
+        snapshot.account.controlPolicy?.allowMultiControl != false) {
+      return null;
+    }
+    final row = _activeInputSession;
+    if (row == null || !row.isConnected || row.watchOnly || row.viewOnlyLocked) return null;
+    for (final report in controlReports.values) {
+      if (report.pendingHandle == null || !report.matches(snapshot)) continue;
+      if (row.remoteId == report.host || row.lanDeviceId == report.host) return report;
+      if (row.lanAddress.isEmpty || row.lanDeviceId.isNotEmpty) continue;
+      for (final device in snapshot.unifiedDevices) {
+        if (device.id == report.host && _inputForDevice(device) != null) return report;
+      }
     }
     return null;
   }
@@ -519,6 +563,7 @@ class FarlinkAppState {
     ToastMessage? latestToast,
     bool clearToast = false,
     Map<String, RemoteSessionState>? sessionOverrides,
+    Map<String, ControlActivity>? controlReports,
   }) {
     return FarlinkAppState(
       snapshot: snapshot ?? this.snapshot,
@@ -582,6 +627,7 @@ class FarlinkAppState {
       pendingError: clearError ? null : (pendingError ?? this.pendingError),
       latestToast: clearToast ? null : (latestToast ?? this.latestToast),
       sessionOverrides: sessionOverrides ?? this.sessionOverrides,
+      controlReports: controlReports ?? _retainedControls(snapshot),
     );
   }
 }
@@ -676,6 +722,127 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     } else {
       emitToast('请在远控窗口断开连接', isError: true);
     }
+  }
+
+  final _controlExpiry = <String, Timer>{};
+  final _pendingControlEnds = <String>{};
+
+  void receiveControlActivity(Map<String, dynamic> event) {
+    if (!mounted) return;
+    final report = ControlActivity.parse(event, state.snapshot);
+    if (report == null) return;
+    _controlExpiry.remove(report.host)?.cancel();
+    state = state.copyWith(controlReports: {...state.controlReports, report.host: report});
+    _controlExpiry[report.host] = Timer(ControlActivity.ttl, () {
+      _controlExpiry.remove(report.host);
+      if (mounted && identical(state.controlReports[report.host], report)) {
+        state = state.copyWith(controlReports: {...state.controlReports}..remove(report.host));
+      }
+    });
+  }
+
+  Future<bool> sendControlDisconnect(String host, Map<String, dynamic> request) async {
+    if (state.mobileViewer) return FarlinkNativeBridge.disconnectDeviceControls(request);
+    return _ffi?.sessionTool(host, {'op': 'disconnect_device_controls', ...request})?['ok'] == true;
+  }
+
+  Future<bool> endDeviceControls(ControlActivity report, Set<String> handles, {String? takeover}) async {
+    if (!mounted || !_pendingControlEnds.add(report.host)) return false;
+    try {
+      final current = state.controlReports[report.host];
+      if (current == null || !current.matches(state.snapshot) || !current.covers(report, handles)) {
+        emitToast('远控连接已变更', isError: true);
+        return false;
+      }
+      if (takeover != null && (state.snapshot.account.controlPolicy?.allowMultiControl != false ||
+          current.pendingHandle != takeover)) {
+        return false;
+      }
+      final sent = await sendControlDisconnect(report.host, current.disconnectRequest(handles, takeover: takeover));
+      // A signal write is not proof of disconnection. Require an update
+      // from this host after the request, never an expired/cleared list.
+      if (sent) {
+        for (var i = 0; i < 60 && mounted; i++) {
+          final latest = state.controlReports[report.host];
+          if (latest == null || !latest.sameAudience(report) || !latest.matches(state.snapshot)) break;
+          final promoted = takeover == null || latest.viewers.any((v) =>
+              v.handle == takeover && v.deviceId == report.local && !v.pending && !v.watchOnly);
+          if (promoted && !identical(latest, current) &&
+              !latest.viewers.any((v) => handles.contains(v.handle))) {
+            return true;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      if (mounted) emitToast('未收到被控端的断开确认，请检查设备互信和连接状态', isError: true);
+    } catch (_) {
+      if (mounted) emitToast('断开远控失败，请检查设备连接', isError: true);
+    } finally {
+      _pendingControlEnds.remove(report.host);
+    }
+    return false;
+  }
+
+  // Only a new activation started by this action may replace the selected
+  // admissions. The host must also see our authenticated control connection.
+  int _sessionActivation = 0;
+  int? _preconfirmedActivation;
+  bool get awaitingConfirmedTakeover => _sessionActivation == _preconfirmedActivation;
+
+  Future<void> connectForTakeover(
+    DeviceEntry device,
+    ControlActivity report,
+    Future<void> Function() connect,
+  ) async {
+    if (!mounted) return;
+    final handles = report.controlHandles;
+    if (state.snapshot.account.controlPolicy?.allowMultiControl != false ||
+        state.activityFor(device)?.covers(report, handles) != true) {
+      emitToast('远控连接已变更，请重新选择设备', isError: true);
+      return;
+    }
+    final activation = _sessionActivation + 1;
+    _preconfirmedActivation = activation;
+    try {
+      await connect();
+    } finally {
+      if (_preconfirmedActivation == activation && _sessionActivation != activation) {
+        _preconfirmedActivation = null;
+      }
+    }
+    if (!mounted || _sessionActivation != activation) return;
+    final target = state.activeSessionId;
+    if (target == null) return;
+    unawaited(_finishTakeover(device, report, handles, target, activation).whenComplete(() {
+      if (_preconfirmedActivation == activation) _preconfirmedActivation = null;
+    }));
+  }
+
+  Future<void> _finishTakeover(
+    DeviceEntry device, ControlActivity report, Set<String> handles, String target, int activation,
+  ) async {
+    final view = state.sessionViewId;
+    for (var i = 0; i < 300 && mounted; i++) {
+      if (state.activeSessionId != target || _sessionActivation != activation ||
+          state.sessionViewId != view || state.appLocked) {
+        return;
+      }
+      final viewer = state.activeKeyboardSession;
+      if (viewer != null && (viewer.isFailed || viewer.watchOnly || viewer.viewOnlyLocked)) return;
+      // Use the latest heartbeat, not the age of the original password prompt.
+      final latest = state.activityFor(device);
+      if (state.snapshot.account.controlPolicy?.allowMultiControl != false ||
+          latest == null || !latest.covers(report, handles)) {
+        return;
+      }
+      if (identical(state.waitingControl, latest) &&
+          latest.pendingHandle != report.pendingHandle) {
+        await endDeviceControls(report, handles, takeover: latest.pendingHandle);
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (mounted) emitToast('未能确认接管，已保留其他远控连接', isError: true);
   }
 
   void setSessionClosePromptHandler(VoidCallback? handler) {
@@ -1190,6 +1357,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       totpRequired: _mobileAccountState.totpRequired,
       routerOnline: _mobileAccountSession?.routerOnline ?? false,
       onlineRouterCount: _mobileAccountSession?.onlineRouterCount ?? 0,
+      controlPolicy: _mobileAccountSession?.controlPolicy,
       devices: _mobileAccountSession?.devices ?? const [],
     );
     final mergedQuick = _mergeAccountQuickLaunch(
@@ -1297,6 +1465,24 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   void _onMobileEvent(String method, Map<String, dynamic> args) {
     if (!mounted) return;
+    if (method == 'mobileControlPolicyChanged') {
+      if (_mobileAccountSession != null) unawaited(_mobileAccountSync(silent: true));
+      return;
+    }
+    if (method == 'mobileControlActivity') {
+      final payload = args['report'];
+      if (payload is String && payload.length <= 16384) {
+        try {
+          final message = jsonDecode(payload);
+          if (message is Map<String, dynamic>) receiveControlActivity(message);
+        } on FormatException {
+          // A bad update never changes a valid viewer list.
+        }
+      } else if (payload == null) {
+        receiveControlActivity(args);
+      }
+      return;
+    }
     if (method == 'mobileDisplayInvite') {
       unawaited(_receiveDisplayInvite(args));
       return;
@@ -1523,11 +1709,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   }) async {
     if (!_mobileReady || _mobileAttempt != null) return;
     final attempt = ++_nextAttempt;
+    ++_sessionActivation;
     _mobileAttempt = attempt;
     if (displayInvite != null) {
       final startup = _displayStartup = DisplayStartup(attempt, displayInvite);
       _displayTimeout = Timer(const Duration(seconds: 40),
-          () => _abortDisplay(startup, '无线副屏连接超时，请在 Mac 上检查权限与连接确认'));
+          () => _abortDisplay(startup, '无线副屏连接超时，请在电脑上检查权限与连接确认'));
     }
     final id = host.isEmpty ? remoteId : 'lan/$attempt';
     final device = _deviceForSession(remoteId, savedDeviceId, host, port);
@@ -1595,7 +1782,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     } catch (error) {
       if (mounted && _mobileAttempt == attempt) {
         if (_displayStartup case final startup?) {
-          _abortDisplay(startup, '无法连接无线副屏，请检查 Mac 的同账号控制设置');
+          _abortDisplay(startup, '无法连接无线副屏，请检查电脑的同账号控制设置');
           return;
         }
         _updateSessionOverride(id, (s) => s.copyWith(status: 'failed'));
@@ -1746,9 +1933,17 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       } else {
         state = updated;
       }
+      for (final event in next.controlEvents) {
+        receiveControlActivity(event);
+      }
       final activeNext = updated.activeSession;
       _syncRouteQuality(activeNext);
       if (activeNext != null) {
+        final micError = activeNext.media.microphoneError;
+        if (micError != null && micError.startsWith('host_cable_') &&
+            before.activeSession?.media.microphoneError != micError) {
+          emitToast(sessionMediaReason(micError), isError: true);
+        }
         final clipState = activeNext.clipboardFileState;
         if (clipState != _lastClipboardFileState) {
           _lastClipboardFileState = clipState;
@@ -3176,7 +3371,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       await close();
       return null;
     }
-    return (command: send, close: close);
+    return (command: send, close: close, independentDevice: reuse ? null : device);
   }
 
   /// The independent native window exists only in the macOS/Windows runners.
@@ -3634,6 +3829,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       watchOnly: watchOnly,
       viewOnlyLocked: viewOnlyLocked,
     );
+    ++_sessionActivation;
     state = state.copyWith(
       activeSessionId: sessionId,
       sessionViewId: sessionViewId,
@@ -3839,7 +4035,23 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
+  Future<void> _resumeMobileSignal() async {
+    try {
+      if (await FarlinkNativeBridge.resumeMobileSignal()) return;
+    } on MissingPluginException {
+      // Older debug hosts cannot wake the existing connection.
+    } on PlatformException {
+      // A foreground recovery hint must never fall back to reconfiguring
+      // a live account or resetting the trusted certificate path.
+    }
+    if (mounted) emitToast('当前无法重连，请检查信令设置或被控状态', isError: true);
+  }
+
   void reconnectSignal() {
+    if (state.mobileViewer && Platform.isAndroid) {
+      unawaited(_resumeMobileSignal());
+      return;
+    }
     if (state.mobileViewer) {
       unawaited(_configureMobile(_mobileHost, _mobilePort));
       return;
@@ -4353,7 +4565,14 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     );
   }
 
+  bool _savingControlPolicy = false;
+  bool _policyRefreshPending = false;
+
   Future<void> _mobileAccountSync({bool silent = false}) async {
+    if (_savingControlPolicy) {
+      _policyRefreshPending = true;
+      return;
+    }
     var session = _mobileAccountSession;
     if (session == null) return;
     final gen = ++_mobileAccountGeneration;
@@ -4409,6 +4628,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         devices: sync.devices,
         routerOnline: sync.routerOnline,
         onlineRouterCount: sync.onlineRouterCount,
+        controlPolicy: sync.controlPolicy,
+        replacePolicy: true,
       );
       _mobileAccountSession = updated;
       _mobileAccountState = const AccountState();
@@ -4973,6 +5194,100 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     });
   }
 
+  Future<void> setAllowMultiControl(bool enabled) async {
+    final account = state.snapshot.account;
+    final previous = account.controlPolicy;
+    if (_savingControlPolicy || !account.signedIn || previous == null ||
+        account.busy || state.appLocked || enabled == previous.allowMultiControl) {
+      return;
+    }
+    final change = AccountControlPolicy(allowMultiControl: enabled, revision: previous.revision);
+    final mobile = state.mobileViewer;
+    _savingControlPolicy = true;
+    try {
+      if (mobile) {
+        await _saveMobileControlPolicy(change);
+      } else {
+        final rc = sendControlPolicyRequest(change);
+        _pullSnapshot(force: true);
+        if (rc != 0) {
+          emitToast('设置已变更，请同步后重试', isError: true);
+          return;
+        }
+      }
+      if (!mounted || mobile) return;
+      // Device settings are synchronous, account settings require a server
+      // acknowledgement. Never show success for an enqueued write.
+      for (var i = 0; i < 200 && mounted; ++i) {
+        final now = state.snapshot.account;
+        if (!now.signedIn || now.username != account.username ||
+            now.serverHost != account.serverHost || now.serverPort != account.serverPort) {
+          return;
+        }
+        final saved = now.controlPolicy;
+        if (saved != null && saved.revision > previous.revision && saved.allowMultiControl == enabled) {
+          emitToast('已同步到本账号的所有设备');
+          return;
+        }
+        if (now.errorCode.isNotEmpty && !now.busy) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (mounted) emitToast('多控设置未能同步，请检查账号和网络后重试', isError: true);
+    } finally {
+      _savingControlPolicy = false;
+      if (_policyRefreshPending && mounted) {
+        _policyRefreshPending = false;
+        unawaited(_mobileAccountSync(silent: true));
+      }
+    }
+  }
+
+  @protected
+  int? sendControlPolicyRequest(AccountControlPolicy policy) => _ffi?.updateSettingsJson(
+    jsonEncode({'control_policy': policy.toJson()}),
+  );
+
+  Future<void> _saveMobileControlPolicy(AccountControlPolicy change) async {
+    var current = _mobileAccountSession;
+    if (current == null) return;
+    final gen = ++_mobileAccountGeneration;
+    _mobileAccountState = const AccountState(busy: true);
+    _publishMobileLocal();
+    Future<MobileAccountResult<AccountControlPolicy>> save(MobileAccountSession session) =>
+        MobileAccountClient.setControlPolicy(
+          session: session, change: change, trustedPem: _mobileTrustedCertPem,
+          trustedFingerprint: _mobileTrustedCertFingerprint,
+        );
+    var result = await save(current);
+    if (!mounted || gen != _mobileAccountGeneration) return;
+    if (!result.ok && const {'http_401', 'unauthorized', 'invalid_token'}.contains(result.errorCode) &&
+        current.refreshToken.isNotEmpty) {
+      final refreshed = await MobileAccountClient.refreshSession(
+        session: current, trustedPem: _mobileTrustedCertPem,
+        trustedFingerprint: _mobileTrustedCertFingerprint,
+      );
+      if (!mounted || gen != _mobileAccountGeneration) return;
+      if (refreshed.ok && refreshed.data != null) {
+        current = refreshed.data!;
+        _mobileAccountSession = current;
+        unawaited(FarlinkNativeBridge.saveMobileAccountSession(current.toJsonString()));
+        result = await save(current);
+        if (!mounted || gen != _mobileAccountGeneration) return;
+      }
+    }
+    _mobileAccountState = const AccountState();
+    if (result.ok && result.data != null) {
+      final updated = current.copyWith(controlPolicy: result.data);
+      _mobileAccountSession = updated;
+      unawaited(FarlinkNativeBridge.saveMobileAccountSession(updated.toJsonString()));
+      emitToast('已同步到本账号的所有设备');
+    } else {
+      _policyRefreshPending = true;
+      emitToast('多控设置未能同步，请刷新后重试', isError: true);
+    }
+    _publishMobileLocal();
+  }
+
   bool setAllowSameAccountControl(bool enabled) {
     if (state.configuredSameAccountControl == null) return false;
     _pullSnapshot(force: true);
@@ -5014,6 +5329,19 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   int? sendHostFileTransferRequest(bool allowed) => _ffi?.updateSettingsJson(
     jsonEncode({'host_file_transfer_allowed': allowed}),
   );
+
+  bool unmuteVirtualCableInput() {
+    final local = state.snapshot.local;
+    if (state.appLocked || local.platform != 'windows' || local.microphonePlaybackAllowed != true ||
+        local.microphoneCableWarning != 'host_cable_input_muted') {
+      return false;
+    }
+    final result = sendLocalPreference({'unmute_cable_input': true});
+    _pullSnapshot(force: true);
+    final ok = result == 0 && state.snapshot.local.microphoneCableWarning == null;
+    emitToast(ok ? '已解除 CABLE Input 静音，请在主控端重新打开麦克风' : '请检查 Windows 的 CABLE Input 音量', isError: !ok);
+    return ok;
+  }
 
   bool setMicrophonePlaybackAllowed(bool enabled) =>
       _updateHostMediaSetting('allow_microphone_playback', enabled, microphone: true);
@@ -5969,7 +6297,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   void inviteWirelessDisplay(String deviceId) {
     final snapshot = state.snapshot;
     if (state.appLocked || !snapshot.account.signedIn ||
-        snapshot.local.platform != 'macos') {
+        !const {'macos', 'windows'}.contains(snapshot.local.platform)) {
       return;
     }
     final device = snapshot.account.devices.where((d) =>
@@ -5985,7 +6313,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         -4 => '请开启远程协助和同账号控制，并确认移动设备已受信任',
         -5 => '请在系统设置中允许 Farlink 录制屏幕',
         -6 => '已达到本机的虚拟屏幕上限',
-        -7 => '正在连接该设备',
+        -7 => '设备已连接或正在连接',
+        -8 => '暂时无法创建副屏，请检查 Windows 虚拟显示驱动并退出隐私屏或超级屏',
         _ => '移动设备不可用，请检查信令连接并刷新列表',
       }, isError: true);
     }
@@ -6165,6 +6494,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       }
       final VideoPullStats? stats = data == null ? null : (
         fps: data['fps'] as int,
+        presentedFps: data['presentedFps'] as int?,
         skipped: data['skipped'] as int,
         waitMs: (data['waitMs'] as num?)?.toDouble(),
         maxGapMs: (data['maxGapMs'] as num?)?.toDouble(),
@@ -6260,6 +6590,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   @override
   void dispose() {
+    for (final timer in _controlExpiry.values) {
+      timer.cancel();
+    }
+    _controlExpiry.clear();
     _clearDisplayStartup();
     _tickTimer?.cancel();
     _microphoneTimer?.cancel();

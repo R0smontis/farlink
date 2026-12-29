@@ -109,6 +109,8 @@ typedef struct {
     didReceivePresence:(NSDictionary<NSString *, NSNumber *> *)presence
                snapshot:(BOOL)snapshot;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveControlActivity:(NSDictionary<NSString *, id> *)activity;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveDisplayInvite:(NSDictionary<NSString *, id> *)invite;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveVirtualDisplayStatus:(NSDictionary<NSString *, id> *)status;
@@ -197,6 +199,8 @@ typedef struct {
 - (void)requestPresenceForRemoteIDs:(NSArray<NSString *> *)remoteIDs
                          subscribe:(BOOL)subscribe
     NS_SWIFT_NAME(requestPresence(remoteIDs:subscribe:));
+- (void)disconnectDeviceControls:(NSDictionary<NSString *, id> *)request
+                      completion:(void (^)(BOOL sent))completion;
 - (void)invalidatePresence;
 - (void)connectToRemoteID:(NSString *)remoteID password:(NSString *)password
       displayResolutions:(NSData *)displayResolutions;

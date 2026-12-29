@@ -139,6 +139,22 @@ void ResetThrottleForcesImmediateQuery() {
   Expect(fake.calls == 2, "reset throttle must force a query on next poll");
 }
 
+void ControllerSamplesDoNotDelayHostChecks() {
+  ScriptedQuery fake{{ScreenLockState::unlocked, ScreenLockState::locked}};
+  ScreenLockMonitor monitor(std::chrono::milliseconds(1000), std::ref(fake));
+  monitor.Poll(At(0));
+  monitor.ResetThrottle();
+  Expect(monitor.Observe(ScreenLockState::locked).became_locked,
+         "background lock observation must raise an edge");
+  monitor.Observe(ScreenLockState::unknown);
+  Expect(monitor.IsLocked() && fake.calls == 1,
+         "unknown observations do not trigger queries or clear a lock");
+  Expect(monitor.Observe(ScreenLockState::unlocked).became_unlocked,
+         "background unlock observation must raise an edge");
+  Expect(monitor.Poll(At(10)).became_locked && fake.calls == 2,
+         "an incoming controller must get a fresh synchronous check");
+}
+
 void DefaultConstructedMonitorPollsRealQuerySafely() {
   // The default query binding must be callable; on a test machine the result
   // may be any state, the only contract is no crash and exact-once throttling.
@@ -160,6 +176,7 @@ int main() {
   LockedAcrossConstructionBaselinePausesImmediately();
   ThrottleSuppressesOsCallsWithinInterval();
   ResetThrottleForcesImmediateQuery();
+  ControllerSamplesDoNotDelayHostChecks();
   DefaultConstructedMonitorPollsRealQuerySafely();
   if (failures == 0) {
     std::cout << "screen_lock_monitor_test: all assertions passed\n";

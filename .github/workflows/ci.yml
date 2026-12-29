@@ -153,7 +153,9 @@ jobs:
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test macos_relative_mouse_injection_test game_mode_buttons_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake r ice_address_policy_test
+          xmake r ice_relay_upgrade_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
@@ -204,7 +206,7 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter build macos --release --no-pub
 
-      - name: Verify macOS home toolbar and local connection history
+      - name: Verify macOS video surface, home toolbar and local connection history
         working-directory: apps/flutter
         run: |
           set -euo pipefail
@@ -212,6 +214,8 @@ jobs:
           flags=(-swift-version 5 -F "$fw" -Xlinker -rpath -Xlinker "$fw")
           swiftc "${flags[@]}" macos/Runner/{HomeToolbar,HomeToolbarPanels,FarlinkTextureMailbox}.swift macos/RunnerTests/HomeToolbarCheck.swift -o "$RUNNER_TEMP/toolbar-test"
           "$RUNNER_TEMP/toolbar-test"
+          swiftc "${flags[@]}" macos/Runner/{FarlinkTextureMailbox,FarlinkVideoTexture}.swift macos/RunnerTests/FarlinkVideoTextureCheck.swift -o "$RUNNER_TEMP/surface-test"
+          "$RUNNER_TEMP/surface-test"
           swiftc "${flags[@]}" macos/Runner/ConnectionHistoryWindow.swift test/connection_history_store_test.swift -o "$RUNNER_TEMP/history-test"
           "$RUNNER_TEMP/history-test"
 
@@ -310,11 +314,15 @@ jobs:
           xmake b -y farlink_update_check_test pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake r ice_address_policy_test
+          xmake r ice_relay_upgrade_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r windows_keyboard_injection_test
+          xmake b -y windows_dxgi_color_probe_test
+          xmake r windows_dxgi_color_probe_test
           xmake r pixel_scroll_and_dispatcher_test
           xmake r windows_mouse_packet_test
           xmake r cursor_presentation_test
@@ -437,7 +445,9 @@ jobs:
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake r ice_address_policy_test
+          xmake r ice_relay_upgrade_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test

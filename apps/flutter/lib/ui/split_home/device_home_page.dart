@@ -3,7 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui show ImageFilter, TileMode;
 
-import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,6 +14,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/windows_home_svg.dart';
 import 'device_sessions.dart';
 import 'device_tools.dart';
 import 'macos_quick_launch.dart';
@@ -64,21 +66,33 @@ class DeviceHomePage extends ConsumerWidget {
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final tokens = FarlinkTokens.of(context);
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
-    final connected = ref.watch(farlinkControllerProvider.select(
-        (s) => s.windowForDevice(device)?.isConnected == true));
-    final powerSupported = ref.watch(farlinkControllerProvider.select(
-        (state) => DeviceTool.canPower(state.windowForDevice(device))));
+    final connected = ref.watch(
+      farlinkControllerProvider.select(
+        (s) => s.windowForDevice(device)?.isConnected == true,
+      ),
+    );
+    final powerSupported = ref.watch(
+      farlinkControllerProvider.select(
+        (state) => DeviceTool.canPower(state.windowForDevice(device)),
+      ),
+    );
     final isOnline =
-        connected || device.online ||
+        connected ||
+        device.online ||
         device.connected ||
         (device.lan && !device.presenceKnown);
     final preferred = isOnline ? onlineTools : offlineTools;
     final order = preferred ?? DeviceTool.defaults(isOnline);
     final actions = DeviceTool.actions(
-      device: device, online: isOnline, powerSupported: powerSupported,
+      device: device,
+      online: isOnline,
+      powerSupported: powerSupported,
       canWake: ctrl.canWakeDevice(device),
-      onShutdown: onShutdown, onReboot: onReboot, onWatch: onWatchMode,
-      onFiles: onFileTransfer, onPorts: onPortForward,
+      onShutdown: onShutdown,
+      onReboot: onReboot,
+      onWatch: onWatchMode,
+      onFiles: onFileTransfer,
+      onPorts: onPortForward,
       onWake: () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
       onCopy: onCopyEndpoint,
     );
@@ -116,7 +130,7 @@ class DeviceHomePage extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (connected) DeviceSessions(device: device, key: ValueKey(device.id)),
+              DeviceSessions(device: device, key: ValueKey(device.id)),
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
                 position: _compactPreview
@@ -146,15 +160,17 @@ class DeviceHomePage extends ConsumerWidget {
                         connected: connected,
                         device: device,
                         isOnline: isOnline,
-                        onEnterDesktop: connected ? () => ctrl.showSessionWindow(device) : onEnterDesktop,
+                        onEnterDesktop: connected
+                            ? () => ctrl.showSessionWindow(device)
+                            : onEnterDesktop,
                         onWake:
                             device.presenceKnown &&
                                 !isOnline &&
                                 ctrl.canWakeDevice(device)
                             ? () => ctrl.wakeDevice(
-                                  device.wakeMac,
-                                  deviceId: device.id,
-                                )
+                                device.wakeMac,
+                                deviceId: device.id,
+                              )
                             : null,
                       ),
                       // Seamless integrated horizontal toolbar
@@ -170,8 +186,10 @@ class DeviceHomePage extends ConsumerWidget {
                                   end: Alignment.bottomCenter,
                                   stops: [0, .52, .84, 1],
                                   colors: [
-                                    Color(0xFFF7F7F7), Color(0xFFFCFCFC),
-                                    Color(0xFFFEFEFE), Color(0xFFFFFFFF),
+                                    Color(0xFFF7F7F7),
+                                    Color(0xFFFCFCFC),
+                                    Color(0xFFFEFEFE),
+                                    Color(0xFFFFFFFF),
                                   ],
                                 )
                               : null,
@@ -181,7 +199,9 @@ class DeviceHomePage extends ConsumerWidget {
                         ),
                         child: Row(
                           children: [
-                            for (final tool in order.take(DeviceTool.visible)) ...[
+                            for (final tool in order.take(
+                              DeviceTool.visible,
+                            )) ...[
                               Expanded(
                                 child: _ToolbarSegmentButton(
                                   icon: tool.icon,
@@ -193,7 +213,7 @@ class DeviceHomePage extends ConsumerWidget {
                               _VerticalHairline(color: line),
                             ],
                             SizedBox(
-                              width: 52,
+                              width: WindowsHome.enabled ? 50 : 52,
                               child: _ToolbarSegmentButton(
                                 icon: HomeGlyph.tools,
                                 onTap: onOpenMoreTools,
@@ -262,6 +282,23 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
 
   @override
   Widget build(BuildContext context) {
+    if (WindowsHome.enabled) {
+      return WindowsHomeFeedback(builder: (state) => _preview(context, state));
+    }
+    return MouseRegion(
+      cursor: _compactPreview
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: _preview(context, null),
+    );
+  }
+
+  Widget _preview(BuildContext context, WidgetState? state) {
+    final windows = WindowsHome.enabled;
+    final pressed = state == WidgetState.pressed;
+    final hovered = windows ? state != null : _hovered;
     _evictIfThumbnailUpdated();
     final thumbFile = widget.device.thumbnailPath.isNotEmpty
         ? File(widget.device.thumbnailPath)
@@ -289,7 +326,16 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
       fit: StackFit.expand,
       children: [
         if (wallpaper != null)
-          if (launchPreview)
+          if (widget.connected)
+            ImageFiltered(
+              imageFilter: ui.ImageFilter.blur(
+                sigmaX: 5.5,
+                sigmaY: 5.5,
+                tileMode: ui.TileMode.clamp,
+              ),
+              child: wallpaper,
+            )
+          else if (launchPreview)
             ClipRect(
               child: Transform.scale(
                 scale: 1 + .045 * progress,
@@ -306,44 +352,69 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             )
           else
             AnimatedScale(
-              scale: !_compactPreview && _hovered ? 1.015 : 1.0,
+              scale: !_compactPreview && hovered ? 1.015 : 1.0,
               duration: feedback,
               curve: Curves.easeOutCubic,
               child: Opacity(
                 opacity: widget.isOnline
-                    ? (_hovered ? 0.92 : 0.98)
+                    ? (hovered ? 0.92 : 0.98)
                     : (_compactPreview ? 0.92 : 0.45),
                 child: wallpaper,
               ),
             ),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: widget.isOnline
-                ? LinearGradient(
+        if (widget.connected)
+          const ColoredBox(color: Color(0x53000000))
+        else if (windows && widget.isOnline)
+          const Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 113,
+            child: WindowsHomeSvg(
+              'desktop_middle_mask',
+              fit: BoxFit.fill,
+              fallback: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    stops: const [0.0, 0.45, 1.0],
-                    colors: [
-                      const Color(0x00000000),
-                      const Color(0x14000000),
-                      !launchPreview && _hovered
-                          ? const Color(0x78000000)
-                          : const Color(0x5E000000),
-                    ],
-                  )
-                : null,
-            color: widget.isOnline || (_compactPreview && hasThumb)
-                ? null
-                : const Color(0x44000000),
+                    colors: [Color(0x00000000), Color(0x40000000)],
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: widget.isOnline
+                  ? LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      stops: const [0.0, 0.45, 1.0],
+                      colors: [
+                        const Color(0x00000000),
+                        const Color(0x14000000),
+                        !launchPreview && hovered
+                            ? const Color(0x78000000)
+                            : const Color(0x5E000000),
+                      ],
+                    )
+                  : null,
+              color: widget.isOnline || (_compactPreview && hasThumb)
+                  ? null
+                  : const Color(0x44000000),
+            ),
           ),
-        ),
+        if (pressed && widget.isOnline && !widget.connected)
+          const ColoredBox(color: Color(0x1A000000)),
         if (!_compactPreview && endpointText.isNotEmpty)
           Positioned(
             left: 14,
             top: 12,
             child: AnimatedOpacity(
               duration: feedback,
-              opacity: _hovered ? 1.0 : 0.0,
+              opacity: hovered ? 1.0 : 0.0,
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                 decoration: BoxDecoration(
@@ -362,72 +433,101 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             ),
           ),
         if (widget.connected)
-          ColoredBox(
-            color: const Color(0x77000000),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const HomeIcon(
-                  HomeGlyph.controlled,
-                  color: Color(0xFFFFFFFF),
-                  size: 36,
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  '已建立远程连接',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w500,
-                    color: Color(0xFFFFFFFF),
+          _ConnectedPreview(onShow: widget.onEnterDesktop)
+        else if (widget.isOnline)
+          Positioned.fill(
+            // Center the entry in the last 100 px of wallpaper. Its layout
+            // must move with the artwork so the label stays hit-testable.
+            top: windows ? 140 - 20 * progress : 0,
+            child: Align(
+              alignment: Alignment(
+                0,
+                windows
+                    ? 0
+                    : _compactPreview
+                    ? 0.77
+                    : 0.68,
+              ),
+              child: AnimatedOpacity(
+                duration: feedback,
+                opacity: _compactPreview || hovered ? 1.0 : 0.94,
+                child: Transform.translate(
+                  offset: Offset(0, windows ? 0 : -10 * progress),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        '进入桌面',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w500,
+                          color: Color(0xFFFFFFFF),
+                          letterSpacing: 0.4,
+                          shadows: [
+                            Shadow(
+                              color: Color(0x66000000),
+                              blurRadius: 8,
+                              offset: Offset(0, 1),
+                            ),
+                          ],
+                        ),
+                      ),
+                      // Keep the pair centered: 10 pt of extra space moves
+                      // the label left and the arrow right by 5 pt each.
+                      SizedBox(width: _compactPreview ? 12 + 10 * progress : 8),
+                      HomeIcon(
+                        HomeGlyph.enterDesktop,
+                        windowsState: state,
+                        width: windows
+                            ? 22
+                            : _compactPreview
+                            ? 20
+                            : 26,
+                        size: windows
+                            ? 20
+                            : _compactPreview
+                            ? 15
+                            : 19.5,
+                        color: const Color(0xFFFFFFFF),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 18),
-                ShadButton(
-                  onPressed: widget.onEnterDesktop,
-                  child: const Text('显示远控窗口'),
-                ),
-              ],
+              ),
             ),
           )
-        else if (widget.isOnline)
-          Align(
-            alignment: Alignment(0, _compactPreview ? 0.77 : 0.68),
-            child: AnimatedOpacity(
-              duration: feedback,
-              opacity: _compactPreview || _hovered ? 1.0 : 0.94,
-              child: Transform.translate(
-                offset: Offset(0, -10 * progress),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Text(
-                      '进入桌面',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w500,
-                        color: Color(0xFFFFFFFF),
-                        letterSpacing: 0.4,
-                        shadows: [
-                          Shadow(
-                            color: Color(0x66000000),
-                            blurRadius: 8,
-                            offset: Offset(0, 1),
-                          ),
-                        ],
+        else if (windows && widget.onWake != null)
+          Center(
+            child: AnimatedScale(
+              scale: pressed
+                  ? .96
+                  : hovered
+                  ? 1.04
+                  : 1,
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 100),
+              child: Image.asset(
+                'assets/windows_icons/win_home_remote_boot_normal.png',
+                width: 90,
+                height: 90,
+                semanticLabel: '远程开机',
+                errorBuilder: (_, _, _) => const DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Color(0xFFF5F6FF),
+                  ),
+                  child: SizedBox.square(
+                    dimension: 88,
+                    child: Center(
+                      child: HomeIcon(
+                        HomeGlyph.restartPreview,
+                        size: 28,
+                        width: 27,
+                        semanticLabel: '远程开机',
                       ),
                     ),
-                    // Keep the pair centered: 10 pt of extra space moves
-                    // the label left and the arrow right by 5 pt each.
-                    SizedBox(
-                      width: _compactPreview ? 12 + 10 * progress : 8,
-                    ),
-                    HomeIcon(
-                      HomeGlyph.enterDesktop,
-                      width: _compactPreview ? 20 : 26,
-                      size: _compactPreview ? 15 : 19.5,
-                      color: const Color(0xFFFFFFFF),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -437,18 +537,13 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
             child: AnimatedContainer(
               duration: feedback,
               curve: Curves.easeOutCubic,
-              width: WindowsHome.enabled ? 88 : 54,
-              height: WindowsHome.enabled ? 88 : 54,
+              width: 54,
+              height: 54,
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                border: WindowsHome.enabled
-                    ? Border.all(color: const Color(0x290C2870), width: 4)
-                    : null,
-                color: _hovered && widget.onWake != null
+                color: hovered && widget.onWake != null
                     ? const Color(0xFFFFFFFF)
-                    : WindowsHome.enabled
-                    ? const Color(0xFFF5F6FF)
                     : const Color(0xF2FFFFFF),
                 boxShadow: const [
                   BoxShadow(
@@ -469,42 +564,120 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
       ],
     );
 
-    return MouseRegion(
-      cursor: _compactPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onTap: widget.isOnline
-            ? widget.onEnterDesktop
-            : (widget.onWake ?? widget.onEnterDesktop),
-        child: Container(
-          key: WindowsHome.enabled
-              ? const ValueKey('windows-desktop-preview')
-              : null,
-          height: _compactPreview ? 240 : 268,
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: const Color(0xFF14161A),
-            gradient: _compactPreview && !hasThumb
-                ? const LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [Color(0xFF6585AD), Color(0xFF233E62)],
-                  )
-                : null,
-          ),
-          child: launchPreview
-              ? TweenAnimationBuilder<double>(
-                  tween: Tween(begin: 0.0, end: _hovered ? 1.0 : 0.0),
-                  duration: !MediaQuery.disableAnimationsOf(context)
-                      ? const Duration(milliseconds: 200)
-                      : Duration.zero,
-                  curve: Curves.easeOutCubic,
-                  builder: layers,
-                  child: image,
+    return GestureDetector(
+      onTap: widget.connected
+          ? null
+          : widget.isOnline
+          ? widget.onEnterDesktop
+          : (widget.onWake ?? widget.onEnterDesktop),
+      child: Container(
+        key: WindowsHome.enabled
+            ? const ValueKey('windows-desktop-preview')
+            : null,
+        height: _compactPreview ? 240 : 268,
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: const Color(0xFF14161A),
+          gradient: _compactPreview && !hasThumb
+              ? const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF6585AD), Color(0xFF233E62)],
                 )
-              : layers(context, 0, image),
+              : null,
         ),
+        child: launchPreview
+            ? TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0.0, end: hovered ? 1.0 : 0.0),
+                duration: !MediaQuery.disableAnimationsOf(context)
+                    ? const Duration(milliseconds: 200)
+                    : Duration.zero,
+                curve: Curves.easeOutCubic,
+                builder: layers,
+                child: image,
+              )
+            : layers(context, 0, image),
+      ),
+    );
+  }
+}
+
+class _ConnectedPreview extends StatefulWidget {
+  const _ConnectedPreview({required this.onShow});
+  final VoidCallback onShow;
+
+  @override
+  State<_ConnectedPreview> createState() => _ConnectedPreviewState();
+}
+
+class _ConnectedPreviewState extends State<_ConnectedPreview> {
+  bool _hovered = false;
+  bool _focused = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final windows = WindowsHome.enabled;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const HomeIcon(HomeGlyph.controlled, color: Color(0xDEFFFFFF), size: 80),
+          const SizedBox(height: 2),
+          Text(
+            '已建立远程连接',
+            style: TextStyle(
+              fontSize: windows ? 14 : 13, height: 1.3,
+              fontWeight: FontWeight.w500, color: const Color(0xD9FFFFFF),
+            ),
+          ),
+          const SizedBox(height: 18),
+          Semantics(
+            button: true,
+            child: FocusableActionDetector(
+              mouseCursor: SystemMouseCursors.basic,
+              onShowHoverHighlight: (value) => setState(() => _hovered = value),
+              onShowFocusHighlight: (value) => setState(() => _focused = value),
+              actions: {
+                ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+                  widget.onShow();
+                  return null;
+                }),
+              },
+              child: GestureDetector(
+                onTap: widget.onShow,
+                onTapDown: (_) => setState(() => _pressed = true),
+                onTapUp: (_) => setState(() => _pressed = false),
+                onTapCancel: () => setState(() => _pressed = false),
+                child: AnimatedContainer(
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero : const Duration(milliseconds: 100),
+                  constraints: const BoxConstraints(minWidth: 118, minHeight: 32),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(5),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: _pressed
+                          ? const [Color(0xFF3267D8), Color(0xFF2658BE)]
+                          : _hovered || _focused
+                          ? const [Color(0xFF6F9EFF), Color(0xFF528BFF)]
+                          : const [Color(0xFF6093FF), Color(0xFF3D7AF8)],
+                    ),
+                    boxShadow: const [
+                      BoxShadow(color: Color(0x43000000), blurRadius: 5, offset: Offset(0, 1)),
+                    ],
+                  ),
+                  child: const Text('显示远控窗口',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, height: 1.5, fontWeight: FontWeight.w500,
+                      color: Color(0xFFFFFFFF))),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -534,11 +707,30 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
   @override
   void didUpdateWidget(_ToolbarSegmentButton oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enabled || widget.icon != oldWidget.icon) _pressedPointer = null;
+    if (!widget.enabled || widget.icon != oldWidget.icon) {
+      _pressedPointer = null;
+    }
+  }
+
+  String? _windowsTool(bool pressed) {
+    final name = switch (widget.icon) {
+      HomeGlyph.shutdown => 'power_off',
+      HomeGlyph.reboot => 'restart',
+      HomeGlyph.wake => 'remote_power_on',
+      HomeGlyph.viewMode => 'view_mode',
+      HomeGlyph.fileTransfer => 'file_transfer',
+      HomeGlyph.portMapping => 'port_mapping',
+      HomeGlyph.tools => 'bottom_more',
+      _ => null,
+    };
+    if (name == null) return widget.icon == HomeGlyph.copy ? 'icon_copy' : null;
+    return pressed ? '${name}_clicked' : name;
   }
 
   void _release(PointerEvent event) {
-    if (_pressedPointer == event.pointer) setState(() => _pressedPointer = null);
+    if (_pressedPointer == event.pointer) {
+      setState(() => _pressedPointer = null);
+    }
   }
 
   @override
@@ -548,7 +740,9 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
     final dark = ShadTheme.of(context).brightness == Brightness.dark;
     final pressed = widget.enabled && _pressedPointer != null;
     final hover = widget.enabled && _hovered;
-    final fg = _compactPreview && !dark
+    final fg = WindowsHome.enabled && widget.enabled
+        ? WindowsHome.ink(tokens).withValues(alpha: pressed ? .45 : .9)
+        : _compactPreview && !dark
         ? !widget.enabled
               ? const Color(0xFFA6A6A6)
               : pressed
@@ -577,8 +771,11 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
       children: [
         HomeIcon(
           widget.icon,
+          windowsAsset: WindowsHome.enabled ? _windowsTool(pressed) : null,
           size: 20,
-          color: !widget.enabled
+          color:
+              !widget.enabled ||
+                  (WindowsHome.enabled && widget.icon == HomeGlyph.copy)
               ? fg
               : dark
               ? const Color(0xFFFFFFFF)
@@ -595,11 +792,24 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
     // Track the primary press immediately. Tap recognition can wait for a
     // scroll gesture to lose the arena, which is too late to paint a fast click.
     final activeFace = pressed
-        ? const [Color(0xFFE1E0E0), Color(0xFFEAEAEA), Color(0xFFEFEFEF), Color(0xFFEFEFEF)]
-        : const [Color(0xFFE9E8E8), Color(0xFFF2F2F2), Color(0xFFF7F7F7), Color(0xFFF7F7F7)];
+        ? const [
+            Color(0xFFE1E0E0),
+            Color(0xFFEAEAEA),
+            Color(0xFFEFEFEF),
+            Color(0xFFEFEFEF),
+          ]
+        : const [
+            Color(0xFFE9E8E8),
+            Color(0xFFF2F2F2),
+            Color(0xFFF7F7F7),
+            Color(0xFFF7F7F7),
+          ];
     final button = MouseRegion(
-      cursor: _compactPreview ? SystemMouseCursors.basic
-          : widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
+      cursor: _compactPreview
+          ? SystemMouseCursors.basic
+          : widget.enabled
+          ? SystemMouseCursors.click
+          : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() {
         _hovered = false;
@@ -608,9 +818,13 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.enabled ? widget.onTap : null,
-        onTapCancel: _compactPreview && widget.enabled ? () {
-          if (_pressedPointer != null) setState(() => _pressedPointer = null);
-        } : null,
+        onTapCancel: _compactPreview && widget.enabled
+            ? () {
+                if (_pressedPointer != null) {
+                  setState(() => _pressedPointer = null);
+                }
+              }
+            : null,
         child: _compactPreview
             ? Listener(
                 behavior: HitTestBehavior.opaque,
@@ -622,7 +836,9 @@ class _ToolbarSegmentButtonState extends State<_ToolbarSegmentButton> {
                 onPointerUp: _release,
                 onPointerCancel: _release,
                 child: Container(
-                  key: ValueKey('${mac ? 'mac' : 'windows'}-tool-${widget.icon.name}'),
+                  key: ValueKey(
+                    '${mac ? 'mac' : 'windows'}-tool-${widget.icon.name}',
+                  ),
                   height: double.infinity,
                   decoration: BoxDecoration(
                     color: dark && (pressed || hover)
@@ -700,6 +916,7 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
     final tokens = FarlinkTokens.of(context);
     final managing = _managing && widget.items.isNotEmpty;
     final mac = MacQuickLaunchGrid.enabled;
+    final windows = WindowsHome.enabled;
     final tiles = <Widget>[
       for (final item in widget.items)
         _QuickLaunchTile(
@@ -708,8 +925,57 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
           managing: managing,
           onTap: () => managing ? widget.onRemove(item) : widget.onLaunch(item),
         ),
-      if (!managing) _QuickLaunchTile(onTap: widget.onAdd),
+      if (!managing)
+        _QuickLaunchTile(onTap: widget.onAdd, empty: widget.items.isEmpty),
     ];
+
+    Widget manageButton(WidgetState? state) {
+      final ink = windows ? WindowsHome.ink(tokens) : tokens.brandBlue;
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() => _managing = !managing),
+        child: Container(
+          decoration: windows
+              ? BoxDecoration(
+                  color: ink.withValues(
+                    alpha: state == WidgetState.hovered
+                        ? .06
+                        : state == WidgetState.pressed
+                        ? .03
+                        : 0,
+                  ),
+                  borderRadius: WindowsHome.cardRadius,
+                )
+              : null,
+          padding: windows ? const EdgeInsets.only(right: 6) : null,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              HomeIcon(
+                managing ? HomeGlyph.check : HomeGlyph.manageApps,
+                windowsState: state,
+                windowsAsset: managing ? 'icon_check_12' : null,
+                size: windows ? (managing ? 12 : 20) : 16,
+                color: ink,
+              ),
+              SizedBox(width: windows || mac ? 2 : 5),
+              Text(
+                managing ? '完成' : '应用管理',
+                style: TextStyle(
+                  fontSize: mac ? 12 : 13,
+                  color: windows
+                      ? ink.withValues(
+                          alpha: state == WidgetState.pressed ? .45 : .9,
+                        )
+                      : ink,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -720,6 +986,7 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
                 '快速启动',
                 style: TextStyle(
                   fontSize: _compactPreview ? 14 : 15,
+                  height: windows ? 20 / 14 : null,
                   fontWeight: WindowsHome.enabled
                       ? FontWeight.w400
                       : FontWeight.w600,
@@ -728,31 +995,13 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
               ),
             ),
             if (widget.items.isNotEmpty)
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() => _managing = !managing),
-                child: MouseRegion(
+              if (windows)
+                WindowsHomeFeedback(builder: manageButton)
+              else
+                MouseRegion(
                   cursor: SystemMouseCursors.click,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      HomeIcon(
-                        managing ? HomeGlyph.check : HomeGlyph.manageApps,
-                        size: 16,
-                        color: tokens.brandBlue,
-                      ),
-                      SizedBox(width: mac ? 2 : 5),
-                      Text(
-                        managing ? '完成' : '应用管理',
-                        style: TextStyle(
-                          fontSize: mac ? 12 : 13,
-                          color: tokens.brandBlue,
-                        ),
-                      ),
-                    ],
-                  ),
+                  child: manageButton(null),
                 ),
-              ),
           ],
         ),
         SizedBox(
@@ -782,11 +1031,13 @@ class _QuickLaunchTile extends StatefulWidget {
     super.key,
     this.item,
     this.managing = false,
+    this.empty = false,
     required this.onTap,
   });
 
   final QuickLaunchItem? item;
   final bool managing;
+  final bool empty;
   final VoidCallback onTap;
 
   @override
@@ -798,20 +1049,49 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
 
   @override
   Widget build(BuildContext context) {
+    if (WindowsHome.enabled) {
+      return WindowsHomeFeedback(builder: (state) => _tile(context, state));
+    }
+    return MouseRegion(
+      cursor: _compactPreview
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: _tile(context, null),
+    );
+  }
+
+  Widget _tile(BuildContext context, WidgetState? state) {
     final tokens = FarlinkTokens.of(context);
     final item = widget.item;
-    final hover = _hovered && !widget.managing;
+    final windows = WindowsHome.enabled;
+    final hover =
+        (windows ? state == WidgetState.hovered : _hovered) && !widget.managing;
+    final pressed = state == WidgetState.pressed;
+    final empty = windows && widget.empty;
+    final ink = WindowsHome.ink(tokens);
     final face = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         if (item == null)
           SizedBox.square(
-            dimension: _quickLaunchIconSize,
+            dimension: empty ? 48 : _quickLaunchIconSize,
             child: Center(
               child: HomeIcon(
                 HomeGlyph.addApp,
-                size: 48,
-                color: !_compactPreview && hover ? tokens.brandBlue : tokens.textPrimary,
+                size: windows && !empty ? 44 : 48,
+                color: windows
+                    ? ink.withValues(
+                        alpha: pressed
+                            ? .45
+                            : empty && !hover
+                            ? .35
+                            : 1,
+                      )
+                    : !_compactPreview && hover
+                    ? tokens.brandBlue
+                    : tokens.textPrimary,
               ),
             ),
           )
@@ -830,38 +1110,45 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
           overflow: TextOverflow.ellipsis,
           textAlign: TextAlign.center,
           style: TextStyle(
-            fontSize: 13,
+            fontSize: empty ? 12 : 13,
             height: _compactPreview || item != null ? 1.25 : null,
-            color: tokens.textPrimary,
+            color: pressed || (empty && !hover)
+                ? ink.withValues(alpha: pressed ? .45 : .35)
+                : tokens.textPrimary,
           ),
         ),
       ],
     );
-    return MouseRegion(
-      cursor: _compactPreview ? SystemMouseCursors.basic : SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        child: SizedBox(
-          width: _quickLaunchTileWidth,
-          child: Stack(
-            alignment: Alignment.topCenter,
-            clipBehavior: Clip.none,
-            children: [
-              if (_compactPreview)
-                _QuickLaunchHover(hovered: hover, child: face)
-              else
-                face,
-              if (widget.managing)
-                Positioned(
-                  top: -6,
-                  right: (_quickLaunchTileWidth - _quickLaunchIconSize) / 2 - 6,
-                  child: const HomeIcon(HomeGlyph.removeApp, size: 20),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onTap,
+      child: SizedBox(
+        width: _quickLaunchTileWidth,
+        child: Stack(
+          alignment: Alignment.topCenter,
+          clipBehavior: Clip.none,
+          children: [
+            if (_compactPreview)
+              _QuickLaunchHover(
+                hovered: hover,
+                pressed: pressed && !widget.managing,
+                child: face,
+              )
+            else
+              face,
+            if (widget.managing)
+              Positioned(
+                top: windows ? -10 : -6,
+                right: windows
+                    ? 0
+                    : (_quickLaunchTileWidth - _quickLaunchIconSize) / 2 - 6,
+                child: HomeIcon(
+                  HomeGlyph.removeApp,
+                  windowsState: state,
+                  size: windows ? 32 : 20,
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
       ),
     );
@@ -873,17 +1160,25 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
 class _QuickLaunchHover extends StatelessWidget {
   const _QuickLaunchHover({
     required this.hovered,
+    required this.pressed,
     required this.child,
   });
 
   final bool hovered;
+  final bool pressed;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     return AnimatedScale(
-      scale: hovered && !reduceMotion ? 1.08 : 1,
+      scale: reduceMotion
+          ? 1
+          : pressed
+          ? .96
+          : hovered
+          ? 1.08
+          : 1,
       alignment: const Alignment(0, .25),
       duration: reduceMotion
           ? Duration.zero

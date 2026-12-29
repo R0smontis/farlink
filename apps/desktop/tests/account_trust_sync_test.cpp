@@ -10,6 +10,7 @@
 #endif
 
 #include "display_invite.h"
+#include "control_activity.h"
 #include "gui/runtime/account_session_store.h"
 #include "gui/runtime/account_sync_client.h"
 #include "gui/runtime/account_sync_types.h"
@@ -60,6 +61,31 @@ int main() {
   {
     TrustedDevices host(trusted_a, dir_a / "cache");
 
+    // A takeover is signed for the exact waiting admission and the old
+    // tickets. Dropping that field must never turn it into a plain disconnect.
+    const std::string old(64, '1'), pending(64, '2');
+    const nlohmann::json request = {{"from", "100000003"}, {"to", "100000001"},
+        {"to_key", peer_b.PublicKey()}, {"nonce", TrustedDevices::Nonce()},
+        {"takeover", pending}, {"handles", nlohmann::json::array({old})}};
+    const auto encoded = control_activity::Disconnect(request, "100000003", host);
+    Expect(!encoded.empty(), "valid takeover is signed");
+    if (!encoded.empty()) {
+      auto signed_request = nlohmann::json::parse(encoded);
+      const auto sig = signed_request.at("signature").get<std::string>();
+      const auto bytes = control_activity::Transcript(signed_request);
+      const auto expected = nlohmann::json::array({"farlink.control-takeover.v1",
+          "100000003", "100000001", host.PublicKey(), peer_b.PublicKey(),
+          request.at("nonce"), std::to_string(signed_request.at("time").get<int64_t>()),
+          pending, old});
+      Expect(bytes == expected.dump() && TrustedDevices::VerifySignature(host.PublicKey(), bytes, sig),
+             "the client and host use the server transcript");
+      signed_request.erase("takeover");
+      Expect(!TrustedDevices::VerifySignature(host.PublicKey(),
+             control_activity::Transcript(signed_request), sig), "cannot strip the waiting ticket");
+      signed_request["takeover"] = old;
+      Expect(control_activity::Transcript(signed_request).empty(), "cannot target the new viewer");
+    }
+    Expect(control_activity::Disconnect(request, "100000002", host).empty(), "wrong sender");
     // Addressed and legacy server deliveries carry the same signed intent.
     using namespace crossdesk::mobile_controller;
     constexpr int64_t now = 1796000000;
@@ -320,6 +346,7 @@ int main() {
     s.access_token = "tok_access_123";
     s.refresh_token = "tok_refresh_456";
     s.bound_device_id = "100000001";
+    s.control_policy = {false, 19};
     AccountDevice dev;
     dev.device_id = "100000002";
     dev.public_key = peer_c.PublicKey();
@@ -336,6 +363,11 @@ int main() {
 
     Expect(store.Save(s), "AccountSessionStore::Save must succeed");
     const auto loaded = store.Load();
+    Expect(loaded && loaded->control_policy.revision == 19 &&
+           !loaded->control_policy.allow_multi_control, "retain exclusive mode across offline restarts");
+    Expect(AccountControlPolicy::Parse(nullptr).revision == -1 &&
+           AccountControlPolicy::Parse({{"allow_multi_control", 1}, {"revision", 2}}).revision == -1,
+           "legacy and invalid policy data do not enable the switch");
     Expect(loaded.has_value() && loaded->username == "alice" &&
                loaded->devices.size() == 1 && loaded->devices[0].alias == "Lab PC" &&
                loaded->devices[0].wake_mac == dev.wake_mac && !loaded->router_state.router_online &&

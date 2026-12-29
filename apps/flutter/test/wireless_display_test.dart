@@ -6,10 +6,10 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _channel = MethodChannel('cn.farlink.app/native');
-const _mac = '123456789', _mobile = '987654321';
+const _host = '123456789', _mobile = '987654321';
 final _fromKey = 'a' * 64, _toKey = 'b' * 64;
 Map<String, dynamic> _invite(int now, String nonce) => {
-  'from': _mac,
+  'from': _host,
   'to': _mobile,
   'from_key': _fromKey,
   'to_key': _toKey,
@@ -17,46 +17,47 @@ Map<String, dynamic> _invite(int now, String nonce) => {
   'time': now,
 };
 
-CoreSnapshot _snapshot(String platform) => CoreSnapshot(
-  coreLoaded: true,
-  local: LocalDeviceState(
-    deviceId: _mobile,
-    platform: platform,
-    signalConnected: true,
-    serverHost: 'signal.test',
-    serverPort: 443,
-  ),
-  account: AccountState(
-    signedIn: true,
-    username: 'local-test',
-    serverHost: 'signal.test',
-    serverPort: 443,
-    devices: [
-      AccountDeviceEntry(
-        deviceId: _mac,
-        platform: 'macos',
-        publicKey: _fromKey,
-        name: 'Mac',
-        online: true,
-        lastSeen: 0,
-      ),
-      AccountDeviceEntry(
+CoreSnapshot _snapshot(String platform, {String host = 'macos'}) =>
+    CoreSnapshot(
+      coreLoaded: true,
+      local: LocalDeviceState(
         deviceId: _mobile,
         platform: platform,
-        publicKey: _toKey,
-        name: 'Mobile',
-        online: true,
-        lastSeen: 0,
+        signalConnected: true,
+        serverHost: 'signal.test',
+        serverPort: 443,
       ),
-    ],
-  ),
-);
+      account: AccountState(
+        signedIn: true,
+        username: 'local-test',
+        serverHost: 'signal.test',
+        serverPort: 443,
+        devices: [
+          AccountDeviceEntry(
+            deviceId: _host,
+            platform: host,
+            publicKey: _fromKey,
+            name: 'Desktop',
+            online: true,
+            lastSeen: 0,
+          ),
+          AccountDeviceEntry(
+            deviceId: _mobile,
+            platform: platform,
+            publicKey: _toKey,
+            name: 'Mobile',
+            online: true,
+            lastSeen: 0,
+          ),
+        ],
+      ),
+    );
 
 class _Controller extends FarlinkController {
   _Controller(String platform)
     : super(mobilePlatformForTesting: platform, persistLocalUiPrefs: false);
-  void login(String platform) =>
-      state = state.copyWith(snapshot: _snapshot(platform));
+  void login(String platform, String host) =>
+      state = state.copyWith(snapshot: _snapshot(platform, host: host));
   FarlinkAppState get current => state;
   bool trusted = true;
   @override
@@ -65,8 +66,8 @@ class _Controller extends FarlinkController {
       TrustedDeviceEntry(
         publicKey: _fromKey,
         fingerprint: '',
-        name: 'Mac',
-        deviceId: _mac,
+        name: 'Desktop',
+        deviceId: _host,
         source: 'account',
       ),
   ];
@@ -90,9 +91,30 @@ void main() {
     expect(inbox.take(request, s, 100), isNotNull);
     expect(inbox.take(request, s, 101), isNull);
   });
-  for (final platform in ['android', 'ios']) {
+  test('the roster identifies both ends and pins the host platform', () {
+    final invite = {..._invite(100, 'a'), 'platform': 'windows'};
+    final inbox = DisplayInviteInbox();
+    for (final host in ['linux', 'android', 'ios', 'unknown', '']) {
+      expect(inbox.take(invite, _snapshot('android', host: host), 100), isNull);
+    }
+    expect(
+      inbox.take(invite, _snapshot('windows', host: 'windows'), 100),
+      isNull,
+    );
+    final windows = _snapshot('ios', host: 'windows');
+    final accepted = inbox.take(invite, windows, 100)!;
+    expect(accepted.eligible(_snapshot('ios'), 101), isFalse);
+    expect(inbox.take(invite, windows, 101), isNull);
+  });
+
+  for (final (host, platform) in [
+    ('macos', 'android'),
+    ('macos', 'ios'),
+    ('windows', 'android'),
+    ('windows', 'ios'),
+  ]) {
     testWidgets(
-      '$platform retires a display on host close and accepts the next invite',
+      '$platform on $host retires a display on host close and accepts the next invite',
       (tester) async {
         final messenger = tester.binding.defaultBinaryMessenger;
         final calls = <MethodCall>[];
@@ -114,7 +136,7 @@ void main() {
         );
         final ctrl = _Controller(platform);
         await tester.pump();
-        ctrl.login(platform);
+        ctrl.login(platform, host);
         Future<void> emit(String method, Map<String, dynamic> args) async {
           final data = _channel.codec.encodeMethodCall(
             MethodCall(method, args),
@@ -147,12 +169,28 @@ void main() {
           expect(ctrl.current.preparingDisplay, isTrue);
           Future<void> session(Map<String, dynamic> fields) =>
               emit('mobileSession', {'attempt': i, ...fields});
+          final commands = of('mobileCommand');
+          final creates = commands.where(
+            (c) => c.arguments['action'] == 'virtualDisplay',
+          );
           await session({
             'status': 'connected',
-            'platform': 'macos',
+            'platform': host == 'windows' ? 'macos' : 'windows',
             'can_create_virtual_display': true,
           });
-          final commands = of('mobileCommand');
+          expect(creates, hasLength(i - 1));
+          await session({
+            'platform': host,
+            'can_create_virtual_display': false,
+          });
+          expect(creates, hasLength(i - 1));
+          await session({
+            'can_create_virtual_display': true,
+            'virtual_display_limit': 4,
+          });
+          expect(creates, hasLength(i));
+          expect(creates.last.arguments['create'], isTrue);
+          expect(creates.last.arguments.containsKey('mode'), isFalse);
           expect(commands.last.arguments['action'], 'virtualDisplay');
           await session({
             'owned_virtual_keys': ['restored'],
@@ -162,6 +200,16 @@ void main() {
             'created_virtual_key': 'new',
             'owned_virtual_keys': ['restored', 'new'],
           });
+          // Neither a matching physical source nor an out-of-range slot
+          // may substitute for the new, owned mobile display.
+          await session({
+            'display_sources': [
+              {'display_id': 0, 'is_virtual': false, 'display_key': 'new'},
+              {'display_id': 8, 'is_virtual': true, 'display_key': 'new'},
+            ],
+          });
+          expect(commands.last.arguments['action'], 'virtualDisplay');
+          expect(ctrl.current.preparingDisplay, isTrue);
           await session({
             'display_sources': [
               {'display_id': 1, 'is_virtual': true, 'display_key': 'restored'},
@@ -170,17 +218,43 @@ void main() {
           });
           expect(commands.last.arguments['action'], 'display');
           expect(commands.last.arguments['index'], 7);
+          expect(commands.last.arguments['display_key'], 'new');
           expect(ctrl.current.preparingDisplay, isTrue);
           await session({'selectedDisplay': 7, 'width': 1920, 'height': 1080});
           expect(ctrl.current.preparingDisplay, isFalse);
           await emit('mobileSession', {'attempt': i - 1, 'status': 'closed'});
-          expect(ctrl.current.activeSessionId, _mac);
+          expect(ctrl.current.activeSessionId, _host);
           await session({'status': i == 1 ? 'closed' : 'disconnected'});
           expect(ctrl.current.activeSessionId, isNull);
           expect(of('mobileDisconnect'), hasLength(i));
           await invite('$i');
           expect(of('mobileConnect'), hasLength(i));
         }
+        // A rejected create must close the attempt even when a physical
+        // display already has a frame. It must never switch to that screen.
+        await invite('3');
+        await emit('mobileSession', {
+          'attempt': 3,
+          'status': 'connected',
+          'platform': host,
+          'can_create_virtual_display': true,
+          'display_sources': [
+            {'display_id': 0, 'is_virtual': false, 'display_key': 'primary'},
+          ],
+          'width': 1920,
+          'height': 1080,
+        });
+        expect(ctrl.current.preparingDisplay, isTrue);
+        await emit('mobileSession', {
+          'attempt': 3,
+          'virtual_display_error': 'virtual_rejected',
+        });
+        expect(ctrl.current.activeSessionId, isNull);
+        expect(of('mobileDisconnect'), hasLength(3));
+        expect(
+          of('mobileCommand').where((c) => c.arguments['action'] == 'display'),
+          hasLength(2),
+        );
         ctrl.dispose();
         await tester.pump();
         messenger.setMockMethodCallHandler(_channel, null);

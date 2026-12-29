@@ -130,6 +130,7 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
 
 SessionDeviceManager::~SessionDeviceManager() {
 #ifdef __APPLE__
+  audio_start_.Stop(owner_.audio_delivery_mutex_);
   // The game-mode sender thread is joinable; letting it die with the
   // object would be std::terminate, and the capturer must restore the
   // cursor while the object graph is still intact.
@@ -467,9 +468,17 @@ int SessionDeviceManager::InitializeScreenCapturer() {
           return;
         }
 
+#ifdef _WIN32
+        // ScreenCapturerWin already resolves aliases. A hotplug must never
+        // inherit the last frame's (possibly session-private) stream ID.
+        const auto slot = DisplayStreamIndex(display_name ? display_name : "");
+        if (!slot || *slot >= registered_display_stream_count_) return;
+        const std::string stream_id(display_name);
+#else
         const std::string stream_id = ResolveDisplayStreamId(
             display_name, registered_display_stream_count_, -1,
             last_video_frame_stream_id_);
+#endif
         if (stream_id.empty()) {
           if (!invalid_video_stream_id_logged_) {
             LOG_ERROR(
@@ -1030,13 +1039,8 @@ void SessionDeviceManager::SetKeyboardShortcutMode(int mode) {
   }
 }
 
-int SessionDeviceManager::InitializeAudioOutput() {
-  if (output_device_) return 0;
-  const auto now = std::chrono::steady_clock::now();
-  if (now < next_audio_output_retry_) return -1;
-  // A missing/unavailable playback device must not be reopened for every frame.
-  next_audio_output_retry_ = now + std::chrono::seconds(1);
-
+static uint32_t OpenPlaybackDevice() {
+  uint32_t device = 0;
   SDL_AudioSpec desired_out{};
   desired_out.freq = 48000;
   desired_out.format = SDL_AUDIO_S16;
@@ -1045,9 +1049,9 @@ int SessionDeviceManager::InitializeAudioOutput() {
   desired_out.channels = 2;
 
   auto open_device = [&]() {
-    output_device_ = SDL_OpenAudioDevice(
+    device = SDL_OpenAudioDevice(
         SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_out);
-    return output_device_ != 0;
+    return device != 0;
   };
 
   if (!open_device()) {
@@ -1062,27 +1066,76 @@ int SessionDeviceManager::InitializeAudioOutput() {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
       LOG_ERROR("Failed to reinitialize SDL audio with dummy driver: {}",
                 SDL_GetError());
-      return -1;
+      return 0;
     }
     if (!open_device()) {
       LOG_ERROR("Failed to open output stream with dummy driver: {}",
                 SDL_GetError());
-      return -1;
+      return 0;
     }
     LOG_WARN("Audio output disabled, using SDL dummy audio driver");
 #else
     LOG_ERROR("Failed to open output stream: {}", SDL_GetError());
-    return -1;
+    return 0;
 #endif
   }
 
-  if (!SDL_ResumeAudioDevice(output_device_)) {
+  if (!SDL_ResumeAudioDevice(device)) {
     LOG_ERROR("Failed to resume output device: {}", SDL_GetError());
-    DestroyAudioOutput();
-    return -1;
+    SDL_CloseAudioDevice(device);
+    return 0;
   }
-  next_audio_output_retry_ = {};
-  return 0;
+  return device;
+}
+
+bool SessionDeviceManager::EnsureAudioOutput(const std::string& peer,
+                                             const char* pcm, size_t bytes) {
+  if (output_device_) return true;
+#ifdef __APPLE__
+  if (audio_start_.pending()) {
+    audio_start_.Enqueue(peer, pcm, bytes);
+    return false;
+  }
+#else
+  (void)peer;
+  (void)pcm;
+  (void)bytes;
+#endif
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next_audio_output_retry_) return false;
+  next_audio_output_retry_ = now + std::chrono::seconds(1);
+#ifdef __APPLE__
+  // CoreAudio can take seconds to start the first AudioQueue. The incoming
+  // audio callback shares its ICE event loop with video, control and RTCP.
+  if (audio_start_.Start(owner_.audio_delivery_mutex_, OpenPlaybackDevice,
+                         [this](uint32_t device, DeferredAudioOpen::Frames frames) {
+    if (!device) {
+      next_audio_output_retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      return;
+    }
+    next_audio_output_retry_ = {};
+    if (frames.empty()) {
+      SDL_CloseAudioDevice(device);
+      return;
+    }
+    output_device_ = device;
+    for (const auto& [remote, queue] : frames) {
+      for (const auto& frame : queue) {
+        if (!output_device_) return;
+        PutAudio(remote, frame.data(), frame.size());
+      }
+    }
+  })) {
+    audio_start_.Enqueue(peer, pcm, bytes);
+  } else {
+    LOG_WARN("Unable to start the audio output worker");
+  }
+  return false;
+#else
+  output_device_ = OpenPlaybackDevice();
+  if (output_device_) next_audio_output_retry_ = {};
+  return output_device_ != 0;
+#endif
 }
 
 int SessionDeviceManager::DestroyAudioOutput() {
@@ -1098,6 +1151,9 @@ int SessionDeviceManager::DestroyAudioOutput() {
 }
 
 void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
+#ifdef __APPLE__
+  audio_start_.Forget(remote_id);
+#endif
   const auto found = output_streams_.find(remote_id);
   if (found == output_streams_.end()) return;
   SDL_DestroyAudioStream(found->second);
@@ -1123,13 +1179,12 @@ void SessionDeviceManager::SetAudioVolume(const std::string& remote_id,
 void SessionDeviceManager::PushAudio(const std::string& remote_id,
                                      const char *data, size_t size) {
   if (!data || size == 0 || owner_.unattended_host_) return;
-  if (InitializeAudioOutput() != 0) return;
   // Channel count is self-describing in the frame size: exactly one 10 ms
   // frame per push — 960 bytes mono or 1920 bytes stereo. A peer's
   // negotiated format never changes mid-session, so the stream input format
   // created here stays valid for the session's lifetime.
   const int channels = AudioFrameChannels(size);
-  auto found = output_streams_.find(remote_id);
+  const auto found = output_streams_.find(remote_id);
   if (found != output_streams_.end()) {
     SDL_AudioSpec src{}, dst{};
     if (SDL_GetAudioStreamFormat(found->second, &src, &dst) &&
@@ -1140,10 +1195,15 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
       LOG_WARN("Audio channel count changed for {}; rebuilding stream",
                remote_id);
       ClearAudio(remote_id);
-      if (InitializeAudioOutput() != 0) return;
-      found = output_streams_.end();
     }
   }
+  if (EnsureAudioOutput(remote_id, data, size)) PutAudio(remote_id, data, size);
+}
+
+void SessionDeviceManager::PutAudio(const std::string& remote_id,
+                                    const char* data, size_t size) {
+  const int channels = AudioFrameChannels(size);
+  auto found = output_streams_.find(remote_id);
   if (found == output_streams_.end()) {
     SDL_AudioSpec spec{};
     spec.freq = 48000;
@@ -1183,9 +1243,26 @@ void SessionDeviceManager::UpdateInteractions() {
   // Restore the previous session's modes and apply the new controller's saved
   // selections before starting capture or allowing an early input return.
   owner_.HandleDisplayResolutionChanges();
-  const auto lock_transition = screen_lock_monitor_.Poll();
+  ScreenLockMonitor::Transition lock_transition;
+#ifdef __APPLE__
+  // A controller has no host capture to guard. Use the background OS sample
+  // instead of blocking its input loop on CGSessionCopyCurrentDictionary.
+  // Re-check immediately and synchronously when any incoming peer appears.
+  bool hosting = true;
+  if (owner_.mac_permission_status_initialized_ && !owner_.screen_capturer_is_started_) {
+    std::shared_lock lock(owner_.connection_status_mutex_);
+    hosting = !owner_.incoming_sessions_.rows().empty();
+  }
+  if (!hosting) {
+    screen_lock_monitor_.ResetThrottle();
+    lock_transition = screen_lock_monitor_.Observe(owner_.mac_session_lock_);
+  } else
+#endif
+  {
+    lock_transition = screen_lock_monitor_.Poll();
+  }
+  host_screen_locked_.store(screen_lock_monitor_.IsLocked(), std::memory_order_relaxed);
   if (lock_transition.became_locked || lock_transition.became_unlocked) {
-    host_screen_locked_.store(lock_transition.became_locked, std::memory_order_relaxed);
     force_keyframe_on_next_frame_.store(true, std::memory_order_release);
     LOG_INFO("Host screen {}", lock_transition.became_locked ? "locked" : "unlocked");
   }
@@ -1594,40 +1671,41 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
         if (!ready) {
           LOG_WARN("Session virtual display creation failed: {}", error);
         } else if (!release_requested() &&
-                   (!capturer || !capturer->BindSessionVirtualDisplay(device))) {
+                   (!capturer || !capturer->BindSessionVirtualDisplay(device, key))) {
           LOG_WARN("Session virtual display is not available to capture");
           ready = false;
         }
       }
-      bool need_release = false;
       {
         std::lock_guard lock(session_virtual_mutex_);
         auto it = session_virtual_items_.find(job.id);
-        if (it == session_virtual_items_.end() || it->second.release_requested) {
-          if (it != session_virtual_items_.end()) {
-            it->second.phase = SessionVirtualPhase::releasing;
-            if (!key.empty()) it->second.key = key;
-          }
-          need_release = !key.empty();
-        } else {
-          if (ready) it->second.key = key;
-          it->second.phase = ready ? SessionVirtualPhase::ready : SessionVirtualPhase::failed;
-          if (!ready && !key.empty()) need_release = true;
+        if (ready && it != session_virtual_items_.end() && !it->second.release_requested) {
+          it->second.key = key;
+          it->second.phase = SessionVirtualPhase::ready;
+          continue;
         }
       }
-      if (need_release) {
+      // Keep the ticket in 'creating' until rollback finishes. A disconnect
+      // can cancel a queued create before it ever gets a native display key.
+      bool removed = true;
+      if (!key.empty()) {
         if (capturer && capturer->UnbindSessionVirtualDisplay(key)) {
           session_virtual_capture_reset_ = true;
         }
         std::string rel_err;
-        const bool removed = session_virtual_display_.ReleaseKey(key, &rel_err);
+        removed = session_virtual_display_.ReleaseKey(key, &rel_err);
         if (!removed) LOG_WARN("Session virtual display rollback failed: {}", rel_err);
-        std::lock_guard lock(session_virtual_mutex_);
-        auto it = session_virtual_items_.find(job.id);
-        if (it != session_virtual_items_.end() && it->second.release_requested) {
-          if (removed) session_virtual_items_.erase(it);
-          else it->second.phase = SessionVirtualPhase::stalled;
-        }
+      }
+      std::lock_guard lock(session_virtual_mutex_);
+      auto it = session_virtual_items_.find(job.id);
+      if (it == session_virtual_items_.end()) continue;
+      if (!removed) {
+        it->second.key = key;  // Retry only this output on the release tick.
+        it->second.phase = SessionVirtualPhase::stalled;
+      } else if (it->second.release_requested) {
+        session_virtual_items_.erase(it);
+      } else {
+        it->second.phase = SessionVirtualPhase::failed;
       }
     } else {
       if (capturer && capturer->UnbindSessionVirtualDisplay(job.key)) {
@@ -1695,7 +1773,9 @@ bool SessionDeviceManager::BindSessionVirtualDisplay(uint32_t id, std::string& k
 bool SessionDeviceManager::SessionVirtualDisplayFailed(uint32_t id) {
   std::lock_guard lock(session_virtual_mutex_);
   auto it = session_virtual_items_.find(id);
-  return it != session_virtual_items_.end() && it->second.phase == SessionVirtualPhase::failed;
+  return it != session_virtual_items_.end() &&
+         (it->second.phase == SessionVirtualPhase::failed ||
+          it->second.phase == SessionVirtualPhase::stalled);
 }
 
 void SessionDeviceManager::ReleaseSessionVirtualDisplay(uint32_t id) {
@@ -1834,6 +1914,9 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
+#ifdef __APPLE__
+  audio_start_.Stop(owner_.audio_delivery_mutex_);
+#endif
 #ifdef _WIN32
   ShutdownSuperScreen();
   // The worker uses the capturer; let it unplug the output before both go.

@@ -28,11 +28,13 @@ class MobileAccountDeviceSync {
     required this.devices,
     this.routerOnline = false,
     this.onlineRouterCount = 0,
+    this.controlPolicy,
   });
 
   final List<AccountDeviceEntry> devices;
   final bool routerOnline;
   final int onlineRouterCount;
+  final AccountControlPolicy? controlPolicy;
 }
 
 class MobileAccountSession {
@@ -44,6 +46,7 @@ class MobileAccountSession {
     required this.refreshToken,
     this.routerOnline = false,
     this.onlineRouterCount = 0,
+    this.controlPolicy,
     this.devices = const [],
   });
 
@@ -54,6 +57,7 @@ class MobileAccountSession {
   final String refreshToken;
   final bool routerOnline;
   final int onlineRouterCount;
+  final AccountControlPolicy? controlPolicy;
   final List<AccountDeviceEntry> devices;
 
   MobileAccountSession copyWith({
@@ -61,6 +65,8 @@ class MobileAccountSession {
     String? refreshToken,
     bool? routerOnline,
     int? onlineRouterCount,
+    AccountControlPolicy? controlPolicy,
+    bool replacePolicy = false,
     List<AccountDeviceEntry>? devices,
   }) => MobileAccountSession(
     host: host,
@@ -70,6 +76,7 @@ class MobileAccountSession {
     refreshToken: refreshToken ?? this.refreshToken,
     routerOnline: routerOnline ?? this.routerOnline,
     onlineRouterCount: onlineRouterCount ?? this.onlineRouterCount,
+    controlPolicy: replacePolicy ? controlPolicy : controlPolicy ?? this.controlPolicy,
     devices: devices ?? this.devices,
   );
 
@@ -82,6 +89,7 @@ class MobileAccountSession {
     'refresh_token': refreshToken,
     'router_online': routerOnline,
     'online_router_count': onlineRouterCount,
+    if (controlPolicy != null) 'control_policy': controlPolicy!.toJson(),
     'devices': [
       for (final d in devices)
         {
@@ -161,6 +169,7 @@ class MobileAccountSession {
         refreshToken: refreshToken,
         routerOnline: map['router_online'] == true || onlineRouterCount > 0,
         onlineRouterCount: onlineRouterCount,
+        controlPolicy: AccountControlPolicy.parse(map['control_policy']),
         devices: devices,
       );
     } catch (_) {
@@ -364,6 +373,7 @@ class MobileAccountClient {
         devices: devicesRes.data?.devices ?? const [],
         routerOnline: devicesRes.data?.routerOnline ?? false,
         onlineRouterCount: devicesRes.data?.onlineRouterCount ?? 0,
+        controlPolicy: devicesRes.data?.controlPolicy,
       ),
     );
   }
@@ -499,8 +509,36 @@ class MobileAccountClient {
         devices: devices,
         routerOnline: routerOnline,
         onlineRouterCount: onlineRouterCount,
+        controlPolicy: AccountControlPolicy.parse(res.data!['control_policy']),
       ),
     );
+  }
+
+  static Future<MobileAccountResult<AccountControlPolicy>> setControlPolicy({
+    required MobileAccountSession session,
+    required AccountControlPolicy change,
+    String trustedPem = '',
+    String trustedFingerprint = '',
+  }) async {
+    final res = await _request(
+      host: session.host,
+      port: session.port,
+      method: 'PUT',
+      path: '/api/v1/account/control-policy',
+      bearerToken: session.accessToken,
+      body: change.toJson(),
+      trustedPem: trustedPem,
+      trustedFingerprint: trustedFingerprint,
+    );
+    if (!res.ok) {
+      return MobileAccountResult(error: res.error, errorCode: res.errorCode, tlsError: res.tlsError);
+    }
+    final policy = AccountControlPolicy.parse(res.data);
+    if (policy == null || policy.allowMultiControl != change.allowMultiControl ||
+        policy.revision != change.revision + 1) {
+      return const MobileAccountResult(errorCode: 'invalid_control_policy');
+    }
+    return MobileAccountResult(data: policy);
   }
 
   static Future<MobileAccountResult<void>> updateDevice({

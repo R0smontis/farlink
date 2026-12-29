@@ -1454,7 +1454,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       // original speaker state restores when the last requester unmutes or
       // disconnects, so a mute can never outlive its session.
       if (viewer || source_id != runtime->control_data_label_ || !runtime->IsAuthorizedController(remote_id) ||
-          !runtime->ControllerWantsVideo(remote_id)) return;
+          !runtime->ControllerCanInteract(remote_id)) return;
       runtime->ApplyHostMuteCommand(remote_id, remote_action.a);
     }
   }
@@ -1466,7 +1466,11 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   const bool power = remote_action.type == ControlType::service_command &&
       (remote_action.c.flag == ServiceCommandFlag::shutdown ||
        remote_action.c.flag == ServiceCommandFlag::reboot);
-  if (!power && !ControllerWantsVideo(remote_id)) return InputOutcome::ignored;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    if (incoming_sessions_.WatchOnly(remote_id) ||
+        (!power && !incoming_sessions_.WantsVideo(remote_id))) return InputOutcome::ignored;
+  }
   if (remote_action.type == ControlType::text_input) {
     return keyboard_.ApplyRemoteText(remote_id, remote_action.text);
   }

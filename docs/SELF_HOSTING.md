@@ -6,11 +6,23 @@ CrossDesk 的信令服务与 TURN 中继由独立的 [CrossDesk Server](https://
 
 Farlink 的设备 ID 模式需要你配置自己的信令服务。两端填写同一服务器地址和端口。升级到要求设备身份认证的新版客户端前，请先更新服务端。
 
+### Farlink 信令服务的 IPv6 地址发现
+
+使用本仓库的 [Go 服务端](../server/cmd/farlink-server) 时，可以在 JSON 配置中设置 `ipv6_stun_urls`。例如，在现有配置里加入这一项，并填入自己信任的、提供 IPv6 的 STUN 主机和端口。
+
+```json
+{
+  "ipv6_stun_urls": ["stun:stun.example.org:3478"]
+}
+```
+
+服务端每 5 分钟在后台解析 AAAA，最多补充两个 IPv6 地址，保留原有 IPv4 地址的顺序。最多下发 8 个 STUN 端点。解析失败时已有结果最多保留 15 分钟。客户端仍需能够直接访问这些端点。这个选项适用于网关提供 NAT66 但本地 DNS 不返回 AAAA 的场景，无法为禁用 IPv6 的设备提供公网路由。省略该项即可关闭补充解析。
+
 ## 1. 部署服务端
 
 以下步骤面向已安装 Docker Engine 和 Compose 插件的 Linux 服务器；先确认 `docker compose version` 可用。当前 Compose 使用主机网络，分别运行信令服务和 Coturn。
 
-低带宽 VPS 适合承载 ID 信令和 STUN 地址发现。P2P 建连成功后，音视频在设备之间传输。在两端选择 **设置 → 高级设置 → 设备 ID 连接策略 → 仅直连**，两端只提供直连候选，打洞失败时会话连接失败。需要中继时可选择 **自动（直连优先）**。经过 TURN 的所有会话共享 VPS 的公网出口，码率还要给音频和协议开销留出余量。同一局域网内用 IP 直连无需部署云服务。
+低带宽 VPS 适合承载 ID 信令和 STUN 地址发现。P2P 建连成功后，音视频在设备之间传输。在两端选择 **设置 → 高级设置 → 设备 ID 连接策略 → 仅直连**，支持打洞协商的客户端可通过临时 TURN 通道完成握手。远控数据只走直连，打洞失败时会话连接失败。需要中继时可选择 **自动（直连优先）**。经过 TURN 的所有会话共享 VPS 的公网出口，码率还要给音频和协议开销留出余量。同一局域网内用 IP 直连无需部署云服务。
 
 按 [服务端部署文档](https://github.com/kunkundi/crossdesk-server#运行服务)，从其 [Releases](https://github.com/kunkundi/crossdesk-server/releases) 下载 `compose.yaml` 和 `env.example`，放到同一目录。在该目录执行：
 

@@ -46,11 +46,38 @@ enum FarlinkTextureMailboxCheck {
     checkHighRateWakes()
     checkDrawDeadlines()
     checkPullStats()
+    checkPresentationStats()
     checkFrameLifetime()
     checkDetach()
     checkRaces()
     checkTrackingMode()
     print("PASS: macOS texture pacing, teardown and nested menu tracking")
+  }
+
+  private static func checkPresentationStats() {
+    let output = FarlinkSurfaceStats()
+    output.record(0)
+    output.record(.nan)
+    output.record(.infinity)
+    precondition(output.sample(at: 3.05) == nil)
+    // The first callback can arrive last, including across a stats poll.
+    for i in (1...120).reversed() {
+      let time = 2 + Double(i) / 120
+      output.record(time)
+      output.record(time)
+    }
+    output.record(3.02)
+    precondition(output.sample(at: 2.99) == nil)
+    output.record(2)
+    precondition(output.sample(at: 3.051) == 120)
+    precondition(output.sample(at: 4.05) == 1)
+    precondition(output.sample(at: 5.05) == nil)
+    var frames = FarlinkFramePacer<Int>()
+    frames.push(7, layout: nil, at: 0.0)
+    precondition(frames.hasFreshPicture)
+    _ = frames.pull(at: 0.1)
+    frames.redrawIfIdle()
+    precondition(frames.hasPending && !frames.hasFreshPicture)
   }
 
   private static func checkHighRateWakes() {

@@ -52,6 +52,7 @@ class LocalDeviceState {
     this.hostFileTransferAllowed,
     this.microphonePlaybackAllowed,
     this.microphonePlaybackUnavailable,
+    this.microphoneCableWarning,
     this.hostTrueColor444,
     this.hostTrueColorUnavailable,
     this.fileTransferSavePath,
@@ -108,6 +109,7 @@ class LocalDeviceState {
   final bool? hostFileTransferAllowed;
   final bool? microphonePlaybackAllowed;
   final String? microphonePlaybackUnavailable;
+  final String? microphoneCableWarning;
   final bool? hostTrueColor444;
   final String? hostTrueColorUnavailable;
   // An empty path requests the native default. An absent field is unsupported.
@@ -188,6 +190,7 @@ class LocalDeviceState {
       },
       microphonePlaybackAllowed: j['microphone_playback_allowed'] as bool?,
       microphonePlaybackUnavailable: j['microphone_playback_unavailable'] as String?,
+      microphoneCableWarning: j['microphone_cable_warning'] as String?,
       hostTrueColor444: j['host_true_color_444'] as bool?,
       hostTrueColorUnavailable: j['host_true_color_unavailable'] as String?,
       fileTransferSavePath: receivePath is String ? receivePath : null,
@@ -347,6 +350,24 @@ class AccountGroupEntry {
   }
 }
 
+class AccountControlPolicy {
+  const AccountControlPolicy({required this.allowMultiControl, required this.revision});
+  final bool allowMultiControl;
+  final int revision;
+
+  static AccountControlPolicy? parse(Object? raw) {
+    if (raw case {'allow_multi_control': final bool enabled, 'revision': final int revision}
+        when revision >= 0 && revision <= 1 << 53) {
+      return AccountControlPolicy(allowMultiControl: enabled, revision: revision);
+    }
+    return null;
+  }
+
+  Map<String, Object> toJson() => {
+    'allow_multi_control': allowMultiControl, 'revision': revision,
+  };
+}
+
 class AccountState {
   const AccountState({
     this.signedIn = false,
@@ -360,6 +381,7 @@ class AccountState {
     this.totpRequired = false,
     this.routerOnline = false,
     this.onlineRouterCount = 0,
+    this.controlPolicy,
     this.devices = const [],
     this.groups = const [],
   });
@@ -375,6 +397,7 @@ class AccountState {
   final bool totpRequired;
   final bool routerOnline;
   final int onlineRouterCount;
+  final AccountControlPolicy? controlPolicy;
   final List<AccountDeviceEntry> devices;
   final List<AccountGroupEntry> groups;
 
@@ -396,6 +419,7 @@ class AccountState {
       totpRequired: j['totp_required'] as bool? ?? false,
       routerOnline: j['router_online'] == true || onlineCount > 0,
       onlineRouterCount: onlineCount,
+      controlPolicy: AccountControlPolicy.parse(j['control_policy']),
       devices: (j['devices'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(AccountDeviceEntry.fromJson)
@@ -1053,12 +1077,14 @@ class RemoteSessionState {
 
 typedef VideoPullStats = ({
   int fps,
+  int? presentedFps,
   int skipped,
   double? waitMs,
   double? maxGapMs,
 });
 
 String formatVideoPullStats(VideoPullStats stats) => [
+  if (stats.presentedFps case final fps?) '系统呈现 $fps fps',
   if (stats.waitMs case final wait?) '平均等待取帧 ${wait.toStringAsFixed(1)} ms',
   if (stats.maxGapMs case final gap?) '最长取帧间隔 ${gap.toStringAsFixed(1)} ms',
   '取帧前跳过 ${stats.skipped} 帧',
@@ -1220,6 +1246,7 @@ class CoreSnapshot {
     this.incomingConfirmationRequests = const [],
     this.shellDragNotices = const [],
     this.deviceActionResults = const [],
+    this.controlEvents = const [],
   });
 
   final int abiVersion;
@@ -1238,6 +1265,7 @@ class CoreSnapshot {
   final List<RemoteSessionState> sessions;
   final List<Map<String, dynamic>> shellDragNotices;
   final List<Map<String, dynamic>> deviceActionResults;
+  final List<Map<String, dynamic>> controlEvents;
 
   bool _includesAccountDevice(AccountDeviceEntry entry) =>
       entry.deviceId.isNotEmpty && entry.deviceId != local.deviceId;
@@ -1547,6 +1575,9 @@ class CoreSnapshot {
           .map(RemoteSessionState.fromJson)
           .toList(),
       shellDragNotices: (j['shell_drag_notices'] as List<dynamic>? ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .toList(),
+      controlEvents: (j['control_events'] as List<dynamic>? ?? const [])
           .whereType<Map<String, dynamic>>()
           .toList(),
       deviceActionResults:

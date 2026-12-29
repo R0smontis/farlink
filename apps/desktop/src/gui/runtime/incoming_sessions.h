@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace crossdesk {
 
@@ -20,7 +21,10 @@ class IncomingSessions {
     std::chrono::system_clock::time_point started;
     uint64_t clipboard_grant = 0;
     bool clipboard_requested = true;
-    bool watch_only = false;
+    bool watch_only = false; // effective, including a pending takeover
+    bool pending_control = false;
+    Clock::time_point control_deadline{};
+    bool RequestsWatchOnly() const { return watch_only && !pending_control; }
     // Transport admission alone is never a request to capture the desktop.
     bool video = false;
     bool audio = false;
@@ -59,18 +63,54 @@ class IncomingSessions {
     UpdateClipboardGrant(it->second);
     return true;
   }
+  // Disabling concurrent control affects new requests. Existing authorized
+  // sessions keep their grants. Only interactive video occupies a slot.
+  void SetAllowMultiControl(bool allow) { allow_multi_ = allow; }
   bool SetWatchOnly(const std::string& id, bool watch_only) {
     auto it = rows_.find(id);
-    if (it == rows_.end() || it->second.watch_only == watch_only) return false;
-    it->second.watch_only = watch_only;
-    UpdateClipboardGrant(it->second);
+    if (it == rows_.end() || it->second.RequestsWatchOnly() == watch_only) return false;
+    auto& entry = it->second;
+    entry.pending_control = false;
+    entry.watch_only = watch_only;
+    if (!watch_only && entry.video) ReserveInput(entry);
+    UpdateClipboardGrant(entry);
     return true;
+  }
+  // The ordinary disconnect path retires old tickets asynchronously. Until
+  // the slot is actually free a waiting viewer has no input/clipboard grant.
+  std::vector<std::pair<std::string, uint64_t>> ReconcileControl(Clock::time_point now) {
+    std::vector<std::pair<std::string, uint64_t>> expired;
+    Entry* first = nullptr;
+    bool occupied = false;
+    for (auto& [id, entry] : rows_) {
+      if (!entry.video) continue;
+      if (!entry.pending_control) {
+        occupied |= !entry.watch_only;
+      } else if (entry.control_deadline <= now) {
+        if (entry.control_deadline != Clock::time_point::min())
+          expired.emplace_back(id, entry.ticket);
+        entry.control_deadline = Clock::time_point::min();
+      } else if (allow_multi_) {
+        AdmitInput(entry);
+      } else if (!first || entry.ticket < first->ticket) {
+        first = &entry;
+      }
+    }
+    if (!occupied && first) AdmitInput(*first);
+    return expired;
   }
   bool SetMedia(const std::string& id, bool video, bool audio) {
     auto it = rows_.find(id);
     if (it == rows_.end()) return false;
     auto& entry = it->second;
     if (entry.video == video && entry.audio == audio) return false;
+    if (entry.video != video) {
+      if (!video && entry.pending_control) {
+        entry.pending_control = false;
+        entry.watch_only = false;
+      }
+      if (video && !entry.watch_only) ReserveInput(entry);
+    }
     entry.video = video;
     entry.audio = audio;
     UpdateClipboardGrant(entry);
@@ -114,6 +154,20 @@ class IncomingSessions {
   const auto& rows() const { return rows_; }
 
  private:
+  void ReserveInput(Entry& candidate) {
+    if (allow_multi_) return;
+    for (const auto& [id, row] : rows_) {
+      if (&row == &candidate || !row.video || row.watch_only) continue;
+      candidate.pending_control = candidate.watch_only = true;
+      candidate.control_deadline = Clock::now() + std::chrono::seconds(15);
+      return;
+    }
+  }
+  void AdmitInput(Entry& entry) {
+    entry.pending_control = entry.watch_only = false;
+    UpdateClipboardGrant(entry);
+  }
+  bool allow_multi_ = true;
   void UpdateClipboardGrant(Entry& entry) {
     const bool enabled = entry.video && entry.clipboard_requested && !entry.watch_only;
     if (enabled != (entry.clipboard_grant != 0)) entry.clipboard_grant = enabled ? ++next_ : 0;

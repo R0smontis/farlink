@@ -24,6 +24,15 @@ struct ConnectionHistoryStoreTest {
         "start": now - 3612000, "incoming": true,
       ], end: online ? nil : now + Int64(index))!
     }
+    let watch = HistoryEntry([
+      "id": "123456789", "name": "Phone", "kind": "control", "watchOnly": true,
+      "start": now, "incoming": false,
+    ])!
+    let restoredWatch = try JSONDecoder().decode(HistoryEntry.self, from: JSONEncoder().encode(watch))
+    precondition(restoredWatch.typeLabel == "仅观看" && restoredWatch.kind.rawValue == "control")
+    let oldData = Data(#"{"id":"123456789","name":"PC","kind":"control","incoming":true,"start":123}"#.utf8)
+    let oldRow = try JSONDecoder().decode(HistoryEntry.self, from: oldData)
+    precondition(oldRow.typeLabel == "远程控制")
     let preview = archive(preview: true)
     precondition(!preview.rows.isEmpty)
     preview.update(live: [], finished: [row(1)], now: now, persist: true)

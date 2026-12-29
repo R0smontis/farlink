@@ -20,6 +20,9 @@
 namespace crossdesk {
 
 class GuiRuntime;
+namespace gui_detail {
+struct RemoteSession;
+}
 namespace lan {
 struct Session;
 }
@@ -76,6 +79,7 @@ public:
                                 void *user_data);
 
 private:
+  std::shared_ptr<gui_detail::RemoteSession> ControllerSession() const;
   static void DispatchConnectionStatus(MiniRtcConnectionStatus status, const char* id,
                                        size_t size, void* context);
   static void SendClientInfo(MiniRtcPeerPtr* peer, const std::string& client_id);

@@ -68,6 +68,23 @@ int main() {
                    !received_voice.from_json(R"({"type":35,"microphone":{"id":17,"reply":99}})"),
                "invalid microphone consent or status must be rejected");
 
+  using crossdesk::MicrophoneReply;
+  microphone.type = crossdesk::ControlType::microphone_status;
+  for (const auto reason : {MicrophoneReply::cable_input_silent, MicrophoneReply::cable_output_silent,
+                            MicrophoneReply::cable_app_silent}) {
+    microphone.microphone.reply = reason;
+    const auto status = microphone.to_json();
+    ok &= Expect(status.find("\"reply\":4") != std::string::npos &&
+                     received_voice.from_json(status) && received_voice.microphone.id == 17 &&
+                     received_voice.microphone.reply == reason,
+                 "silent route must retain legacy no_output and round-trip its reason");
+  }
+  ok &= Expect(received_voice.from_json(R"({"type":35,"microphone":{"id":17,"reply":4}})") &&
+                   received_voice.microphone.reply == MicrophoneReply::no_output,
+               "legacy no_output must still decode");
+  ok &= Expect(received_voice.from_json(R"({"type":35,"microphone":{"id":17,"reply":2,"silent":"app"}})") &&
+                   received_voice.microphone.reply == MicrophoneReply::playing,
+               "a supplemental silence reason cannot change a different reply");
   crossdesk::RemoteAction unknown_action{};
   unknown_action.type = static_cast<crossdesk::ControlType>(999);
   ok &= Expect(unknown_action.to_json().empty(),

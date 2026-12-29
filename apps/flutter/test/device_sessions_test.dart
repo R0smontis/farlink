@@ -112,7 +112,12 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('已建立远程连接'), findsOneWidget);
-      expect(find.text('Viewer（本机）'), findsOneWidget);
+      expect(find.text('本机正在控制此电脑'), findsOneWidget);
+      expect(find.text('Viewer'), findsNothing);
+      await tester.tap(find.text('被控中'));
+      await tester.pumpAndSettle();
+      expect(find.text('Viewer'), findsOneWidget);
+      expect(find.text('本机'), findsOneWidget);
       expect(find.text('00:01:11'), findsOneWidget);
       await tester.tap(find.text('显示远控窗口'));
       await tester.tap(find.text('断开远控'));
@@ -120,7 +125,7 @@ void main() {
       expect(ctrl.requests, [false, true, true]);
       await tester.tap(find.text('被控中'));
       await tester.pumpAndSettle();
-      expect(find.text('Viewer（本机）'), findsNothing);
+      expect(find.text('Viewer'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );

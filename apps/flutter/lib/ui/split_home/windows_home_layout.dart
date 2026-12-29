@@ -2,11 +2,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/windows_home_svg.dart';
 import 'quick_launch_outline.dart';
 
 /// Windows desktop dimensions are logical pixels. The window caption and
@@ -28,18 +30,71 @@ abstract final class WindowsHome {
 
   static Color chrome(FarlinkTokens tokens) =>
       tokens.sidebarBg == FarlinkTokens.light.sidebarBg
-      ? const Color(0xFFF0F4F7)
+      ? const Color(0xFFF0F5F8)
       : tokens.sidebarBg;
 
   static Color workspace(FarlinkTokens tokens) =>
       tokens.workspaceBg == FarlinkTokens.light.workspaceBg
-      ? const Color(0xFFF7F9FB)
+      ? const Color(0xFFF8FBFD)
       : tokens.workspaceBg;
+
+  // The monochrome SVGs include their own opacity for each state.
+  static Color ink(FarlinkTokens tokens) =>
+      tokens.workspaceBg == FarlinkTokens.light.workspaceBg
+      ? const Color(0xFF000000)
+      : const Color(0xFFFFFFFF);
 
   static Color card(FarlinkTokens tokens) =>
       tokens.workspaceBg == FarlinkTokens.light.workspaceBg
       ? const Color(0xFFFFFFFF)
       : tokens.cardBg;
+}
+
+/// Observe the hit target without competing with its tap, double-click,
+/// focus or scroll recognizers. Only primary presses change the artwork.
+class WindowsHomeFeedback extends StatefulWidget {
+  const WindowsHomeFeedback({super.key, required this.builder});
+
+  final Widget Function(WidgetState? state) builder;
+
+  @override
+  State<WindowsHomeFeedback> createState() => _WindowsHomeFeedbackState();
+}
+
+class _WindowsHomeFeedbackState extends State<WindowsHomeFeedback> {
+  bool _hovered = false;
+  int? _pointer;
+
+  void _release(PointerEvent event) {
+    if (_pointer == event.pointer) setState(() => _pointer = null);
+  }
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+    cursor: SystemMouseCursors.basic,
+    onEnter: (_) => setState(() => _hovered = true),
+    onExit: (_) => setState(() {
+      _hovered = false;
+      _pointer = null;
+    }),
+    child: Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (event) {
+        if (event.buttons == kPrimaryButton) {
+          setState(() => _pointer = event.pointer);
+        }
+      },
+      onPointerUp: _release,
+      onPointerCancel: _release,
+      child: widget.builder(
+        _pointer != null
+            ? WidgetState.pressed
+            : _hovered
+            ? WidgetState.hovered
+            : null,
+      ),
+    ),
+  );
 }
 
 class WindowsQuickLaunchGrid extends StatelessWidget {
@@ -58,10 +113,16 @@ class WindowsQuickLaunchGrid extends StatelessWidget {
     if (empty) {
       final tokens = FarlinkTokens.of(context);
       return CustomPaint(
-        painter: QuickLaunchOutline(tokens.border, dash: 6, radius: 4),
+        painter: QuickLaunchOutline(
+          tokens.workspaceBg == FarlinkTokens.light.workspaceBg
+              ? const Color(0xFFEBEEF0)
+              : tokens.border,
+          dash: 6,
+          radius: 4,
+        ),
         child: SizedBox(
           width: double.infinity,
-          height: 168,
+          height: 170,
           child: Center(child: children.single),
         ),
       );
@@ -111,10 +172,15 @@ class _WindowsDeviceGuideState extends State<WindowsDeviceGuide> {
         children: [
           Padding(
             padding: const EdgeInsets.only(top: 3),
-            child: HomeIcon(
-              HomeGlyph.detail,
-              size: 20,
-              color: tokens.brandBlue,
+            child: WindowsHomeSvg(
+              'add_device_tips',
+              width: 16,
+              height: 16,
+              fallback: HomeIcon(
+                HomeGlyph.detail,
+                size: 16,
+                color: tokens.brandBlue,
+              ),
             ),
           ),
           const SizedBox(width: 8),
@@ -139,6 +205,7 @@ class _WindowsDeviceGuideState extends State<WindowsDeviceGuide> {
                 ),
                 const SizedBox(height: 10),
                 ShadButton.outline(
+                  cursor: SystemMouseCursors.basic,
                   height: 26,
                   foregroundColor: tokens.textPrimary,
                   padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -151,16 +218,22 @@ class _WindowsDeviceGuideState extends State<WindowsDeviceGuide> {
               ],
             ),
           ),
-          ShadIconButton.ghost(
-            onPressed: widget.onDismiss,
-            width: 30,
-            height: 30,
-            padding: EdgeInsets.zero,
-            icon: HomeIcon(
-              HomeGlyph.close,
-              size: 16,
-              color: tokens.textPrimary,
-              semanticLabel: '关闭添加设备提示',
+          WindowsHomeFeedback(
+            builder: (state) => ShadIconButton.ghost(
+              cursor: SystemMouseCursors.basic,
+              onPressed: widget.onDismiss,
+              width: 32,
+              height: 32,
+              hoverBackgroundColor: const Color(0x00000000),
+              pressedBackgroundColor: const Color(0x00000000),
+              padding: EdgeInsets.zero,
+              icon: HomeIcon(
+                HomeGlyph.close,
+                windowsAsset: 'add_dev_close_${WindowsHomeSvg.variant(state)}',
+                size: 32,
+                color: WindowsHome.ink(tokens),
+                semanticLabel: '关闭添加设备提示',
+              ),
             ),
           ),
         ],

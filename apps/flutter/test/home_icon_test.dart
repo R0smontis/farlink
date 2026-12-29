@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/main.dart';
+import 'package:farlink_app/ui/dialogs/file_transfer_dialog.dart';
 import 'package:farlink_app/ui/widgets/home_icon.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -52,7 +53,8 @@ void main() {
     final paths = HomeGlyph.values
         .expand((glyph) => [glyph.assetPath, glyph.macToolbarAsset])
         .whereType<String>()
-        .toSet();
+        .toSet()
+      ..addAll(FileTransferArrow.values.map((arrow) => arrow.assetPath));
     expect(
       manifest.listAssets().where(
         (path) => path.startsWith('assets/home_icons/'),

@@ -113,6 +113,14 @@ DeskHub connections are muted by default. Enable sound with **Select → More �
 
 ## Session controls
 
+**Multiple controllers on one computer**
+
+In **Settings → Security**, set whether multiple devices may control the same computer. This account-wide option defaults to on. Turning it off keeps existing sessions connected. New controllers must take over when a computer is already in use. Viewing and file transfers do not occupy a control slot.
+
+Expand the blue status bar on a device card to see the controllers, aliases, modes and elapsed times. Bring an existing local window to the front without reconnecting. Mutually trusted devices can confirm a takeover. Only the control sessions covered by the confirmation may be ended, and only after authentication succeeds. Cancelling, failing to connect or choosing view-only mode keeps the previous controller connected.
+
+Cross-device status and control policy require a compatible server and updated clients. Offline desktop hosts keep the last synchronized policy until they reconnect.
+
 Each connection opens its own control window. The first connection uses the default window size. Reconnecting restores the last windowed size for that device. You can view multiple devices at once. Focus a window to direct keyboard and mouse input to that device. Closing a control window disconnects that device and leaves the other connections running. If DeskHub is using the device, its preview stays connected. Expand the control bar if it is collapsed, and hover over icons to see their tooltips.
 
 | Control | Action |
@@ -138,7 +146,9 @@ Each connection opens its own control window. The first connection uses the defa
 
 Windows hosts emulate Xbox 360 controllers with an installed [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) driver. The project is [retired](https://docs.nefarius.at/projects/ViGEm/End-of-Life/). Check compatibility before installing. Linux hosts require write access to `/dev/uinput`. macOS hosts require a build signed with Apple's virtual HID entitlement. Farlink leaves drivers and OS permissions under your control. Sticks, triggers, the D-pad and standard buttons are supported. Rumble is currently unavailable.
 
-On a Windows host, install [VB-CABLE](https://vb-audio.com/Cable/) and restart if requested. Keep the actual speakers or headphones as the default playback device. Enable both **CABLE Input** (playback) and **CABLE Output** (recording). Start Farlink as the signed-in user, open **Settings → Security** and allow the controller microphone for this run. On the controller, enable the microphone under **Control Center → Peripherals** and grant the system recording permission. Select **CABLE Output** as the microphone in the host game or meeting app. The Windows route stops when the cable is unavailable. Check the destination before enabling on legacy or non-Windows hosts, which may play voice over speakers.
+On a Windows host, install [VB-CABLE](https://vb-audio.com/Cable/) and restart if requested. Keep the actual speakers or headphones as the default playback device. Enable both **CABLE Input** (playback) and **CABLE Output** (recording). Start Farlink as the signed-in user, open **Settings → Security** and allow the controller microphone for this run. On the controller, enable the microphone under **Control Center → Peripherals** and grant the system recording permission. Select **CABLE Output** as the microphone in the host game or meeting app. The Windows route stops when the cable is unavailable.
+
+If the recording meter stays at zero, check the receiving microphone row in the Windows host’s security settings. **CABLE Input** can be muted even at 100% volume. Confirm **Unmute** on the host to restore this playback endpoint, then retry the controller microphone. Other applications using this cable will also receive sound. If the warning names **CABLE Output** or Farlink, check that specific input or application in Windows sound settings or the volume mixer. Check the destination before enabling on legacy or non-Windows hosts, which may play voice over speakers.
 
 Controller Mouse uses absolute coordinates, draws the remote cursor shape locally and disables automatic pointer lock. Switch back to Smart Mouse for games that lock the camera to the pointer. Smart Mouse checks pointer confinement and recentering. When a Windows game menu hides the system pointer, moving the mouse briefly reveals a local arrow. Host Mouse shows the cursor in the video. The controller remembers the choice per device and hides its local copy when the video already includes the system cursor.
 
@@ -214,9 +224,13 @@ Desktop and native mobile controllers remember confirmed resolutions per remote 
 
 ## Client settings and updates
 
-**Wireless display on macOS**. Sign in to the same account on the same server on both devices. Enable remote assistance and same-account control. Keep the updated mobile app open on an unlocked phone or tablet. On the Mac, click the two-display icon in the upper right and select the online device. Confirm on the Mac if prompted. The mobile app connects and switches to the new extended desktop. Use the layout option to arrange displays or click Disconnect next to the device to end the session. An existing mobile session stays in place.
+**Wireless display.** Sign in to the same account on the same server on your Windows PC or Mac and the mobile device. Enable Remote Assistance and same-account control on the computer. Keep the updated mobile app in the foreground on the unlocked phone or tablet. Click the two-display icon in the upper right on the computer, select the online device and confirm on the computer if prompted. Windows requires a working virtual display driver and both Privacy Screen and Super Screen turned off. A mobile device already in a session keeps its current connection. Use Layout to arrange displays or Disconnect to end the display session.
 
-**Connection history on macOS**. Click the bell to open a separate window. Filter by direction or search by name or device ID. Each account and server has a separate local history with up to 200 completed connections. Clearing history keeps live sessions, devices, passwords and quick launch settings. Service status is in the More menu.
+**Connection history.** Click the bell on Windows, macOS or Linux to open the history window. On Android or iOS, open **Me → Connection History**. Filter by direction or search by device name or ID. Each account and server has a separate local history with up to 200 records. Only established connections are recorded. Deleting an entry or clearing the list preserves active sessions, devices, saved passwords and Quick Launch settings.
+
+**Connection progress.** The highlighted line shows the current step. Steps vary by route, including device ID, direct LAN and relay connections. Android checks signaling when returning to the foreground, when network access resumes and when you start a connection by ID. It wakes a pending retry without replacing a healthy connection. If certificate verification fails, review the certificate under **Me → Signaling Server Settings**.
+
+**Account and services.** Click your desktop avatar to sign in, sync devices or sign out. Open device details to remove a device from the account. On Windows and macOS, open the More menu in the upper right for Service Status, About and Check for Updates.
 
 Open **☰ → Settings**. General, DeskHub and Advanced share a draft. **Save** applies your choices and **Cancel** discards them.
 

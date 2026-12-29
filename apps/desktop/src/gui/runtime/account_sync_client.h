@@ -84,6 +84,7 @@ struct AccountDevicesResult {
   std::vector<AccountDevice> devices;
   AccountSnapshot router_state;
   bool supports_wake_mac = false;
+  AccountControlPolicy control_policy;
 };
 
 struct AccountRouterWakeResult {
@@ -134,6 +135,8 @@ class AccountSyncClient {
   static AccountApiError Logout(const AccountEndpoint& endpoint,
                                 const AccountSession& session);
 
+  static AccountApiError UpdateControlPolicy(const AccountEndpoint& endpoint,
+                                             const std::string& token, const AccountControlPolicy& change);
   static AccountDevicesResult ListDevices(const AccountEndpoint& endpoint,
                                           const std::string& access_token);
 

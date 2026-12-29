@@ -6,6 +6,20 @@ Signaling and TURN deployment are maintained in [CrossDesk Server](https://githu
 
 Farlink requires a configured signaling server for Device ID connections. Configure both ends with the same address and port. Update the server before upgrading clients that require device identity authentication.
 
+### IPv6 discovery on the Farlink signaling server
+
+When using the [Go server in this repository](../server/cmd/farlink-server), add `ipv6_stun_urls` to the JSON configuration. Replace this example with a trusted IPv6-capable STUN host and port.
+
+```json
+{
+  "ipv6_stun_urls": ["stun:stun.example.org:3478"]
+}
+```
+
+The server looks up AAAA records in the background every five minutes and appends up to two IPv6 addresses within the eight-endpoint STUN limit. A cached result expires after 15 minutes. This helps clients behind NAT66 when LAN DNS omits AAAA records. Clients still need IPv6 connectivity. Omit the option to disable the extra lookups.
+
+Direct-only clients may use a temporary TURN path for the handshake and authenticated connectivity checks. Application traffic waits for a direct ICE pair.
+
 ## 1. Deploy the server
 
 These steps target a Linux server with Docker Engine and the Compose plugin installed. Confirm that `docker compose version` works. The current Compose deployment uses host networking and runs signaling and Coturn separately.

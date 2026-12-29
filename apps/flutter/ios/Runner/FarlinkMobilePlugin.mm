@@ -662,7 +662,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     if ([status isEqualToString:@"failed"] || [status isEqualToString:@"disconnected"] ||
         [status isEqualToString:@"closed"]) {
       _connectionPhase = status;
-    } else if (_connected && ![status isEqualToString:@"connecting"]) {
+    } else if (_connected) {
       _connectionPhase = _width > 0 && _height > 0 ? @"connected" : @"waiting_frame";
     } else if (values[@"connection_phase"]) {
       _connectionPhase = values[@"connection_phase"];
@@ -991,7 +991,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     _attempt = attempt;
     _target = target;
     _traversalMode = host.length ? CrossDeskTraversalModeLan : CrossDeskTraversalModeUnknown;
-    _connectionPhase = host.length ? @"lan_connecting" : @"signaling";
+    _connectionPhase = host.length ? @"lan_connecting" :
+        (_deviceID.length && [_signalStatus isEqualToString:@"connected"]) ? @"signaling" : @"signaling_identity";
     _connectionDetail = host.length ? [@"LAN · " stringByAppendingString:target] : @"";
     // A trusted invitation never opens the saved-password store or creates
     // a recent-device record, even while the host is still streaming its main display.
@@ -1039,9 +1040,6 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     [self emitSession:@{@"status": @"connecting", @"privacyAvailable": @NO, @"privacyActive": @NO}];
     if (accountTrustOnly) [_bridge connectToTrustedRemoteID:target];
     else [_bridge connectToRemoteID:target password:_pendingPassword displayResolutions:NSData.data];
-    if (!host.length && [_signalStatus isEqualToString:@"connected"]) {
-      [self emitSession:@{@"connection_phase": @"authenticating"}];
-    }
     result(@(_textureID));
   } else if ([call.method isEqualToString:@"mobileDisconnect"]) {
     NSNumber *attempt = Number(args, @"attempt");
@@ -1060,6 +1058,12 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     _signalStatus = @"closed";
     [self emitSignal];
     result(nil);
+  } else if ([call.method isEqualToString:@"disconnectDeviceControls"]) {
+    if (!_bridge || !IsInteractiveForeground() || ![_deviceID isEqual:args[@"from"]]) {
+      result(@NO);
+    } else {
+      [_bridge disconnectDeviceControls:args completion:^(BOOL sent) { result(@(sent)); }];
+    }
   } else if ([call.method isEqualToString:@"mobileCommand"]) {
     result(@([self command:args]));
   } else result(FlutterMethodNotImplemented);
@@ -1171,9 +1175,24 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   return _bridge && !_attempt && !_connected && _deviceID.length &&
       [_signalStatus isEqualToString:@"connected"] && IsInteractiveForeground();
 }
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveControlActivity:(NSDictionary<NSString *, id> *)activity {
+  if (bridge != _bridge || ![_signalStatus isEqualToString:@"connected"]) return;
+  if ([activity[@"type"] isEqual:@"account_control_policy_changed"])
+    [_channel invokeMethod:@"mobileControlPolicyChanged" arguments:@{}];
+  else if ([_deviceID isEqual:activity[@"to"]])
+    [_channel invokeMethod:@"mobileControlActivity" arguments:activity];
+}
+
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveDisplayInvite:(NSDictionary<NSString *, id> *)invite {
   if (bridge != _bridge || ![self canAcceptDisplayInvite] || ![_deviceID isEqual:invite[@"to"]]) return;
   [_channel invokeMethod:@"mobileDisplayInvite" arguments:invite];
+}
+// These two delegate callbacks belong to the long-lived identity peer only.
+// Once a controller starts, identity reconnects must not rewind its progress.
+- (void)advanceIdentityProgress {
+  if (_attempt && !_connected && [_connectionPhase isEqualToString:@"signaling_identity"] &&
+      _deviceID.length && [_signalStatus isEqualToString:@"connected"])
+    [self emitSession:@{@"connection_phase": @"signaling"}];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeSignalState:(CrossDeskSignalState)state {
   if (bridge != _bridge) return;
@@ -1186,17 +1205,13 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     default: _signalStatus = @"failed"; break;
   }
   [self emitSignal];
-  if (_attempt && !_connected && ![_previewDevice[@"lan"] boolValue]) {
-    if (state == CrossDeskSignalStateConnected && [_connectionPhase isEqualToString:@"signaling"])
-      [self emitSession:@{@"connection_phase": @"authenticating"}];
-    else if (state == CrossDeskSignalStateReconnecting)
-      [self emitSession:@{@"connection_phase": @"signaling"}];
-  }
+  [self advanceIdentityProgress];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didProvisionIdentity:(NSString *)identity {
   if (bridge != _bridge) return;
   _deviceID = [[identity componentsSeparatedByString:@"@"] firstObject];
   [self emitSignal];
+  [self advanceIdentityProgress];
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didChangeIdentityStorageError:(BOOL)hasError {
   if (bridge != _bridge || !hasError) return;
@@ -1225,6 +1240,9 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     [_bridge setAudioEnabled:[self enableAudio]];
     [self emitSession:@{@"status": @"connected"}];
   } else if (state == CrossDeskConnectionStateConnecting || state == CrossDeskConnectionStateGathering) {
+    // A late negotiation callback would otherwise undo 'connected'. A second
+    // Connected event is ignored above, so the viewport could remain stuck.
+    if (_connected) return;
     NSString *phase = state == CrossDeskConnectionStateGathering ? @"gathering" :
         _traversalMode == CrossDeskTraversalModeRelay ? @"turn_connecting" : @"ice_checking";
     [self emitSession:@{@"status": @"connecting", @"connection_phase": phase}];
@@ -1293,6 +1311,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   if (bridge != _bridge || !_attempt) return;
   NSDictionary *envelope = [NSJSONSerialization JSONObjectWithData:message options:0 error:nil];
   if (![envelope isKindOfClass:NSDictionary.class]) return;
+  NSString *pinnedKey = _accountTrustOnly && !_awaitingDisplay
+      ? Text([_displays sourceAt:_displays.selected], @"display_key") : nil;
   NSDictionary *info = envelope[@"host_info"];
   if ([info isKindOfClass:NSDictionary.class]) {
     NSString *mac = Text(info, @"mac_address");
@@ -1307,10 +1327,20 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   } else if ([envelope[@"display_resolutions"] isKindOfClass:NSArray.class]) {
     [_displays updateResolutions:envelope[@"display_resolutions"]];
   } else return;
-  // Hot unplug may leave a hole at slot zero. Fall back to a bound stream.
-  if (!_awaitingDisplay && ![_displays sourceAt:_displays.selected] && [_displays sourceAt:_displays.firstSlot] &&
-      !_watchOnly && !_viewOnlyLocked && (!_accountTrustOnly || IsInteractiveForeground()))
+  // A hotplug can reuse a slot or leave stale geometry without a key.
+  // Only an ordinary viewer may follow the first remaining stream.
+  if (pinnedKey) {
+    NSDictionary *source = [_displays sourceAt:_displays.selected];
+    if (!pinnedKey.length || ![pinnedKey isEqual:source[@"display_key"]] ||
+        [source[@"is_virtual"] isEqual:@NO] ||
+        ![[_displays snapshot][@"owned_virtual_keys"] containsObject:pinnedKey]) {
+      [self endSession:YES];
+      return;
+    }
+  } else if (!_accountTrustOnly && !_awaitingDisplay && !_watchOnly && !_viewOnlyLocked &&
+             ![_displays sourceAt:_displays.selected] && [_displays sourceAt:_displays.firstSlot]) {
     [self selectDisplay:_displays.firstSlot];
+  }
   // didReceiveHostName publishes the combined host and topology event.
   if (!info) [self emitSession:[_displays snapshot]];
 }
@@ -1394,12 +1424,24 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   _localDecoder = decoder;
   [self emitCodecStats];
   NSString *traversal = stats.traversalMode == CrossDeskTraversalModeLan ? @"lan" : stats.traversalMode == CrossDeskTraversalModeDirect ? @"direct" : stats.traversalMode == CrossDeskTraversalModeRelay ? @"relay" : @"unknown";
+  // CrossDeskRTCBridge only forwards statistics from the active controller.
+  // MiniRTC's initial login report has no route, traffic, endpoints or RTT.
+  // The bridge queues Join during controller creation. Neither a LAN peer
+  // nor later empty reports during ICE should enter this phase.
+  if (!_connected && ([_connectionPhase isEqualToString:@"signaling"] ||
+                      [_connectionPhase isEqualToString:@"signaling_identity"]) &&
+      stats.traversalMode == CrossDeskTraversalModeUnknown && stats.rttMilliseconds < 0 &&
+      !stats.total.inboundBitrate && !stats.total.outboundBitrate &&
+      !localEndpoint.length && !remoteEndpoint.length)
+    _connectionPhase = @"requesting";
   if (stats.traversalMode != CrossDeskTraversalModeUnknown) {
     _traversalMode = stats.traversalMode;
     NSString *route = stats.traversalMode == CrossDeskTraversalModeRelay ? @"TURN relay" :
         stats.traversalMode == CrossDeskTraversalModeLan ? @"LAN" : @"P2P direct";
     _connectionDetail = remoteEndpoint.length ? [NSString stringWithFormat:@"%@ · %@", route, remoteEndpoint] : route;
-    if (!_connected && stats.traversalMode == CrossDeskTraversalModeRelay) _connectionPhase = @"turn_connecting";
+    if (!_connected && ([_connectionPhase isEqualToString:@"ice_checking"] ||
+                        [_connectionPhase isEqualToString:@"turn_connecting"]))
+      _connectionPhase = stats.traversalMode == CrossDeskTraversalModeRelay ? @"turn_connecting" : @"ice_checking";
   }
   [self emitSession:@{@"traversal": traversal, @"rtt_ms": @(stats.rttMilliseconds),
       @"video_bitrate_bps": @(stats.video.inboundBitrate), @"video_loss": @(stats.video.lossRate),

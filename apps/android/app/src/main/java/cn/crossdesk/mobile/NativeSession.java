@@ -52,10 +52,12 @@ final class NativeSession implements AutoCloseable {
         default void controlFeedback(String message) { }
         default void privacyChanged() { }
         default void displayResolutionFailed(long requestId) { }
+        default void authenticating() { }
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
         default void presence(JSONObject message) { }
         default void displayInvite(JSONObject invite) { }
+        default void controlActivity(JSONObject activity) { }
         default void passwordRejected(String reason) { ended(reason); }
         default void connectionState(int state) { status(L10n.tr("正在建立安全连接…")); }
     }
@@ -160,6 +162,18 @@ final class NativeSession implements AutoCloseable {
     void setLocalDeviceId(String deviceId) { localDeviceId = deviceId; }
     void connectAs(String deviceId) {
         if (!direct && !remote.isEmpty() && !deviceId.isEmpty()) execute(() -> join(deviceId));
+    }
+    // The same RTC executor serializes this hint with nCreate/nConnect and
+    // nDestroy. Never use it on LAN peers or an established media session.
+    void resumeSignal() {
+        if (direct || !started || closed || connected) return;
+        execute(() -> {
+            if (handle == 0 || connected) return;
+            int action = nResumeSignal(handle);
+            if (action > 0) android.util.Log.i("FarlinkSignal",
+                    (remote.isEmpty() ? "identity" : "viewer") +
+                    (action == 1 ? " retry_woken" : " heartbeat_requested"));
+        });
     }
     boolean isClosed() { return closed; }
     boolean identityOnline(String id) {
@@ -395,7 +409,7 @@ final class NativeSession implements AutoCloseable {
         // Capture the surface identity on the render callback, before this
         // event can queue behind a Surface replacement on the RTC executor.
         final long renderGeneration = type == 5 ? surfaceGeneration : 0;
-        final Listener inviteTarget = type == 12 ? listener : null;
+        final Listener inviteTarget = type == 12 || type == 14 ? listener : null;
         execute(() -> {
             String value = new String(bytes, StandardCharsets.UTF_8);
             try {
@@ -409,16 +423,22 @@ final class NativeSession implements AutoCloseable {
                 }
                 if (type == 6) { ui(() -> listener.clipboard(value)); return; }
                 JSONObject event = new JSONObject(value);
-                if (type == 12) {
+                if (type == 12 || type == 14) {
                     long generation = event.getLong("generation");
-                    JSONObject invite = event.getJSONObject("invite");
+                    JSONObject invite = event.getJSONObject(type == 12 ? "invite" : "activity");
                     String id = publicDeviceId;
+                    final boolean policy = type == 14 && "account_control_policy_changed".equals(invite.opt("type"));
                     if (!identityOnline(id) || generation != signalGeneration ||
-                            !id.equals(invite.opt("to"))) return;
+                            (!policy && !id.equals(invite.opt("to")))) return;
                     ui(() -> {
-                        if (identityOnline(id) && generation == signalGeneration &&
-                                inviteTarget == listener) inviteTarget.displayInvite(invite);
+                        if (!identityOnline(id) || generation != signalGeneration || inviteTarget != listener) return;
+                        if (type == 12) inviteTarget.displayInvite(invite);
+                        else inviteTarget.controlActivity(invite);
                     });
+                    return;
+                }
+                if (type == 13 && !remote.isEmpty() && !direct && !connected) {
+                    ui(() -> listener.authenticating());
                     return;
                 }
                 if (type == 11) {
@@ -440,7 +460,7 @@ final class NativeSession implements AutoCloseable {
                     }
                     if (status == 6) fail(L10n.tr("服务器 TLS 证书校验失败"));
                     else if (status == 2) fail(L10n.tr("服务器登录失败，请检查服务器地址和网络"));
-                    else if (status >= 3 && connected) fail(L10n.tr("信令连接中断，请重新连接"));
+                    else if (status == 5 || (status >= 3 && connected)) fail(L10n.tr("信令连接中断，请重新连接"));
                     else if (!remote.isEmpty() && (status == 0 || status == 4)) ui(() -> listener.status(L10n.tr("正在连接信令服务器…")));
                 } else if (type == 2) {
                     int status = event.getInt("status");
@@ -563,6 +583,18 @@ final class NativeSession implements AutoCloseable {
     }
     void rememberDisplayResolution(String displayKey,RemoteDisplayResolutions.Mode mode){
         if(!closed&&connected)resolutionStore.remember(host,port,remote,displayKey,mode);
+    }
+    boolean disconnectDeviceControls(JSONObject request) {
+        String id = publicDeviceId;
+        if (!identityOnline(id) || !id.equals(request.opt("from"))) return false;
+        long generation = signalGeneration;
+        byte[] bytes = request.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 4096) return false;
+        execute(() -> {
+            if (identityOnline(id) && generation == signalGeneration && handle != 0)
+                nControlDisconnect(handle, id, bytes);
+        });
+        return true;
     }
     void presenceRequest(JSONArray ids){
         // Own the caller's list before crossing to the serialized RTC executor.
@@ -774,6 +806,7 @@ final class NativeSession implements AutoCloseable {
     private static native String nTrustInfo(String seed, String deviceId, byte[] label);
     private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
+    private static native int nResumeSignal(long handle);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode, boolean accountTrustOnly);
     private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel);
@@ -785,6 +818,7 @@ final class NativeSession implements AutoCloseable {
     private static native void nWatchOnly(long handle, boolean enabled);
     private static native boolean nDisplayResolution(long handle,int displayId,String displayKey,int width,int height,long requestId);
     private static native boolean nVideoSettings(long handle,int quality,int frameRate,int preference,long requestId);
+    private static native boolean nControlDisconnect(long handle, String local, byte[] request);
     private static native boolean nPresenceRequest(long handle,byte[] data);
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);

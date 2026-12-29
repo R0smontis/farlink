@@ -8,6 +8,9 @@
 #define _GUI_RUNTIME_H_
 
 #include <atomic>
+#ifdef _WIN32
+#include "features/devices/virtual_microphone.h"
+#endif
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -178,13 +181,14 @@ class GuiRuntime : protected gui_detail::GuiState {
   void WithdrawMicrophonePlayback(const std::string& id = {}, PeerEventHandler* source = nullptr);
   void SetMicrophonePlaybackAllowed(bool enabled);
   bool MicrophonePlaybackSupported() const;
-  bool CanReceiveVoice(const std::string& id) {
+  bool ControllerCanInteract(const std::string& id) {
     std::shared_lock lock(connection_status_mutex_);
     return incoming_sessions_.WantsVideo(id) && !incoming_sessions_.WatchOnly(id);
   }
+  bool CanReceiveVoice(const std::string& id) { return ControllerCanInteract(id); }
   bool SuppressSystemAudioForVoice() const;
   const char* MicrophonePlaybackUnavailable() const;
-  static const char* MicrophoneInputUnavailable(bool may_request = false);
+  const char* MicrophoneInputUnavailable(bool may_request = false);
   int SendMicrophoneControl(RemoteSession& session, uint32_t id, bool enabled);
   void SendMicrophoneStatus(const std::string& id, uint32_t request, MicrophoneReply status);
   // UI thread: mute this receiver without stopping audio for other controllers.
@@ -443,6 +447,10 @@ class GuiRuntime : protected gui_detail::GuiState {
   void ReceiveAccountServerEvent(const AccountServerEvent& event, const PeerEventHandler& source);
   void ApplyAccountServerEventLocked(const AccountServerEvent& event);
   void AccountSignalChanged(bool connected, const PeerEventHandler* source);
+  void TickControlActivity();
+  bool RequestControlDisconnect(const nlohmann::json& request);
+  void ReceiveControlSignal(const nlohmann::json& message, const PeerEventHandler& source);
+  void AppendControlEvents(nlohmann::json& snapshot);
   bool HandleAccountEvents();
   void StartAccountLogin(const std::string& username, const std::string& password,
                          const std::string& totp_code);
@@ -450,6 +458,8 @@ class GuiRuntime : protected gui_detail::GuiState {
                             const std::string& username,
                             const std::string& password);
   void StartAccountSync();
+  bool StartControlPolicyUpdate(AccountControlPolicy change);
+  AccountControlPolicy ControlPolicy() const;
   void StartAccountLogout();
   void StartAccountRevokeDevice(const std::string& device_id);
   void StartAccountSetHostAutoTrust(bool enabled);
@@ -479,17 +489,35 @@ class GuiRuntime : protected gui_detail::GuiState {
 
   mutable std::mutex server_capabilities_mutex_;
   ServerCapabilities server_capabilities_;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   // The host identity peer is the only source of invite delivery replies.
   // Kept separate from account metadata so it never persists across logins.
   struct DisplayInvitation {
     std::string nonce;
+    std::string target_key;
     uint64_t generation;
     std::chrono::steady_clock::time_point deadline;
     std::string status;
   };
   std::map<std::string, DisplayInvitation> display_invitations_; // account_state_mutex_
 #endif
+  // Signal callbacks only enqueue. Authorization, disconnects and snapshot
+  // publication run on the core thread against current admission tickets.
+  std::map<std::string, nlohmann::json> control_activity_events_; // account_state_mutex_
+  std::deque<nlohmann::json> control_end_requests_;              // account_state_mutex_
+  struct PublishedControl {
+    std::string handle, controller;
+    uint64_t ticket = 0;
+    bool watch_only = false, can_disconnect = false, pending = false;
+    bool operator==(const PublishedControl&) const = default;
+  };
+  std::map<std::string, PublishedControl> published_controls_;
+  std::chrono::steady_clock::time_point next_control_check_{}, next_control_heartbeat_{};
+  std::map<std::string, int64_t> handled_control_requests_;
+  uint64_t control_generation_ = 0;
+  bool reported_manageable_ = false;
+  bool ValidControlPeerLocked(const std::string& peer, const std::string& key, bool manage) const;
+  bool ApplyControlDisconnect(const nlohmann::json& request);
   std::unique_ptr<AccountSessionStore> account_session_store_;
   mutable std::mutex account_state_mutex_;
   std::optional<AccountSession> account_session_;
@@ -644,8 +672,19 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool mac_permission_migration_failed_ = false;
   bool mac_permission_dialog_dismissed_ = false;
   bool mac_permission_dialog_requested_ = false;
-  bool CheckScreenRecordingPermission();
-  bool CheckAccessibilityPermission();
+  struct MacPermissionSample {
+    bool screen_recording;
+    bool accessibility;
+    std::optional<bool> microphone;
+    ScreenLockState lock;
+  };
+  ScreenLockState mac_session_lock_ = ScreenLockState::unknown;
+  std::future<MacPermissionSample> mac_permission_probe_;
+  bool mac_microphone_probe_requested_ = false;
+  bool mac_microphone_can_request_ = false;
+  static MacPermissionSample ReadMacPermissions(bool microphone);
+  static bool CheckScreenRecordingPermission();
+  static bool CheckAccessibilityPermission();
   void OpenScreenRecordingPreferences();
   void OpenAccessibilityPreferences();
   void RefreshMacPermissionStatus(bool force);
@@ -835,6 +874,13 @@ class GuiRuntime : protected gui_detail::GuiState {
     uint64_t next_check_ms = 0;
 #endif
   } microphone_playback_;
+#ifdef _WIN32
+  voice::CableMonitor microphone_cable_;
+  std::atomic<voice::CableBlock> microphone_cable_warning_{voice::CableBlock::none};
+  std::atomic<bool> microphone_cable_dirty_{false};
+  const char* CableWarning() const;
+  bool UnmuteCableInputFromSettings();
+#endif
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
   std::atomic<bool> microphone_playback_allowed_{false};
   std::atomic<uint64_t> suppress_system_audio_until_ms_{0};

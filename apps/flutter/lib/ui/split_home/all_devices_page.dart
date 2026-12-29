@@ -9,6 +9,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/windows_home_svg.dart';
 import 'device_sessions.dart';
 import 'android_widgets.dart';
 import 'home_devices_provider.dart';
@@ -312,24 +313,36 @@ class _CollapsibleGroupHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final macOS = _isMacOS;
-    final light = macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final light =
+        macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
     final foreground = light ? const Color(0xFF1A1A1A) : tokens.textPrimary;
     final useUpArrow =
         (macOS || WindowsHome.enabled) && !HomeIcon.isMobile(context);
     return GestureDetector(
       onTap: onTap,
       child: MouseRegion(
-        cursor: SystemMouseCursors.click,
+        cursor: WindowsHome.enabled
+            ? SystemMouseCursors.basic
+            : SystemMouseCursors.click,
         child: Row(
           children: [
             // Keep a minimum hit height while allowing larger text to grow.
             if (macOS || WindowsHome.enabled)
               const SizedBox(width: 4, height: 32),
             AnimatedRotation(
-              turns: (useUpArrow ? 0.25 : 0.0) + (expanded ? 0.25 : 0.0),
+              turns: WindowsHome.enabled
+                  ? (expanded ? 0 : -.25)
+                  : (useUpArrow ? 0.25 : 0.0) + (expanded ? 0.25 : 0.0),
               duration: farlinkButtonFeedback,
               curve: Curves.easeOutCubic,
-              child: useUpArrow
+              child: WindowsHome.enabled
+                  ? HomeIcon(
+                      HomeGlyph.down,
+                      windowsAsset: 'group_icon',
+                      size: 20,
+                      color: WindowsHome.ink(tokens),
+                    )
+                  : useUpArrow
                   ? SizedBox.square(
                       dimension: 20,
                       child: Center(
@@ -404,12 +417,21 @@ class AllDevicesCardRow extends StatefulWidget {
 
 class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
   bool _hovered = false;
+  bool _pressed = false;
+
+  void _release() {
+    if (_pressed) setState(() => _pressed = false);
+  }
 
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final d = widget.device;
     final macOS = widget._macOS;
+    final windows = WindowsHome.enabled;
+    final winLight =
+        windows && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
+    final canPress = windows && widget.onOpen != null;
     final mobile = HomeIcon.isMobile(context);
     final light =
         macOS && tokens.workspaceBg == FarlinkTokens.light.workspaceBg;
@@ -420,7 +442,9 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
         widget.isLocal &&
         FarlinkTokens.accentOf(context) == FarlinkAccent.glacierBlue;
     // The desktop detail and arrow artwork already includes its gray opacity.
-    final actionTint = light && !mobile
+    final actionTint = windows
+        ? WindowsHome.ink(tokens)
+        : light && !mobile
         ? const Color(0xFF000000)
         : tokens.textPrimary;
     final background = WindowsHome.enabled
@@ -428,28 +452,56 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
         : light
         ? const Color(0xFFFAFAFA)
         : tokens.cardBg;
-    final hover = light ? const Color(0xFFF2F2F2) : tokens.cardHoverBg;
+    final hover = winLight
+        ? const Color(0x99F9F9F9)
+        : light
+        ? const Color(0xFFF2F2F2)
+        : tokens.cardHoverBg;
     return MouseRegion(
-      cursor: widget.onOpen != null ? SystemMouseCursors.click : MouseCursor.defer,
+      cursor: windows
+          ? SystemMouseCursors.basic
+          : widget.onOpen != null
+          ? SystemMouseCursors.click
+          : MouseCursor.defer,
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() => _pressed = _hovered = false),
       child: GestureDetector(
         onTap: widget.onOpen,
+        onTapDown: canPress ? (_) => setState(() => _pressed = true) : null,
+        onTapCancel: canPress ? _release : null,
+        onTapUp: canPress ? (_) => _release() : null,
         child: AnimatedContainer(
-          duration: farlinkButtonFeedback,
+          duration: windows ? Duration.zero : farlinkButtonFeedback,
           height: _deviceCardHeight(macOS),
           padding: macOS
               ? const EdgeInsets.only(left: 15, right: 13)
               : const EdgeInsets.symmetric(horizontal: 16),
           decoration: BoxDecoration(
-            color: _hovered && widget.onOpen != null ? hover : background,
+            color: (_hovered || _pressed) && widget.onOpen != null
+                ? hover
+                : background,
+            boxShadow: canPress && _hovered && !_pressed
+                ? const [
+                    BoxShadow(color: Color(0x26000000), offset: Offset(0, 1)),
+                  ]
+                : null,
             borderRadius: WindowsHome.enabled
                 ? WindowsHome.cardRadius
                 : macOS
                 ? BorderRadius.circular(5)
                 : farlinkPanelRadius,
             border: Border.all(
-              color: light ? const Color(0xFFEBEBEB) : tokens.border,
+              color: winLight
+                  ? Color(
+                      _pressed
+                          ? 0x0F000000
+                          : _hovered && canPress
+                          ? 0x14000000
+                          : 0x1A000000,
+                    )
+                  : light
+                  ? const Color(0xFFEBEBEB)
+                  : tokens.border,
             ),
           ),
           child: Row(
@@ -458,7 +510,6 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                 device: d,
                 size: mobile ? 36 : 32,
                 active:
-                    WindowsHome.enabled ||
                     widget.isLocal ||
                     d.online ||
                     d.connected ||
@@ -490,6 +541,7 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                         ),
                       ),
                     ),
+                    if (!widget.isLocal) ControlledBadge(d),
                     if (widget.isLocal) ...[
                       SizedBox(width: macOS ? 4 : 8),
                       Container(
@@ -521,48 +573,113 @@ class _AllDevicesCardRowState extends State<AllDevicesCardRow> {
                   ],
                 ),
               ),
-              if (widget.onEditPreferences != null)
+              if (windows) ...[
+                if (widget.onEditPreferences != null)
+                  _WindowsRowAction(
+                    glyph: HomeGlyph.preferences,
+                    label: '偏好设置',
+                    onTap: widget.onEditPreferences!,
+                  ),
+                _WindowsRowAction(
+                  key: const ValueKey('device-info-button'),
+                  glyph: HomeGlyph.detail,
+                  label: '设备详情',
+                  onTap: widget.onInfo,
+                ),
+              ] else ...[
+                if (widget.onEditPreferences != null)
+                  GestureDetector(
+                    onTap: widget.onEditPreferences,
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: Padding(
+                        padding: const EdgeInsets.all(5),
+                        child: HomeIcon(
+                          HomeGlyph.preferences,
+                          size: 18,
+                          color: tokens.textSecondary,
+                          semanticLabel: '偏好设置',
+                        ),
+                      ),
+                    ),
+                  ),
                 GestureDetector(
-                  onTap: widget.onEditPreferences,
+                  key: const ValueKey('device-info-button'),
+                  onTap: widget.onInfo,
                   child: MouseRegion(
                     cursor: SystemMouseCursors.click,
                     child: Padding(
-                      padding: const EdgeInsets.all(5),
+                      padding: const EdgeInsets.all(2),
                       child: HomeIcon(
-                        HomeGlyph.preferences,
-                        size: 18,
-                        color: tokens.textSecondary,
-                        semanticLabel: '偏好设置',
+                        HomeGlyph.detail,
+                        size: 24,
+                        color: actionTint,
+                        semanticLabel: '设备详情',
                       ),
                     ),
                   ),
                 ),
-              GestureDetector(
-                key: const ValueKey('device-info-button'),
-                onTap: widget.onInfo,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: HomeIcon(
-                      HomeGlyph.detail,
-                      size: 24,
-                      color: actionTint,
-                      semanticLabel: '设备详情',
-                    ),
-                  ),
-                ),
-              ),
+              ],
               if (widget.onOpen != null) ...[
                 const SizedBox(width: 8),
                 HomeIcon(
                   HomeGlyph.arrowRight,
+                  windowsAsset: 'dev_right_arrow',
                   size: 20,
                   color: actionTint,
                 ),
               ] else if (macOS || WindowsHome.enabled)
                 const SizedBox(width: 28),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WindowsRowAction extends StatelessWidget {
+  const _WindowsRowAction({
+    super.key,
+    required this.glyph,
+    required this.label,
+    required this.onTap,
+  });
+
+  final HomeGlyph glyph;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ink = WindowsHome.ink(FarlinkTokens.of(context));
+    final info = glyph == HomeGlyph.detail;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: WindowsHomeFeedback(
+        builder: (state) => Container(
+          width: 32,
+          height: 32,
+          alignment: Alignment.center,
+          decoration: !info && state != null
+              ? BoxDecoration(
+                  borderRadius: WindowsHome.cardRadius,
+                  color: ink.withValues(
+                    alpha: state == WidgetState.pressed ? .03 : .06,
+                  ),
+                )
+              : null,
+          child: HomeIcon(
+            glyph,
+            windowsAsset: info
+                ? 'dev_info_${WindowsHomeSvg.variant(state)}'
+                : 'setting',
+            size: info ? 32 : 20,
+            color: !info && state == WidgetState.pressed
+                ? ink.withValues(alpha: .5)
+                : ink,
+            semanticLabel: label,
           ),
         ),
       ),

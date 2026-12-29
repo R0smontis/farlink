@@ -26,12 +26,15 @@ class FarlinkNativePlugin final {
   FarlinkNativePlugin& operator=(const FarlinkNativePlugin&) = delete;
 
  private:
-  enum class WindowKind { kSession, kFileTransfer, kAbout };
+  enum class WindowKind { kSession, kFileTransfer, kAbout, kHistory };
   class AuxiliaryWindow;
   class PointerState;
   struct VideoRegistration;
 
   void HandleMethodCall(
+      const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void HandleHistoryCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   int64_t RegisterVideoTexture(const std::string& remote_id,
@@ -57,10 +60,12 @@ class FarlinkNativePlugin final {
   flutter::TextureRegistrar* texture_registrar_ = nullptr;
   void* view_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> history_channel_;
   std::map<std::string, std::shared_ptr<VideoRegistration>> registrations_;
   std::unique_ptr<AuxiliaryWindow> session_window_;
   std::unique_ptr<AuxiliaryWindow> file_transfer_window_;
   std::unique_ptr<AuxiliaryWindow> about_window_;
+  std::unique_ptr<AuxiliaryWindow> history_window_;
   std::unique_ptr<PointerState> pointer_;
   std::optional<RECT> saved_pre_session_rect_;
   std::optional<RECT> saved_inline_small_rect_;

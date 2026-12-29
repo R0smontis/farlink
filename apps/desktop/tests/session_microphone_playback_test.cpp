@@ -51,6 +51,7 @@ int main() {
   Check(runtime.microphone_playback_.stream && runtime.replies.back().reply == MicrophoneReply::ready,
         "authorized encrypted request reserves physical output");
   for (int i = 0; i < 12; ++i) {
+    runtime.PollSessionMicrophone();
     receive(first.get());
     SDL_Delay(10);
   }

@@ -41,6 +41,8 @@
 #include "host_audio_mute.h"
 
 #include <Mmdeviceapi.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include "../../gui/features/devices/virtual_microphone.h"
 #include <combaseapi.h>
 #include <endpointvolume.h>
 #include <wrl/client.h>
@@ -180,6 +182,17 @@ class WindowsMuteBackend {
       LOG_INFO("Host audio mute: no default render endpoint, hr=0x{:08X}",
                static_cast<uint32_t>(hr));
       return false;
+    }
+    // Installing a virtual cable can temporarily make it the default
+    // renderer. The remote speaker-mute toggle must not mute a mic route.
+    ComPtr<IPropertyStore> properties;
+    if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
+      PROPVARIANT name{};
+      const bool cable = SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) &&
+          name.vt == VT_LPWSTR && name.pwszVal &&
+          voice::CableEndpoint(std::wstring_view(name.pwszVal), false);
+      PropVariantClear(&name);
+      if (cable) return false;
     }
     LPWSTR id = nullptr;
     hr = device->GetId(&id);

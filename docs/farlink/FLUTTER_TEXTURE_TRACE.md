@@ -1,6 +1,14 @@
 # Flutter 桌面：解码到纹理读取的测试口径
 
-**目标是分清解码回调、runner 发布和栅格读取，不能测上屏。** 以 Farlink `ec40c2ca20d72ff457db30d23aa40dd5b56bf82a` 为准；本轮只加入可运行的离线合约测试，没有生产埋点、没有采样到任何设备数据，也没有修改 FFI/ABI 或 runner。
+**离线测试区分解码回调、runner 发布和栅格读取。** 本文后半部分的离线合约以 Farlink `ec40c2ca20d72ff457db30d23aa40dd5b56bf82a` 为基线。下面先说明当前 macOS 客户端的实测指标。
+
+## macOS 真彩画面
+
+macOS 收到 BGRA 真彩画面时使用独立的 Metal 图层，HDR 画面继续按原有的 PQ 路径处理。网络面板的「渲染取帧」统计绘制时取得的新画面。「系统呈现」统计 Core Animation 返回的有效唯一呈现时间，窗口为一秒，额外预留 50 毫秒供回调到达。这段时间只用于统计。重绘、重复时间戳和无效时间戳均不计入。系统未提供时间戳时隐藏此项。
+
+窗口遮挡、显示器刷新率、合成器调度都可能影响两项读数。呈现时间戳不能测量面板扫描与像素响应。普通 Flutter 纹理仍保留原有的取帧统计和兼容回退。
+
+设置 `FARLINK_TRACE_PULLS=1` 启动测试客户端，可在本地日志查看 `Farlink pulls fps` 和 `Farlink presented fps`。两项独立采样，比较时取同一时段的均值。该开关默认关闭。
 
 ## 要区分的四个事件
 
@@ -9,7 +17,7 @@
 | A `decoded_arrival` | [PeerEventHandler::OnReceiveVideoBuffer](../../apps/desktop/src/gui/runtime/peer_media_callbacks.cpp) 成功找到当前会话后的应用入口，格式转换和交给 CoreVideoBridge 之前。需要在该点绑定试验帧身份，保留到 runner；原有 frame clock 可以参考，但当前 Flutter ABI 不导出它。 | 主机采集、包到达、GPU/解码器纯执行时间。 |
 | B `runner_arrival` | Windows 或 macOS 原生 video callback 入口。记录已进入的 cheap count；按注册代关联时，只有已证明由当前 producer/registration 到达的样本可计时。Windows 的 CoreVideoBridge 对 D3D11 帧在此之前已经做了 staging/Map 等读回；Apple CVPixelBuffer 则可借用传入。 | 成功转换、接受或发布。合成 smoke 从这里起，没有 A→B。 |
 | C `texture_published` | Windows [VideoTextureState::Submit](../../apps/flutter/windows/runner/farlink_native_plugin.cpp) 在锁中写成功后赋值 `latest_frame_`；macOS [FarlinkTextureMailbox.publish](../../apps/flutter/macos/Runner/FarlinkTextureMailbox.swift) 在锁中成功赋值 `latest`。记录**同一锁下**被发布帧的身份和时刻。 | Windows `MarkTextureFrameAvailable` 返回；Mac `publish` 返回 `false` 也可能已更新帧，只是已有主线程 wake。 |
-| D `raster_acquired` | Windows `CopyPixelBuffer` 成功建立实际 RGBA lease，按被 lease 的帧记录；macOS [copyPixelBuffer](../../apps/flutter/macos/Runner/FarlinkNativePlugin.swift) 成功 snapshot/retains 对应的 CVPixelBuffer，在取同一份记录时定位选中的帧。不是每次调用都成功，也可反复读同一帧。 | GPU upload/采样完成、帧提交、DWM/WindowServer 合成、scanout、玻璃到玻璃。Windows release 只是可归还 CPU 输入，Mac texture registry wake 只是通知。 |
+| D `raster_acquired` | Windows `CopyPixelBuffer` 成功建立实际 RGBA lease，按被 lease 的帧记录；macOS [copyPixelBuffer](../../apps/flutter/macos/Runner/FarlinkVideoTexture.swift) 成功 snapshot/retains 对应的 CVPixelBuffer，在取同一份记录时定位选中的帧。不是每次调用都成功，也可反复读同一帧。 | GPU upload/采样完成、帧提交、DWM/WindowServer 合成、scanout、玻璃到玻璃。Windows release 只是可归还 CPU 输入，Mac texture registry wake 只是通知。 |
 
 由此可分别量 A→B（接收回调、桥接及其预处理）、B→C（runner 校验、锁、转换/拷贝及发布）、C→D（已发布帧到第一次栅格获取）。A→D 只按同帧、四个事件因果顺序一致的完整样本报；各段 P95 不相加。一个已发布但没有 D 的帧可能被覆盖、在不可见窗口没有绘制、在窗口结束后才取到，或只是缺失探针记录，不自动算作掉帧。
 

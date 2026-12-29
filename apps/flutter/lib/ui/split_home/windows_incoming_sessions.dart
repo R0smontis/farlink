@@ -7,6 +7,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/incoming_session.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/windows_home_svg.dart';
 import 'device_sessions.dart';
 import 'incoming_sessions_button.dart';
 import 'split_home_sidebar.dart';
@@ -32,55 +33,66 @@ class WindowsIncomingCard extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final count = ref.watch(_viewers.select((rows) => rows.length));
     if (count == 0) return const SizedBox.shrink();
-    final t = FarlinkTokens.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(6, 6, 6, 2),
-      child: ShadButton(
-        key: const ValueKey('windows-incoming-card'),
-        height: 88,
-        padding: EdgeInsets.zero,
-        expands: true,
-        onPressed: onOpen,
-        backgroundColor: _bannerColor(t),
-        foregroundColor: t.onBrand,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Positioned(
-              right: 8,
-              bottom: -6,
-              child: Icon(
-                LucideIcons.monitorCheck,
-                size: 76,
-                color: t.onBrand.withValues(alpha: .09),
-              ),
-            ),
-            Positioned(
-              top: 6,
-              right: 8,
-              child: Icon(LucideIcons.arrowUpRight, size: 14, color: t.onBrand),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '本机被控中',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+      child: WindowsHomeFeedback(
+        builder: (state) => ShadButton(
+          key: const ValueKey('windows-incoming-card'),
+          height: 88,
+          padding: EdgeInsets.zero,
+          cursor: SystemMouseCursors.basic,
+          expands: true,
+          onPressed: onOpen,
+          backgroundColor: _bannerColor,
+          hoverBackgroundColor: _bannerColor,
+          pressedBackgroundColor: _bannerColor,
+          foregroundColor: const Color(0xFFFFFFFF),
+          hoverForegroundColor: const Color(0xFFFFFFFF),
+          pressedForegroundColor: const Color(0xFFFFFFFF),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              WindowsHomeSvg(
+                'controlled_mini_bk_${WindowsHomeSvg.variant(state)}',
+                fallback: const Align(
+                  alignment: Alignment(.93, -.83),
+                  child: Icon(
+                    LucideIcons.arrowUpRight,
+                    size: 14,
+                    color: Color(0xFFFFFFFF),
                   ),
-                  const SizedBox(height: 5),
-                  Text(
-                    _summary(count),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ],
+                ),
               ),
-            ),
-          ],
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 18),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '本机被控中',
+                      style: TextStyle(
+                        fontSize: 16,
+                        height: 1.25,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      _summary(count),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        height: 1.25,
+                        fontWeight: FontWeight.normal,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -120,7 +132,14 @@ class WindowsIncomingPage extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: TextStyle(fontSize: 14, color: t.textPrimary)),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 14,
+              height: 20 / 14,
+              color: t.textPrimary,
+            ),
+          ),
           const SizedBox(height: 6),
           for (final row in entries)
             _IncomingRow(
@@ -139,10 +158,12 @@ class WindowsIncomingPage extends ConsumerWidget {
         child: ColoredBox(
           color: WindowsHome.chrome(t),
           child: Container(
-            margin: const EdgeInsets.fromLTRB(6, 1, 6, 5),
+            margin: const EdgeInsets.fromLTRB(5, 0, 5, 4),
             clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
-              color: WindowsHome.workspace(t),
+              color: t.workspaceBg == FarlinkTokens.light.workspaceBg
+                  ? const Color(0xFFFBFCFF)
+                  : WindowsHome.workspace(t),
               borderRadius: WindowsHome.cardRadius,
               border: Border.all(color: t.border),
             ),
@@ -150,7 +171,7 @@ class WindowsIncomingPage extends ConsumerWidget {
               padding: const EdgeInsets.only(bottom: 24),
               children: [
                 ColoredBox(
-                  color: _bannerColor(t),
+                  color: _bannerColor,
                   child: Stack(
                     children: [
                       Container(
@@ -166,7 +187,7 @@ class WindowsIncomingPage extends ConsumerWidget {
                               child: DefaultTextStyle.merge(
                                 style: TextStyle(
                                   fontSize: 16,
-                                  color: t.onBrand,
+                                  color: const Color(0xFFFFFFFF),
                                 ),
                                 child: Column(
                                   mainAxisSize: MainAxisSize.min,
@@ -180,7 +201,7 @@ class WindowsIncomingPage extends ConsumerWidget {
                                           style: TextStyle(
                                             fontWeight: FontWeight.bold,
                                             fontSize: 28,
-                                            color: t.onBrand,
+                                            color: const Color(0xFFFFFFFF),
                                           ),
                                         ),
                                         SessionElapsed(
@@ -188,7 +209,7 @@ class WindowsIncomingPage extends ConsumerWidget {
                                           style: TextStyle(
                                             fontWeight: FontWeight.bold,
                                             fontSize: 28,
-                                            color: t.onBrand,
+                                            color: const Color(0xFFFFFFFF),
                                           ),
                                         ),
                                       ],
@@ -200,15 +221,22 @@ class WindowsIncomingPage extends ConsumerWidget {
                               ),
                             ),
                             const SizedBox(width: 16),
-                            _DisconnectButton(
-                              label: '断开所有远控',
-                              onPressed: canEndAll
-                                  ? () => confirmIncomingDisconnect(
-                                      context,
-                                      ref,
-                                      rows,
-                                    )
-                                  : null,
+                            Padding(
+                              padding: const EdgeInsets.only(
+                                top: 36,
+                                right: 16,
+                              ),
+                              child: _DisconnectButton(
+                                label: '断开所有远控',
+                                width: 128,
+                                onPressed: canEndAll
+                                    ? () => confirmIncomingDisconnect(
+                                        context,
+                                        ref,
+                                        rows,
+                                      )
+                                    : null,
+                              ),
                             ),
                           ],
                         ),
@@ -216,19 +244,29 @@ class WindowsIncomingPage extends ConsumerWidget {
                       Positioned(
                         top: 4,
                         right: 4,
-                        child: ShadIconButton.ghost(
-                          width: 32,
-                          height: 32,
-                          onPressed: onClose,
-                          padding: EdgeInsets.zero,
-                          hoverBackgroundColor: t.onBrand.withValues(
-                            alpha: .16,
-                          ),
-                          icon: Icon(
-                            LucideIcons.minimize2,
-                            semanticLabel: '收起被控详情',
-                            color: t.onBrand,
-                            size: 18,
+                        child: WindowsHomeFeedback(
+                          builder: (state) => ShadIconButton.ghost(
+                            width: 32,
+                            height: 32,
+                            cursor: SystemMouseCursors.basic,
+                            onPressed: onClose,
+                            padding: EdgeInsets.zero,
+                            hoverBackgroundColor: const Color(0x00000000),
+                            pressedBackgroundColor: const Color(0x00000000),
+                            icon: Semantics(
+                              label: '收起被控详情',
+                              child: SizedBox.square(
+                                dimension: 32,
+                                child: WindowsHomeSvg(
+                                  'controlled_collapse_${WindowsHomeSvg.variant(state)}',
+                                  fallback: const Icon(
+                                    LucideIcons.minimize2,
+                                    color: Color(0xFFFFFFFF),
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -246,10 +284,7 @@ class WindowsIncomingPage extends ConsumerWidget {
   }
 }
 
-Color _bannerColor(FarlinkTokens tokens) =>
-    tokens.brandBlue == FarlinkTokens.light.brandBlue
-    ? const Color(0xFF3386FF)
-    : tokens.brandBlue;
+const _bannerColor = Color(0xFF3183FF);
 
 class _IncomingRow extends ConsumerWidget {
   const _IncomingRow({
@@ -263,6 +298,16 @@ class _IncomingRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final t = FarlinkTokens.of(context);
+    final platform = device?.platform ?? row.platform;
+    final tile = PlatformRoundedTile(
+      device: DeviceEntry(
+        id: row.remoteId,
+        displayName: incomingLabel(row, device),
+        platform: platform,
+      ),
+      active: true,
+      size: 40,
+    );
     final detail = row.connectionDetail;
     final label = switch (detail) {
       'LAN' => '局域网直连',
@@ -280,16 +325,16 @@ class _IncomingRow extends ConsumerWidget {
       ),
       child: Row(
         children: [
-          PlatformRoundedTile(
-            device: DeviceEntry(
-              id: row.remoteId,
-              displayName: incomingLabel(row, device),
-              platform: device?.platform ?? row.platform,
-            ),
-            active: true,
-            size: 40,
-          ),
-          const SizedBox(width: 14),
+          if (platform.isEmpty || platform == 'unknown')
+            WindowsHomeSvg(
+              'controlled_other',
+              width: 40,
+              height: 40,
+              fallback: tile,
+            )
+          else
+            tile,
+          const SizedBox(width: 13),
           Expanded(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -346,18 +391,25 @@ class _IncomingRow extends ConsumerWidget {
 }
 
 class _DisconnectButton extends StatelessWidget {
-  const _DisconnectButton({required this.label, required this.onPressed});
+  const _DisconnectButton({
+    required this.label,
+    required this.onPressed,
+    this.width = 96,
+  });
   final String label;
+  final double width;
   final VoidCallback? onPressed;
 
   @override
   Widget build(BuildContext context) {
     final t = FarlinkTokens.of(context);
     return ShadButton.outline(
+      cursor: SystemMouseCursors.basic,
       enabled: onPressed != null,
       onPressed: onPressed,
       height: 26,
-      padding: const EdgeInsets.symmetric(horizontal: 20),
+      width: width,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
       backgroundColor: WindowsHome.card(t),
       foregroundColor: t.textPrimary,
       child: Text(label, style: const TextStyle(fontSize: 12)),

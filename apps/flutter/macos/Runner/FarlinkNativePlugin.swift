@@ -3,14 +3,11 @@ import ApplicationServices
 import Carbon.HIToolbox
 import Cocoa
 import CoreGraphics
-import CoreImage
 import CoreVideo
 import FlutterMacOS
-import ImageIO
-import Metal
 import IOKit.hid
 
-// MARK: - Zero-Copy CVPixelBuffer FlutterTexture
+// MARK: - Native frame and window callbacks
 
 private typealias FarlinkVideoFrameCallbackC = @convention(c) (
   UnsafeMutableRawPointer?,
@@ -55,6 +52,7 @@ private final class FullscreenNotchBarPanel: NSPanel {
   private var rightTrailingConstraint: NSLayoutConstraint?
   private var rightWidthConstraint: NSLayoutConstraint?
   private var displayButtonIds: [Int] = []
+  private var lastContent: NSDictionary?
   var onSelectDisplay: ((Int) -> Void)?
 
   init() {
@@ -218,6 +216,12 @@ private final class FullscreenNotchBarPanel: NSPanel {
     let status = args["status"] as? String ?? ""
     let route = args["route"] as? String ?? ""
     let duration = args["duration"] as? String ?? ""
+    if durationLabel.stringValue != duration { durationLabel.stringValue = duration }
+    durationLabel.isHidden = duration.isEmpty
+    var content = args
+    content.removeValue(forKey: "duration")
+    if lastContent?.isEqual(to: content) == true { return }
+    lastContent = content as NSDictionary
     let watchOnly = args["watchOnly"] as? Bool ?? false
     let privacy = args["privacyBadge"] as? String ?? ""
     let micActive = args["microphoneActive"] as? Bool ?? false
@@ -236,9 +240,6 @@ private final class FullscreenNotchBarPanel: NSPanel {
 
     routeLabel.stringValue = route
     routePill.isHidden = route.isEmpty
-    durationLabel.stringValue = duration
-    durationLabel.isHidden = duration.isEmpty
-
     for v in displaysStack.arrangedSubviews {
       displaysStack.removeArrangedSubview(v)
       v.removeFromSuperview()
@@ -393,409 +394,6 @@ final class FarlinkSessionWindow: FarlinkAuxiliaryWindow {
   override func toggleFullScreen(_ sender: Any?) {
     if onToggleFullScreenOverride?() == true { return }
     super.toggleFullScreen(sender)
-  }
-}
-
-// Decode the transport's BT.2020 NCL / ST 2084 explicitly. In particular,
-// xf44 is full-range, MSB-aligned, and cannot be handed to an SDR texture.
-private final class FarlinkPQRenderer {
-  private static let shader = """
-    #include <metal_stdlib>
-    using namespace metal;
-    struct Vertex { float4 pos [[position]]; float2 uv; };
-    vertex Vertex fullScreen(uint id [[vertex_id]]) {
-      float2 uv = float2((id << 1) & 2, id & 2);
-      return {float4(uv * float2(2,-2) + float2(-1,1), 0, 1), uv};
-    }
-    fragment half4 decodePQ(Vertex v [[stage_in]], texture2d<float> y [[texture(0)]],
-                            texture2d<float> uv [[texture(1)]], constant float2 &params [[buffer(0)]]) {
-      constexpr sampler filter(coord::normalized, address::clamp_to_edge, filter::linear);
-      float3 code = float3(y.sample(filter, v.uv).r, uv.sample(filter, v.uv).rg) * (65535.0 / 64.0);
-      float luma = params.x > 0 ? code.x / 1023.0 : (code.x - 64.0) / 876.0;
-      float2 c = (code.yz - 512.0) / (params.x > 0 ? 1023.0 : 896.0);
-      float3 pq = luma + float3(1.4746*c.y, -0.164553*c.x - 0.571353*c.y, 1.8814*c.x);
-      float3 p = pow(saturate(pq), float3(1.0 / 78.84375));
-      float3 wide = pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875*p),
-                        float3(1.0 / 0.1593017578125)) * (10000.0 / 203.0);
-      float3 rgb = float3(dot(wide, float3(1.660491,-0.587641,-0.072850)),
-                          dot(wide, float3(-0.124550,1.132899,-0.008349)),
-                          dot(wide, float3(-0.018151,-0.100579,1.118730)));
-      // Stay linear through diffuse tones. Compress only highlights, with
-      // one multiplier per pixel to preserve hue as EDR headroom changes.
-      float peak = max(max(rgb.r, rgb.g), rgb.b);
-      float knee = 0.75 * params.y;
-      if (peak > knee) {
-        float over = peak - knee;
-        rgb *= (knee + over / (1.0 + over / (params.y - knee))) / peak;
-      }
-      return half4(half3(rgb), 1);
-    }
-    """
-  private let queue: MTLCommandQueue
-  private let hdr: MTLRenderPipelineState
-  private let cache: CVMetalTextureCache
-
-  init?() {
-    guard let gpu = MTLCreateSystemDefaultDevice(), let queue = gpu.makeCommandQueue(),
-          let library = try? gpu.makeLibrary(source: Self.shader, options: nil) else { return nil }
-    var textures: CVMetalTextureCache?
-    guard CVMetalTextureCacheCreate(nil, nil, gpu, nil, &textures) == kCVReturnSuccess, let textures else { return nil }
-    let desc = MTLRenderPipelineDescriptor()
-    desc.vertexFunction = library.makeFunction(name: "fullScreen")
-    desc.fragmentFunction = library.makeFunction(name: "decodePQ")
-    desc.colorAttachments[0].pixelFormat = .rgba16Float
-    guard let linear = try? gpu.makeRenderPipelineState(descriptor: desc) else { return nil }
-    self.queue = queue
-    cache = textures
-    hdr = linear
-  }
-
-  private func plane(_ image: CVPixelBuffer, _ index: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
-    var ref: CVMetalTexture?
-    let planar = CVPixelBufferIsPlanar(image)
-    let width = planar ? CVPixelBufferGetWidthOfPlane(image, index) : CVPixelBufferGetWidth(image)
-    let height = planar ? CVPixelBufferGetHeightOfPlane(image, index) : CVPixelBufferGetHeight(image)
-    CVMetalTextureCacheCreateTextureFromImage(nil, cache, image, nil, format, width, height, index, &ref)
-    return ref
-  }
-
-  func draw(_ image: CVPixelBuffer, drawable: CAMetalDrawable, headroom: Float,
-            finished: @escaping (Bool) -> Void) {
-    guard let yRef = plane(image, 0, .r16Unorm), let uvRef = plane(image, 1, .rg16Unorm),
-          let y = CVMetalTextureGetTexture(yRef), let uv = CVMetalTextureGetTexture(uvRef),
-          let buffer = queue.makeCommandBuffer() else { finished(false); return }
-    let pass = MTLRenderPassDescriptor()
-    pass.colorAttachments[0].texture = drawable.texture
-    pass.colorAttachments[0].loadAction = .dontCare
-    pass.colorAttachments[0].storeAction = .store
-    guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { finished(false); return }
-    let format = CVPixelBufferGetPixelFormatType(image)
-    let full = format == kCVPixelFormatType_444YpCbCr10BiPlanarFullRange ||
-               format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-    var params = SIMD2<Float>(full ? 1 : 0, max(1, headroom))
-    encoder.setRenderPipelineState(hdr)
-    encoder.setFragmentTexture(y, index: 0)
-    encoder.setFragmentTexture(uv, index: 1)
-    encoder.setFragmentBytes(&params, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
-    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-    encoder.endEncoding()
-    buffer.present(drawable)
-    buffer.addCompletedHandler { command in
-      withExtendedLifetime((image, yRef, uvRef)) { finished(command.status == .completed) }
-    }
-    buffer.commit()
-  }
-}
-
-// Flutter owns the view's placement and z-order, including in auxiliary
-// windows. Clipping, zoom, annotations and the stats HUD stay in one scene.
-private final class FarlinkHdrView: NSView {
-  let id: Int64
-  let output = CAMetalLayer()
-  private weak var texture: FarlinkVideoTexture?
-
-  init(id: Int64, texture: FarlinkVideoTexture?) {
-    self.id = id
-    self.texture = texture
-    super.init(frame: .zero)
-    output.device = MTLCreateSystemDefaultDevice()
-    output.pixelFormat = .rgba16Float
-    output.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
-    output.wantsExtendedDynamicRangeContent = true
-    layer = output
-    wantsLayer = true
-  }
-
-  required init?(coder: NSCoder) { return nil }
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    if window == nil { texture?.detachHdr(self) }
-    else { texture?.attachHdr(self) }
-  }
-
-  override func layout() {
-    super.layout()
-    _ = texture?.syncHdr(viewID: id)
-  }
-
-  override func viewDidChangeBackingProperties() {
-    super.viewDidChangeBackingProperties()
-    _ = texture?.syncHdr(viewID: id)
-  }
-}
-
-private extension FarlinkFrameLayout {
-  init(_ image: CVPixelBuffer) {
-    self.init(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image),
-              format: CVPixelBufferGetPixelFormatType(image))
-  }
-}
-
-final class FarlinkVideoTexture: NSObject, FlutterTexture {
-  private let mailbox = FarlinkTextureMailbox<CVPixelBuffer>()
-  private let hdrLock = NSLock()
-  private let hdrQueue = DispatchQueue(label: "cn.farlink.video.pq", qos: .userInteractive)
-  private var hdrFrames = FarlinkFramePacer<CVPixelBuffer>()
-  private var hdrScheduled = false
-  private var hdrLayer: CAMetalLayer?
-  private weak var hdrView: FarlinkHdrView?
-  private var hdrHeadroom: Float = 1
-  private var hdrStatus = 0
-  private var hdrFailures = 0
-  private lazy var renderer = FarlinkPQRenderer()
-  private let hdrSlots = DispatchSemaphore(value: 2)
-
-  fileprivate func attachHdr(_ view: FarlinkHdrView) {
-    hdrView = view
-    // The view is created on the HDR request, often several frames before
-    // negotiation completes. Compile on the serial render queue during it.
-    hdrQueue.async { [weak self] in _ = self?.renderer }
-    _ = syncHdr(viewID: view.id)
-  }
-
-  fileprivate func detachHdr(_ view: FarlinkHdrView) {
-    guard hdrView === view else { return }
-    hdrView = nil
-    hdrLock.lock()
-    hdrLayer = nil
-    hdrFrames.discardPending()
-    hdrStatus = 0
-    hdrLock.unlock()
-  }
-
-  // Main thread only. Platform-view creation precedes attachment and layout.
-  // Never acknowledge an old view while its replacement is mounting.
-  func syncHdr(viewID: Int64) -> Int {
-    guard let view = hdrView, view.id == viewID, let window = view.window,
-          let screen = window.screen, !view.bounds.isEmpty else { return 0 }
-    let layer = view.output
-    guard layer.device != nil, screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1 else {
-      return -1
-    }
-    let size = view.convertToBacking(view.bounds).integral.size
-    let resized = layer.drawableSize != size
-    if resized { layer.drawableSize = size }
-    let headroom = Float(screen.maximumExtendedDynamicRangeColorComponentValue)
-    hdrLock.lock()
-    defer { hdrLock.unlock() }
-    let replaced = hdrLayer !== layer
-    if replaced {
-      hdrLayer = layer
-      hdrStatus = 0
-      hdrFailures = 0
-    }
-    // A static desktop may have submitted its only PQ frame before AppKit
-    // attached, or before EDR headroom became available.
-    let redraw = replaced || resized || headroom != hdrHeadroom || hdrStatus == 0
-    hdrHeadroom = headroom
-    if redraw { hdrFrames.redrawIfIdle() }
-    scheduleHdr()
-    return hdrStatus
-  }
-
-  private func submitHdr(_ image: CVPixelBuffer) {
-    hdrLock.lock()
-    if hdrFrames.latest == nil { mailbox.clearPending() }
-    hdrFrames.push(image, layout: FarlinkFrameLayout(image), at: ProcessInfo.processInfo.systemUptime)
-    scheduleHdr()
-    hdrLock.unlock()
-  }
-
-  // Called under hdrLock. Coalesce queued frames, never wait for a drawable
-  // or compile shaders on the decode or Flutter platform thread.
-  private func scheduleHdr() {
-    guard !hdrScheduled, hdrLayer != nil, hdrFrames.hasPending else { return }
-    hdrScheduled = true
-    hdrQueue.async { [weak self] in self?.displayHdr() }
-  }
-
-  private func displayHdr() {
-    hdrSlots.wait()
-    hdrLock.lock()
-    let layer = hdrLayer
-    hdrLock.unlock()
-    // Select the picture after Metal backpressure and shader compilation.
-    // Neither wait holds hdrLock or pins an increasingly stale picture.
-    let renderer = self.renderer
-    let drawable = layer?.nextDrawable()
-    hdrLock.lock()
-    hdrScheduled = false
-    guard let layer, hdrLayer === layer, hdrFrames.hasPending else {
-      scheduleHdr()
-      hdrLock.unlock()
-      hdrSlots.signal()
-      return
-    }
-    guard let renderer, let drawable,
-          let image = hdrFrames.pull(at: ProcessInfo.processInfo.systemUptime) else {
-      // Do not count an unavailable drawable as a rendered picture. Leave
-      // its latest image available for the next submission or layout probe.
-      hdrFailures += 1
-      if renderer == nil || hdrFailures >= 3 { hdrStatus = -1 }
-      hdrLock.unlock()
-      hdrSlots.signal()
-      return
-    }
-    let headroom = hdrHeadroom
-    scheduleHdr()
-    hdrLock.unlock()
-    let finished: (Bool) -> Void = { [self] success in
-      hdrLock.lock()
-      // A completed present on the currently attached layer is authoritative;
-      // composited drawables need not provide a presentation timestamp.
-      if hdrLayer === layer {
-        hdrFailures = success ? 0 : hdrFailures + 1
-        if success { hdrStatus = 1 }
-        else if hdrFailures >= 3 { hdrStatus = -1 }
-      }
-      hdrLock.unlock()
-      hdrSlots.signal()
-    }
-    renderer.draw(image, drawable: drawable, headroom: headroom, finished: finished)
-  }
-
-  private weak var registry: FlutterTextureRegistry?
-
-  var textureId: Int64? { mailbox.registeredID }
-
-  func pullStats() -> [String: Any]? {
-    let now = ProcessInfo.processInfo.systemUptime
-    hdrLock.lock()
-    defer { hdrLock.unlock() }
-    return hdrFrames.latest == nil ? mailbox.sample(at: now) : hdrFrames.sample(at: now)
-  }
-
-  init(registry: FlutterTextureRegistry) {
-    self.registry = registry
-    super.init()
-  }
-
-  func submitNativePixelBuffer(_ rawPtr: UnsafeMutableRawPointer) {
-    let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(rawPtr).takeUnretainedValue()
-    switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
-    case kCVPixelFormatType_444YpCbCr10BiPlanarFullRange, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange,
-         kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
-      submitHdr(pixelBuffer)
-    default:
-      publish(pixelBuffer)
-    }
-  }
-
-  func submitNv12(data: UnsafePointer<UInt8>, size: Int, width: Int, height: Int) {
-    guard width > 0, height > 0 else { return }
-    let ySize = width * height
-    let uvSize = ySize / 2
-    guard size >= ySize + uvSize else { return }
-
-    var pb: CVPixelBuffer?
-    let attrs: [CFString: Any] = [
-      kCVPixelBufferIOSurfacePropertiesKey: [:],
-      kCVPixelBufferMetalCompatibilityKey: true,
-    ]
-    let status = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      width,
-      height,
-      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-      attrs as CFDictionary,
-      &pb
-    )
-    guard status == kCVReturnSuccess, let buffer = pb else { return }
-
-    CVPixelBufferLockBaseAddress(buffer, [])
-    if let yDest = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
-      let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-      for row in 0..<height {
-        memcpy(yDest.advanced(by: row * stride), data.advanced(by: row * width), width)
-      }
-    }
-    if let uvDest = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
-      let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-      let uvSrc = data.advanced(by: ySize)
-      for row in 0..<(height / 2) {
-        memcpy(uvDest.advanced(by: row * stride), uvSrc.advanced(by: row * width), width)
-      }
-    }
-    CVPixelBufferUnlockBaseAddress(buffer, [])
-
-    publish(buffer)
-  }
-
-  func activate(_ textureId: Int64) {
-    mailbox.activate(textureId)
-  }
-
-  func deactivate() -> Int64? {
-    if let hdrView { detachHdr(hdrView) }
-    hdrLock.lock()
-    hdrFrames = FarlinkFramePacer()
-    hdrLock.unlock()
-    return mailbox.deactivate()
-  }
-
-  func releaseRetired() {
-    mailbox.releaseRetired()
-  }
-
-  private func publish(_ buffer: CVPixelBuffer) {
-    hdrLock.lock()
-    if hdrFrames.latest != nil { hdrFrames = FarlinkFramePacer() }
-    hdrLock.unlock()
-    if mailbox.publish(buffer, layout: FarlinkFrameLayout(buffer)) { notifyVideoFrame() }
-  }
-
-  private func notifyVideoFrame() {
-    FarlinkPlatformRunLoop.perform { [weak self] in
-      guard let self, let tid = self.mailbox.takeQueuedWake() else { return }
-      self.registry?.textureFrameAvailable(tid)
-    }
-  }
-
-  func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    let frame = mailbox.consume()
-    if frame.wake { notifyVideoFrame() }
-    guard let buffer = frame.image else { return nil }
-    return Unmanaged.passRetained(buffer)
-  }
-
-  private static let captureContext = CIContext(options: [
-    .cacheIntermediates: false, .priorityRequestLow: true,
-  ])
-
-  // Read the decoder's latest buffer without consuming a queued picture.
-  // The SDR mailbox may still contain an older image during HDR playback.
-  fileprivate func captureJPEG(textureId: Int64, maxWidth: Int, maxHeight: Int)
-    -> (bytes: Data, width: Int, height: Int)? {
-    guard mailbox.registeredID == textureId else { return nil }
-    hdrLock.lock()
-    let hdr = hdrFrames.latest
-    let frame = hdr ?? mailbox.snapshot()
-    hdrLock.unlock()
-    guard let frame else { return nil }
-
-    let w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame)
-    guard w > 0, h > 0, let sRGB = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-    let scale = min(1, Double(maxWidth) / Double(w), Double(maxHeight) / Double(h))
-    let width = max(1, Int((Double(w) * scale).rounded()))
-    let height = max(1, Int((Double(h) * scale).rounded()))
-
-    var options: [CIImageOption: Any] = [:]
-    if hdr != nil {
-      guard let pq = CGColorSpace(name: CGColorSpace.itur_2100_PQ) else { return nil }
-      options = [.colorSpace: pq, .toneMapHDRtoSDR: true]
-    }
-    let image = CIImage(cvPixelBuffer: frame, options: options)
-    let transform = CGAffineTransform(scaleX: CGFloat(width) / CGFloat(w),
-                                      y: CGFloat(height) / CGFloat(h))
-    let scaled = image.transformed(by: transform, highQualityDownsample: true)
-      .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-    let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
-    guard let bytes = Self.captureContext.jpegRepresentation(
-      of: scaled, colorSpace: sRGB, options: [quality: 0.9]
-    ), !bytes.isEmpty else { return nil }
-    return (bytes, width, height)
   }
 }
 
@@ -1315,8 +913,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   func create(withViewIdentifier id: Int64, arguments args: Any?) -> NSView {
-    let texture = (args as? NSNumber).flatMap { videoTexture($0.int64Value) }
-    return FarlinkHdrView(id: id, texture: texture)
+    let sdr = (args as? [String: Any])?["sdr"] as? NSNumber
+    let texture = (sdr ?? args as? NSNumber).flatMap { videoTexture($0.int64Value) }
+    return FarlinkMetalView(id: id, texture: texture, sdr: sdr != nil)
   }
 
   func attachMainViewController(_ controller: FlutterViewController) {
@@ -1356,7 +955,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     if let icon = NSImage(named: "DeviceWarning") {
       alert.icon = icon
     }
-    alert.addButton(withTitle: "确认").keyEquivalent = "\r"
+    let confirmLabel = args["confirmLabel"] as? String ?? "确认"
+    alert.addButton(withTitle: confirmLabel).keyEquivalent = "\r"
     alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
     if args["allowSuppression"] as? Bool == true {
       alert.showsSuppressionButton = true
@@ -1459,7 +1059,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         result(-1)
         return
       }
-      result(videoTexture(tid)?.syncHdr(viewID: viewID) ?? -1)
+      result(videoTexture(tid)?.syncSurface(viewID: viewID) ?? -1)
     case "videoPullStats":
       guard let remoteId = args["remoteId"] as? String,
             let id = (args["textureId"] as? NSNumber)?.int64Value else {
@@ -1508,8 +1108,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       result(nil)
     case "updateFullscreenNotchBar":
       lastNotchBarArgs = args
-      notchBarPanel?.update(args: args)
-      syncNotchBarVisibility()
+      if let panel = notchBarPanel, panel.isVisible {
+        panel.update(args: args)
+      } else {
+        syncNotchBarVisibility()
+      }
       result(nil)
 
     case "setSessionWindowFrame":

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "display_color_state.h"
+#include "dxgi_color_probe.h"
 #include "dxgi_capture_gate.h"
 #include "captured_nv12_frame.h"
 #include "rd_log.h"
@@ -123,6 +124,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   // Per-output active color mode. HDR can change while the output stays
   // selected, so this is refreshed while FP16 frames arrive.
   DisplayColorState color_state_;
+  DxgiColorProbe color_probe_;
+  DxgiColorProbe::Device color_device_{};
   ULONGLONG next_color_query_tick_ = 0;
   // Once the FP16 path fails, ask DXGI for its 8-bit conversion instead of
   // corrupting or dropping every frame. A new capturer instance retries.

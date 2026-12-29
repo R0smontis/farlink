@@ -14,6 +14,7 @@ class MacDeviceInfoDialog extends StatelessWidget {
     required this.connection,
     this.onRename,
     this.onDelete,
+    this.onRevoke,
   });
 
   static bool get enabled => defaultTargetPlatform == TargetPlatform.macOS;
@@ -23,6 +24,7 @@ class MacDeviceInfoDialog extends StatelessWidget {
   final List<(String, String)> connection;
   final VoidCallback? onRename;
   final VoidCallback? onDelete;
+  final VoidCallback? onRevoke;
 
   @override
   Widget build(BuildContext context) {
@@ -132,6 +134,10 @@ class MacDeviceInfoDialog extends StatelessWidget {
                 child: Row(
                   children: [
                     if (onDelete != null) button('删除设备', onDelete),
+                    if (onRevoke != null) ...[
+                      const SizedBox(width: 8),
+                      button('移出账号', onRevoke),
+                    ],
                     const Spacer(),
                     button('完成', null, primary: true),
                   ],

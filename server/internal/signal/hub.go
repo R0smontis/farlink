@@ -41,6 +41,10 @@ type Client struct {
 	challenge            *pendingChallenge
 	subscriptions        map[string]struct{}
 	closed               bool
+	// Only an actual device challenge proves possession of the bound key.
+	// Legacy password and reconnect logins can carry the same public key.
+	deviceProof       bool
+	nextControlReport time.Time
 }
 
 func (c *Client) sendJSON(v any) error {
@@ -110,6 +114,7 @@ type Hub struct {
 	limiter   *AuthRateLimiter
 	startedAt time.Time
 	upgrader  websocket.Upgrader
+	stun6     stun6Cache
 
 	mu           sync.RWMutex
 	clientsByID  map[string]*Client
@@ -122,6 +127,7 @@ type Hub struct {
 	routeGen map[string]string
 
 	displayInvites displayInviteLimiter
+	controlEnds    displayInviteLimiter
 
 	routerMu sync.RWMutex
 	routers  map[string]*routerClient
@@ -171,7 +177,13 @@ func (h *Hub) OnlineDeviceMeta(deviceID string) (online bool, platform, version 
 }
 
 func (h *Hub) registerClient(c *Client, userID, publicKey string, iceVer, resumeVer int) {
+	h.registerIdentity(c, userID, publicKey, iceVer, resumeVer, false)
+}
+
+func (h *Hub) registerIdentity(c *Client, userID, publicKey string, iceVer, resumeVer int, proof bool) {
 	c.mu.Lock()
+	c.deviceProof = proof
+	c.nextControlReport = time.Time{}
 	c.authenticated = true
 	c.userID = userID
 	c.publicKey = publicKey

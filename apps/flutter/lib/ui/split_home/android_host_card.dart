@@ -1,22 +1,5 @@
 part of 'mobile_home_shell.dart';
 
-const _hostChannel = MethodChannel('cn.farlink.app/host');
-
-// AnimatedSwitcher can keep two copies of the page mounted during navigation.
-// Only the first listener installs the handler and the last removes it.
-final StreamController<Map<String, dynamic>> _hostChanges =
-    StreamController.broadcast(
-      sync: true,
-      onListen: () {
-        _hostChannel.setMethodCallHandler((call) async {
-          if (call.method != 'changed') throw MissingPluginException();
-          final data = call.arguments;
-          if (data is Map) _hostChanges.add(Map<String, dynamic>.from(data));
-        });
-      },
-      onCancel: () => _hostChannel.setMethodCallHandler(null),
-    );
-
 class _AndroidHostCard extends ConsumerStatefulWidget {
   const _AndroidHostCard({required this.active});
   final bool active;
@@ -44,7 +27,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _changes = _hostChanges.stream.listen(_update);
+    _changes = AndroidHostEvents.changes.listen(_update);
     unawaited(_run('status'));
   }
 
@@ -117,7 +100,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
       });
     }
     try {
-      final status = await _hostChannel.invokeMapMethod<String, dynamic>(
+      final status = await AndroidHostEvents.channel.invokeMapMethod<String, dynamic>(
         method,
         (method == 'enable' || method == 'enableEnhanced')
             ? {'hevc': _preferHevc}
@@ -153,7 +136,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
     final reveal = _reveal;
     String? password;
     try {
-      password = await _hostChannel.invokeMethod<String>('credential', {
+      password = await AndroidHostEvents.channel.invokeMethod<String>('credential', {
         'lan': lan,
       });
     } on PlatformException {

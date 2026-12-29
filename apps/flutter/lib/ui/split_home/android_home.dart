@@ -373,7 +373,10 @@ class _AndroidCard extends StatelessWidget {
                                   ),
                                 ),
                                 const SizedBox(height: 5),
-                                AndroidPlatformBadge(d, active: online),
+                                Row(children: [
+                                  AndroidPlatformBadge(d, active: online),
+                                  ControlledBadge(d, mobile: true),
+                                ]),
                               ],
                             ),
                           ),
@@ -583,6 +586,7 @@ class _AndroidAssist extends StatelessWidget {
 class _AndroidMine extends StatelessWidget {
   const _AndroidMine({
     required this.actions,
+    required this.onHistory,
     required this.state,
     required this.deviceId,
     required this.onSettings,
@@ -594,12 +598,13 @@ class _AndroidMine extends StatelessWidget {
   final FarlinkAppState state;
   final String deviceId;
   final ValueChanged<int> onSettings;
-  final VoidCallback onFavorites, onLock, onCopy;
+  final VoidCallback onHistory, onFavorites, onLock, onCopy;
   @override
   Widget build(BuildContext context) {
     final s = AndroidStyle.of(context);
     final local = state.snapshot.local;
     final account = state.snapshot.account;
+    final endpoint = state.snapshot.accountServer;
     Widget item(
       IconData icon,
       String title,
@@ -627,7 +632,9 @@ class _AndroidMine extends StatelessWidget {
       children: [
         GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: actions.onOpenAccount,
+          onTap: account.signedIn || account.busy
+              ? null
+              : actions.onOpenAccount,
           child: Row(
             children: [
               const AndroidIcon('home_profile_avatar', size: 64),
@@ -637,27 +644,40 @@ class _AndroidMine extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      account.signedIn && account.username.isNotEmpty
-                          ? account.username
-                          : '点击登录账号',
+                      _accountTitle(account),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: s.text(21, weight: FontWeight.w600),
                     ),
                     const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Text('我的账号', style: s.text(13, color: s.secondary)),
-                        Icon(LucideIcons.chevronRight, size: 14, color: s.icon),
-                      ],
-                    ),
+                    if (account.signedIn)
+                      Text(
+                        endpoint.host.isEmpty
+                            ? '已登录'
+                            : '${endpoint.host}:${endpoint.port}',
+                        style: s.text(13, color: s.secondary),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      )
+                    else if (!account.busy)
+                      Row(
+                        children: [
+                          Text('登录或注册', style: s.text(13, color: s.secondary)),
+                          Icon(
+                            LucideIcons.chevronRight,
+                            size: 14,
+                            color: s.icon,
+                          ),
+                        ],
+                      ),
                   ],
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 28),
+        if (account.signedIn) const _MobileAccountActions(),
+        SizedBox(height: account.signedIn ? 14 : 28),
         GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: deviceId.isEmpty ? () => onSettings(3) : onCopy,
@@ -712,7 +732,7 @@ class _AndroidMine extends StatelessWidget {
         const SizedBox(height: 10),
         AndroidGroup(
           children: [
-            item(LucideIcons.circleUser, '账号与同步', actions.onOpenAccount),
+            item(LucideIcons.history, '连接记录', onHistory),
             item(
               LucideIcons.server,
               '信令服务器设置',

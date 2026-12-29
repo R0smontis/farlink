@@ -11,7 +11,7 @@
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
-#include "features/devices/virtual_microphone.h"
+#include "features/devices/virtual_microphone_win.h"
 #endif
 
 namespace crossdesk {
@@ -83,6 +83,9 @@ bool HasPhysicalAudio() {
 const char* MicrophoneReplyError(MicrophoneReply reply) {
   switch (reply) {
     case MicrophoneReply::no_output: return "host_no_speaker";
+    case MicrophoneReply::cable_input_silent: return "host_cable_input_silent";
+    case MicrophoneReply::cable_output_silent: return "host_cable_output_silent";
+    case MicrophoneReply::cable_app_silent: return "host_cable_app_silent";
     case MicrophoneReply::disabled: return "host_microphone_disabled";
     case MicrophoneReply::busy: return "host_microphone_busy";
     case MicrophoneReply::not_allowed: return "microphone_not_allowed";
@@ -119,7 +122,14 @@ const char* GuiRuntime::MicrophoneInputUnavailable([[maybe_unused]] bool may_req
 #ifdef __APPLE__
   // Only the visible UI requests permission; FFI calls and delayed readiness
   // must never open an unapproved recording device.
-  if (!MacMicrophoneAuthorized(may_request)) return "microphone_permission";
+  if (may_request) {
+    // The foreground UI only needs a hint to enable the microphone button.
+    // Starting capture and opening the audio device always make a fresh check.
+    mac_microphone_probe_requested_ = true;
+    if (!mac_microphone_can_request_) return "microphone_permission";
+  } else if (!MacMicrophoneAuthorized(false)) {
+    return "microphone_permission";
+  }
 #endif
   if (!HasPhysicalAudio()) return "microphone_audio_unavailable";
   if (!HasAudioDevice(true)) return "no_microphone";
@@ -221,7 +231,56 @@ void GuiRuntime::HandleMicrophoneStatus(RemoteSession& session, MicrophoneMessag
   }
 }
 
+#ifdef _WIN32
+const char* GuiRuntime::CableWarning() const {
+  switch (microphone_cable_warning_.load()) {
+    case voice::CableBlock::input_muted: return "host_cable_input_muted";
+    case voice::CableBlock::input: return "host_cable_input_silent";
+    case voice::CableBlock::output: return "host_cable_output_silent";
+    case voice::CableBlock::application: return "host_cable_app_silent";
+    default: return nullptr;
+  }
+}
+
+bool GuiRuntime::UnmuteCableInputFromSettings() {
+  if (!microphone_playback_allowed_ || unattended_host_ || managed_host_frontend_ ||
+      microphone_cable_warning_.load() != voice::CableBlock::input_muted ||
+      !VoiceDestination() || !voice::UnmuteCableInput()) return false;
+  std::lock_guard lock(microphone_mutex_);
+  microphone_cable_warning_.store(voice::CableBlock::none);
+  microphone_cable_.Begin();
+  return true;
+}
+#endif
+
 void GuiRuntime::PollSessionMicrophone() {
+#ifdef _WIN32
+  {
+    std::unique_lock lock(microphone_mutex_);
+    auto& playback = microphone_playback_;
+    if (microphone_playback_allowed_ && (playback.stream || !microphone_cable_.Checked() ||
+                                       microphone_cable_warning_.load() != voice::CableBlock::none)) {
+      const auto block = microphone_cable_.Poll(SDL_GetTicks(), voice::CheckCableLevels);
+      if (microphone_cable_.Checked()) {
+        const auto latest = microphone_cable_.Last();
+        if (microphone_cable_warning_.exchange(latest) != latest) microphone_cable_dirty_ = true;
+      }
+      if (playback.stream && block != voice::CableBlock::none) {
+        const auto id = playback.id;
+        const auto request = playback.request;
+        const auto reply = block == voice::CableBlock::input || block == voice::CableBlock::input_muted
+                               ? MicrophoneReply::cable_input_silent :
+                           block == voice::CableBlock::output ? MicrophoneReply::cable_output_silent :
+                           MicrophoneReply::cable_app_silent;
+        SDL_DestroyAudioStream(playback.stream);
+        playback = {};
+        lock.unlock();
+        SendMicrophoneStatus(id, request, reply);
+        return;
+      }
+    }
+  }
+#endif
   std::shared_ptr<RemoteSession> session;
   const char* error = nullptr;
   {
@@ -321,6 +380,13 @@ void GuiRuntime::NoteMicrophoneRoute(const std::string& id, PeerEventHandler* so
 
 void GuiRuntime::SetMicrophonePlaybackAllowed(bool enabled) {
   microphone_playback_allowed_ = enabled;
+#ifdef _WIN32
+  {
+    std::lock_guard lock(microphone_mutex_);
+    microphone_cable_warning_.store(voice::CableBlock::none);
+    microphone_cable_.Begin();
+  }
+#endif
   if (!enabled) WithdrawMicrophonePlayback();
   for (const auto& id : ConnectedControllers()) AnnounceHostCapabilities(id);
 }
@@ -369,6 +435,7 @@ void GuiRuntime::HandleMicrophoneRequest(const std::string& id, PeerEventHandler
 #ifdef _WIN32
         playback.destination = destination;
         playback.next_check_ms = SDL_GetTicks() + 500;
+        microphone_cable_.Begin();
 #endif
         reply = MicrophoneReply::ready;
       } else {
@@ -400,7 +467,12 @@ void GuiRuntime::ReceiveMicrophone(const std::string& id, PeerEventHandler* sour
     const bool bound = SDL_GetAudioStreamFormat(playback.stream, &input, nullptr) &&
         (input.channels == spec.channels || SDL_SetAudioStreamFormat(playback.stream, &spec, nullptr));
     const int queued = SDL_GetAudioStreamQueued(playback.stream);
-    const bool drained = queued >= 0 && queued < playback.last_queued;
+    bool drained = queued >= 0 && queued < playback.last_queued;
+#ifdef _WIN32
+    // The initial probe contains silence only. Don't tell the controller
+    // to open its real microphone until this cable has passed its check.
+    drained = drained && microphone_cable_.Checked();
+#endif
     bool connected = true;
 #ifdef _WIN32
     if (now >= playback.next_check_ms) {

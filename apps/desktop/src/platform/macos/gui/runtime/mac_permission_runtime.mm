@@ -9,8 +9,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/NSRunningApplication.h>
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace crossdesk {
 
@@ -103,6 +105,16 @@ void GuiRuntime::OpenScreenRecordingPreferences() {
   }
 }
 
+GuiRuntime::MacPermissionSample GuiRuntime::ReadMacPermissions(bool microphone) {
+  @autoreleasepool {
+    MacPermissionSample result{CheckScreenRecordingPermission(),
+                               CheckAccessibilityPermission(), std::nullopt,
+                               QueryScreenLock()};
+    if (microphone) result.microphone = MacMicrophoneAuthorized(true);
+    return result;
+  }
+}
+
 void GuiRuntime::RefreshMacPermissionStatus(bool force) {
   if (mac_permission_migration_task_.valid() &&
       mac_permission_migration_task_.wait_for(std::chrono::seconds(0)) ==
@@ -118,9 +130,28 @@ void GuiRuntime::RefreshMacPermissionStatus(bool force) {
     force = true;
   }
   const uint32_t now = static_cast<uint32_t>(SDL_GetTicks());
-  if (!force && mac_permission_status_initialized_ &&
-      now - mac_permission_last_check_tick_ <
-          kPermissionRefreshIntervalVisibleMs) {
+  MacPermissionSample sample{};
+  if (force || !mac_permission_status_initialized_) {
+    // Launch, manual refresh and permission changes supersede pending results.
+    // A promise-backed future never joins an outstanding TCC query here.
+    mac_permission_probe_ = {};
+    sample = ReadMacPermissions(true);
+    mac_permission_last_check_tick_ = now;
+  } else if (mac_permission_probe_.valid()) {
+    if (mac_permission_probe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return;
+    sample = mac_permission_probe_.get();
+  } else {
+    if (now - mac_permission_last_check_tick_ < kPermissionRefreshIntervalVisibleMs) return;
+    mac_permission_last_check_tick_ = now;
+    // Never block playback or mouse dispatch on permission IPC. The worker
+    // owns only the result promise, not the runtime or any AppKit object.
+    const bool microphone = std::exchange(mac_microphone_probe_requested_, false);
+    auto result = std::make_shared<std::promise<MacPermissionSample>>();
+    mac_permission_probe_ = result->get_future();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      result->set_value(ReadMacPermissions(microphone));
+    });
     return;
   }
 
@@ -129,9 +160,10 @@ void GuiRuntime::RefreshMacPermissionStatus(bool force) {
   const bool old_accessibility_granted = mac_accessibility_permission_granted_;
   const bool had_permission_status = mac_permission_status_initialized_;
 
-  mac_screen_recording_permission_granted_ = CheckScreenRecordingPermission();
-  mac_accessibility_permission_granted_ = CheckAccessibilityPermission();
-  mac_permission_last_check_tick_ = now;
+  mac_session_lock_ = sample.lock;
+  mac_screen_recording_permission_granted_ = sample.screen_recording;
+  mac_accessibility_permission_granted_ = sample.accessibility;
+  if (sample.microphone) mac_microphone_can_request_ = *sample.microphone;
   mac_permission_status_initialized_ = true;
 
   const bool permission_revoked = had_permission_status &&
@@ -158,7 +190,7 @@ void GuiRuntime::RefreshMacPermissionStatus(bool force) {
 }
 
 bool GuiRuntime::EnsureMacScreenRecordingPermission() {
-  RefreshMacPermissionStatus(false);
+  RefreshMacPermissionStatus(true);
   if (mac_screen_recording_permission_granted_) {
     return true;
   }
@@ -168,7 +200,7 @@ bool GuiRuntime::EnsureMacScreenRecordingPermission() {
 }
 
 bool GuiRuntime::EnsureMacAccessibilityPermission() {
-  RefreshMacPermissionStatus(false);
+  RefreshMacPermissionStatus(true);
   if (mac_accessibility_permission_granted_) {
     return true;
   }

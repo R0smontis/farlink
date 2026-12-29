@@ -98,6 +98,7 @@ Future<bool> showDeviceConfirmation({
               ShadTheme.maybeOf(context, listen: false)?.brightness ==
               Brightness.dark,
           'allowSuppression': onSuppress != null,
+          if (confirmLabel != '确认') 'confirmLabel': confirmLabel,
         });
     if (!context.mounted || result?['confirmed'] != true) return false;
     onSuppress?.call(result?['suppress'] == true);

@@ -60,7 +60,13 @@ class ScreenLockMonitor {
     if (queried_once_ && now - last_query_ < interval_) return result;
     queried_once_ = true;
     last_query_ = now;
-    const ScreenLockState state = query_ ? query_() : QueryScreenLock();
+    return Observe(query_ ? query_() : QueryScreenLock());
+  }
+
+  // Consume an OS sample made off the UI thread. A subsequent synchronous
+  // poll (e.g. on a new incoming connection) must still read a fresh state.
+  Transition Observe(ScreenLockState state) {
+    Transition result;
     if (state == ScreenLockState::unknown) return result;
     if (last_known_ != ScreenLockState::unknown && state != last_known_) {
       result.became_locked = state == ScreenLockState::locked;

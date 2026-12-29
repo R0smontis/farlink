@@ -15,6 +15,10 @@ class FarlinkNativePlugin final {
   struct VideoRegistration;
 
   void HandleMethodCall(FlMethodChannel* channel, FlMethodCall* method_call);
+  void HandleHistoryCall(FlMethodCall* call);
+  int64_t OpenHistoryWindow(FlValue* args);
+  void CloseHistoryWindow();
+  static void HistoryDestroyed(GtkWidget* widget, gpointer user_data);
   int64_t RegisterVideoTexture(const char* remote_id,
                                int64_t core_address,
                                int64_t setter_address);
@@ -22,6 +26,10 @@ class FarlinkNativePlugin final {
 
   FlTextureRegistrar* texture_registrar_ = nullptr;
   FlMethodChannel* channel_ = nullptr;
+  FlMethodChannel* history_channel_ = nullptr;
+  GWeakRef main_view_;
+  GtkWidget* history_window_ = nullptr;
+  int64_t history_view_id_ = -1;
   GHashTable* registrations_ = nullptr;
 };
 

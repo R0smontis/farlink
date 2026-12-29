@@ -1,8 +1,12 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart'
     show LucideIcons, ShadIconButton, ShadTheme;
+
+import 'windows_home_svg.dart';
 
 /// Desktop artwork and the original icon for pages shared with mobile.
 /// Platform tiles are always full colour and have their own mobile renderer.
@@ -20,6 +24,7 @@ enum HomeGlyph {
   network('icon_network_menu_normal', LucideIcons.globe),
   lan(null, LucideIcons.network),
   server(null, LucideIcons.server),
+  history(null, LucideIcons.bell),
   up('home_device_top_arrow_black', LucideIcons.chevronUp),
   down('icon_spilt_home_second_screen_down', LucideIcons.chevronDown),
   right('icon_spilt_home_second_screen_right', LucideIcons.chevronRight),
@@ -71,6 +76,15 @@ enum HomeGlyph {
     LucideIcons.mousePointerClick,
   ),
   session('icon_top_controlled_computer', LucideIcons.monitor),
+  controlCount('icon_device_controlling_count_blue', null),
+  controlArrow('icon_top_controlled_arrow', null),
+  controlBanner.artwork('icon_top_controlled_bg'),
+  controllerMac.artwork('icon_macospc_40'),
+  controllerWindows.artwork('icon_winpc_40'),
+  controllerLinux.artwork('icon_linuxpc_40'),
+  controllerAndroid.artwork('icon_android_40'),
+  controllerTV.artwork('icon_androidtv_40'),
+  controllerPhone.artwork('icon_iphone_40'),
   security('icon_control_menu_safe', LucideIcons.shieldCheck),
   warning.artwork('common_toast_warn', LucideIcons.shieldAlert),
   palette(null, LucideIcons.palette),
@@ -160,6 +174,8 @@ class HomeIcon extends StatelessWidget {
     this.width,
     this.color,
     this.semanticLabel,
+    this.windowsAsset,
+    this.windowsState,
   });
 
   final HomeGlyph glyph;
@@ -167,6 +183,56 @@ class HomeIcon extends StatelessWidget {
   final double? width;
   final Color? color;
   final String? semanticLabel;
+
+  /// Opt in at the call site for glyphs shared with settings or session menus.
+  /// Asset stems omit the Windows home prefix and the SVG extension.
+  final String? windowsAsset;
+  final WidgetState? windowsState;
+
+  String? _windowsArtwork(double height) {
+    if (windowsAsset != null) return windowsAsset;
+    final variant = WindowsHomeSvg.variant(windowsState);
+    final large = height >= 40 ? 40 : 32;
+    final offline = height >= 32 ? 32 : 20;
+    return switch (glyph) {
+      HomeGlyph.titleMore => 'device_title_more_$variant',
+      HomeGlyph.allDevices => 'all_device_20',
+      HomeGlyph.startAssist => 'start_remote_assistant',
+      HomeGlyph.favorites => 'device_favorites',
+      HomeGlyph.emptyFavorites => 'empty_favorites',
+      HomeGlyph.addApp => 'add_app',
+      HomeGlyph.manageApps => 'app_manager_$variant',
+      HomeGlyph.removeApp => switch (windowsState) {
+        WidgetState.pressed => 'remove_app_pressed',
+        WidgetState.hovered => 'remove_app_hover',
+        _ => 'remove_app_normal',
+      },
+      HomeGlyph.defaultApp => 'app_icon_failed',
+      HomeGlyph.enterDesktop => 'desktop_arrow_$variant',
+      HomeGlyph.controlled => 'desktop_connected',
+      HomeGlyph.winOnline => 'win_online_20',
+      HomeGlyph.winOffline => 'win_offline_$offline',
+      HomeGlyph.winLarge => 'win_online_$large',
+      HomeGlyph.macosOnline => 'ios_mac_online_20',
+      HomeGlyph.macosOffline => 'ios_mac_offline_$offline',
+      HomeGlyph.macosLarge => 'ios_mac_online_$large',
+      HomeGlyph.linuxOnline => 'linux_online_20',
+      HomeGlyph.linuxOffline => 'linux_offline_$offline',
+      HomeGlyph.linuxLarge => 'linux_online_$large',
+      HomeGlyph.androidOnline => 'an_phone_online_20',
+      HomeGlyph.androidOffline => 'an_phone_offline_$offline',
+      HomeGlyph.androidLarge => 'an_phone_online_$large',
+      HomeGlyph.iosOnline => 'ios_phone_online_20',
+      HomeGlyph.iosOffline => 'ios_phone_offline_$offline',
+      HomeGlyph.iosLarge => 'ios_phone_online_$large',
+      HomeGlyph.tvOnline => 'dev_tv_online',
+      HomeGlyph.tvOffline =>
+        height >= 32 ? 'an_tv_offline_32' : 'dev_tv_offline',
+      HomeGlyph.tvLarge => 'an_tv_online_$large',
+      HomeGlyph.harmonyLarge => 'hmos_online_32',
+      _ => null,
+    };
+  }
 
   static bool isMobile(BuildContext context) =>
       Platform.isAndroid ||
@@ -234,33 +300,42 @@ class HomeIcon extends StatelessWidget {
         theme.color ??
         DefaultTextStyle.of(context).style.color ??
         const Color(0xff1a1a1a);
+    final windows = defaultTargetPlatform == TargetPlatform.windows;
     final nativeTool =
-        Platform.isMacOS &&
+        !windows &&
+            Platform.isMacOS &&
             (height == 20 || (glyph == HomeGlyph.account && height == 22)) &&
             MediaQuery.maybeDevicePixelRatioOf(context) == 2
         ? glyph.macToolbarAsset
         : null;
     final path = nativeTool ?? glyph.assetPath;
+    Widget image = path == null
+        ? CustomPaint(painter: _HomeLinePainter(glyph, tint))
+        : Image.asset(
+            path,
+            fit: BoxFit.contain,
+            excludeFromSemantics: true,
+            color: glyph.fullColor ? null : tint,
+            colorBlendMode: BlendMode.srcIn,
+            filterQuality: nativeTool != null
+                ? FilterQuality.none
+                : glyph.fullColor
+                ? FilterQuality.medium
+                : FilterQuality.high,
+          );
+    if (windows) {
+      final name = _windowsArtwork(height);
+      if (name != null) {
+        image = WindowsHomeSvg(
+          name,
+          color: glyph.fullColor ? null : tint,
+          fallback: image,
+        );
+      }
+    }
     return Semantics(
       label: semanticLabel,
-      child: SizedBox(
-        height: height,
-        width: width ?? height,
-        child: path == null
-            ? CustomPaint(painter: _HomeLinePainter(glyph, tint))
-            : Image.asset(
-                path,
-                fit: BoxFit.contain,
-                excludeFromSemantics: true,
-                color: glyph.fullColor ? null : tint,
-                colorBlendMode: BlendMode.srcIn,
-                filterQuality: nativeTool != null
-                    ? FilterQuality.none
-                    : glyph.fullColor
-                    ? FilterQuality.medium
-                    : FilterQuality.high,
-              ),
-      ),
+      child: SizedBox(height: height, width: width ?? height, child: image),
     );
   }
 }
@@ -319,6 +394,29 @@ class _HomeLinePainter extends CustomPainter {
     canvas.save();
     canvas.scale(size.width / 20, size.height / 20);
     switch (glyph) {
+      case HomeGlyph.history:
+        canvas.drawPath(
+          Path()
+            ..moveTo(8.5, 4)
+            ..arcToPoint(
+              const Offset(11.5, 4),
+              radius: const Radius.circular(1.5),
+            )
+            ..cubicTo(17.5, 5.6, 13, 10, 17.1, 13.25)
+            ..quadraticBezierTo(18, 14.75, 16.5, 14.75)
+            ..lineTo(3.5, 14.75)
+            ..quadraticBezierTo(2, 14.75, 2.9, 13.25)
+            ..cubicTo(7, 10, 2.5, 5.6, 8.5, 4)
+            ..close(),
+          stroke,
+        );
+        canvas.drawArc(
+          const Rect.fromLTWH(7.4, 12.25, 5.2, 5.4),
+          0,
+          3.141593,
+          false,
+          stroke,
+        );
       case HomeGlyph.server:
         for (final y in [3.0, 11.0]) {
           box(2, y, 16, 6, 1.8);

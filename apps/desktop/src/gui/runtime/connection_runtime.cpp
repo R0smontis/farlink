@@ -1196,6 +1196,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
 
     // Ask locally before Join unless a trusted-device identity can perform
     // passwordless verification with a capable signaling server & host.
+    props->join_submitted_ = false;
     if (!props->connection_auth_.Begin(props->remote_password_, trusted_devices_ != nullptr)) {
       props->rejoin_ = false;
       return 0;
@@ -1205,6 +1206,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     if (props->peer_) {
       ret = MiniRtcJoinConnection(props->peer_, remote_id_with_pwd.c_str());
       if (0 == ret) {
+        props->join_submitted_ = true;
         props->rejoin_ = false;
       } else {
         props->rejoin_ = true;

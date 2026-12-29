@@ -76,7 +76,7 @@ func CoturnCredentials(secret, userTag string, ttlSec int, now time.Time) (usern
 }
 
 // BuildIceConfig constructs a valid MiniRTC ICE v1 config plus optional legacy turn payload.
-func BuildIceConfig(cfg config.Config, userTag string, now time.Time) (*IceConfig, *LegacyTurnConfig) {
+func BuildIceConfig(cfg config.Config, userTag string, now time.Time, mappedIPv6 ...string) (*IceConfig, *LegacyTurnConfig) {
 	id, err := RandomHex(16)
 	if err != nil {
 		id = fmt.Sprintf("%032x", now.UnixNano())
@@ -122,6 +122,11 @@ func BuildIceConfig(cfg config.Config, userTag string, now time.Time) (*IceConfi
 		extraStun = DefaultExtraStunURLs
 	}
 	for _, u := range extraStun {
+		appendStun(u)
+	}
+	// Keep the configured primary and the existing IPv4 order. IPv6
+	// literals use the same deduplication and eight-endpoint budget.
+	for _, u := range mappedIPv6 {
 		appendStun(u)
 	}
 	if len(stunURLs) > 0 {

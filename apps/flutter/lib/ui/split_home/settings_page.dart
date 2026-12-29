@@ -21,6 +21,7 @@ import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/server_certificate_dialog.dart';
+import '../dialogs/device_confirmation.dart';
 import '../dialogs/signaling_binding_dialog.dart';
 import '../session/keyboard_shortcut_settings.dart';
 import '../widgets/home_icon.dart';
@@ -1092,6 +1093,23 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
+  Future<void> _restoreCableInput(FarlinkController ctrl) async {
+    const title = '解除 CABLE Input 静音';
+    const message = '其他使用这条虚拟音频线路的应用也会收到声音。是否解除静音？扬声器、默认设备和音量保持不变。';
+    final accepted = await showDeviceConfirmation(
+      context: context,
+      title: title, message: message, confirmLabel: '解除静音',
+      fallback: (dialog) => ShadDialog.alert(
+        title: const Text(title), description: const Text(message),
+        actions: [
+          ShadButton.outline(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+          ShadButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('解除静音')),
+        ],
+      ),
+    );
+    if (mounted && accepted) ctrl.unmuteVirtualCableInput();
+  }
+
   Widget _buildSecurityTab(
     FarlinkTokens tokens,
     FarlinkAppState state,
@@ -1099,8 +1117,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     bool isDark,
   ) {
     final local = state.snapshot.local;
+    final account = state.snapshot.account;
+    final policy = account.controlPolicy;
+    final multiControl = _WinSwitchRow(
+      key: const ValueKey('allow-multi-control'),
+      icon: HomeGlyph.session,
+      title: '允许多控一',
+      subtitle: !account.signedIn
+          ? '登录后可设置本账号下所有设备的多控规则。'
+          : policy == null
+          ? '请先同步账号，确认服务器已支持多控设置。'
+          : '对本账号所有设备生效。关闭后，新主控须先接管，已有连接不会自动断开。观看和文件传输不受影响。',
+      value: account.signedIn ? policy?.allowMultiControl : null,
+      enabled: account.signedIn && policy != null && !account.busy,
+      onChanged: ctrl.setAllowMultiControl,
+    );
     if (state.mobileViewer) {
-      return _WinCard(isDark: isDark, children: const [MobileTrustedDevices()]);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _WinCard(isDark: isDark, children: [multiControl]),
+          _cardGap,
+          _WinCard(isDark: isDark, children: const [MobileTrustedDevices()]),
+        ],
+      );
     }
     final trustedDevices = _SettingsLinkRow(
       icon: HomeGlyph.security,
@@ -1119,6 +1159,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final hostFileTransfer = state.configuredHostFileTransfer;
     final microphonePlayback = local.microphonePlaybackAllowed;
     final playbackBlock = local.microphonePlaybackUnavailable;
+    final cable = playbackBlock == null && microphonePlayback == true && local.platform == 'windows'
+        ? local.microphoneCableWarning : null;
     final appLock = ctrl.supportsAppLock ? state.appLock : null;
     final appLockSubtitle = switch (appLock) {
       null => '当前桌面核心不支持客户端锁定。',
@@ -1144,6 +1186,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               value: sameAccount,
               onChanged: ctrl.setAllowSameAccountControl,
             ),
+            multiControl,
           ],
         ),
         _cardGap,
@@ -1236,15 +1279,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               _WinSwitchRow(
                 icon: HomeGlyph.mic,
-                title: Platform.isWindows ? '允许接收控制端麦克风' : '允许播放控制端麦克风',
-                subtitle: playbackBlock != null
-                    ? sessionMediaReason(playbackBlock)
-                    : Platform.isWindows
-                        ? '仅本次运行有效。应用中选择 CABLE Output 作为麦克风，系统默认播放设备保留扬声器。'
-                        : '仅在本次运行期间有效。关闭会立即停止播放。',
-                linkLabel: playbackBlock == 'host_virtual_microphone_missing' ? 'VB-CABLE 官网' : null,
-                onLinkTap: () => unawaited(launchUrl(Uri.https('vb-audio.com', '/Cable/'),
-                    mode: LaunchMode.externalApplication)),
+                title: local.platform == 'windows' ? '允许接收控制端麦克风' : '允许播放控制端麦克风',
+                subtitle: switch (cable) {
+                  'host_cable_input_muted' => 'CABLE Input 已静音，应用无法收到主控端的声音。',
+                  'host_cable_input_silent' => '请在 Windows 声音设置中调高 CABLE Input 的输出音量。',
+                  'host_cable_output_silent' => '请检查 Windows 声音设置中 CABLE Output 的输入音量和静音状态。',
+                  'host_cable_app_silent' => '请在 Windows 音量合成器中恢复 Farlink 的音量。',
+                  _ => playbackBlock != null
+                      ? sessionMediaReason(playbackBlock)
+                      : local.platform == 'windows'
+                          ? '仅本次运行有效。保持扬声器为默认输出，确认 CABLE Input 未静音，在应用中选择 CABLE Output 作为麦克风。'
+                          : '仅在本次运行期间有效。关闭会立即停止播放。',
+                },
+                linkLabel: playbackBlock == 'host_virtual_microphone_missing'
+                    ? 'VB-CABLE 官网' : cable == 'host_cable_input_muted'
+                    ? '解除静音' : cable != null ? '声音设置' : null,
+                onLinkTap: () async {
+                  if (cable == 'host_cable_input_muted') return _restoreCableInput(ctrl);
+                  final url = cable == null ? Uri.https('vb-audio.com', '/Cable/')
+                      : Uri.parse(cable == 'host_cable_app_silent' ? 'ms-settings:apps-volume' : 'ms-settings:sound');
+                  if (!await launchUrl(url, mode: LaunchMode.externalApplication) && mounted) {
+                    ctrl.emitToast('无法打开系统页面', isError: true);
+                  }
+                },
                 value: microphonePlayback,
                 enabled: microphonePlayback || playbackBlock == null,
                 onChanged: ctrl.setMicrophonePlaybackAllowed,

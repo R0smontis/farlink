@@ -2,7 +2,7 @@
 import 'farlink_models.dart';
 
 /// Verified at the identity socket. A matching roster and a fresh trust-mesh
-/// read are still required before the mobile viewer may connect to the Mac.
+/// read are still required before the mobile viewer may connect to the host.
 class DisplayInvite {
   const DisplayInvite._(
     this.from,
@@ -11,14 +11,19 @@ class DisplayInvite {
     this.toKey,
     this.nonce,
     this.issued,
+    this._hostPlatform,
   );
   final String from, to, fromKey, toKey, nonce;
   final int issued;
+  final String? _hostPlatform;
 
   static final _id = RegExp(r'^[0-9]{9}$');
   static final _hex = RegExp(r'^[0-9a-f]{64}$');
 
-  static DisplayInvite? parse(Map<String, dynamic> value) {
+  static DisplayInvite? parse(
+    Map<String, dynamic> value, {
+    AccountState? account,
+  }) {
     if (value case {
       'from': final String from,
       'to': final String to,
@@ -34,7 +39,20 @@ class DisplayInvite {
           _hex.hasMatch(fromKey) &&
           _hex.hasMatch(toKey) &&
           _hex.hasMatch(nonce)) {
-        return DisplayInvite._(from, to, fromKey, toKey, nonce, issued);
+        // Bind to the account roster, never a platform supplied in the push.
+        final host = account?.devices
+            .where((d) => d.deviceId == from && d.publicKey == fromKey)
+            .firstOrNull;
+        if (account != null && host == null) return null;
+        return DisplayInvite._(
+          from,
+          to,
+          fromKey,
+          toKey,
+          nonce,
+          issued,
+          host?.platform,
+        );
       }
     }
     return null;
@@ -62,9 +80,13 @@ class DisplayInvite {
           (d) =>
               d.deviceId == from &&
               d.publicKey == fromKey &&
-              d.platform == 'macos',
+              _matchesHost(d.platform),
         );
   }
+
+  bool _matchesHost(String platform) =>
+      (platform == 'macos' || platform == 'windows') &&
+      (_hostPlatform == null || platform == _hostPlatform);
 
   bool trustedBy(List<TrustedDeviceEntry> peers) => peers.any(
     (d) =>
@@ -82,7 +104,7 @@ class DisplayInviteInbox {
     CoreSnapshot snapshot,
     int now,
   ) {
-    final invite = DisplayInvite.parse(value);
+    final invite = DisplayInvite.parse(value, account: snapshot.account);
     if (invite == null || !invite.eligible(snapshot, now)) return null;
     _seen.removeWhere((_, expires) => expires < now);
     if (_seen.containsKey(invite.nonce) || _seen.length >= 64) return null;
@@ -122,7 +144,9 @@ class DisplayStartup {
   bool _done = false;
 
   DisplayStep? advance(RemoteSessionState session, Map<String, dynamic> event) {
-    if (_done || session.remoteId != invite.from || event['attempt'] != attempt) {
+    if (_done ||
+        session.remoteId != invite.from ||
+        event['attempt'] != attempt) {
       return null;
     }
     if (session.status == 'closed' ||
@@ -133,18 +157,19 @@ class DisplayStartup {
     if (session.watchOnly || session.viewOnlyLocked) {
       return const DisplayFailed('观看模式下无法创建副屏');
     }
-    if (!session.isConnected) return null;
+    if (!session.isConnected || !invite._matchesHost(session.platform)) {
+      return null;
+    }
     final displays = session.displays;
     if (!_creating) {
       if (!displays.canCreateMoreVirtual || displays.virtualPending) {
         return null;
       }
-      if (session.platform != 'macos') return null;
       _creating = true;
       return const DisplayCommand('virtualDisplay', {'create': true});
     }
     if (displays.virtualError.isNotEmpty) {
-      return const DisplayFailed('Mac 未能创建虚拟屏幕');
+      return const DisplayFailed('远端电脑未能创建虚拟屏幕，请检查显示设置和系统权限');
     }
     final key = event['created_virtual_key'];
     if (key is String &&

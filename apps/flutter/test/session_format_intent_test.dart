@@ -66,6 +66,22 @@ void main() {
     expect(unavailable.microphoneDetail, contains('VB-CABLE'));
   });
 
+  test('a muted virtual cable identifies the right Windows control and permits retry', () {
+    for (final (reason, endpoint) in [
+      ('host_cable_input_silent', 'CABLE Input'),
+      ('host_cable_output_silent', 'CABLE Output'),
+      ('host_cable_app_silent', '音量合成器'),
+    ]) {
+      final media = SessionMediaState.fromCore({
+        'binding': 4, 'virtual_microphone': true, 'microphone_error': reason,
+      });
+      expect(media.microphoneDetail, contains(endpoint));
+      expect(media.microphoneDetail, contains('静音'));
+      expect(media.microphoneRequested, isFalse);
+      expect(media.canToggleMicrophone, isTrue);
+    }
+  });
+
   test('grant after window blur cannot start microphone uplink', () async {
     final ctrl = _FormatController();
     addTearDown(ctrl.dispose);

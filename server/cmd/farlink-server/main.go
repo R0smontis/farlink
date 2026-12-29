@@ -108,6 +108,7 @@ func runServe(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go hub.RefreshIPv6STUN(ctx)
 
 	go func() {
 		<-ctx.Done()

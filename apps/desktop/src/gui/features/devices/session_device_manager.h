@@ -24,6 +24,9 @@
 #include <remote_action.h>
 
 #include "common/screen_lock_monitor.h"
+#ifdef __APPLE__
+#include "deferred_audio_open.h"
+#endif
 #include "device_controller.h"
 #include "display_info.h"
 #include "platform/shell_file_drag.h"
@@ -209,7 +212,8 @@ public:
   }
 
 private:
-  int InitializeAudioOutput();
+  bool EnsureAudioOutput(const std::string& peer, const char* pcm, size_t bytes);
+  void PutAudio(const std::string& peer, const char* pcm, size_t bytes);
   unsigned ReleaseMouseButtonMask(unsigned mask);
   void DrainCapturedKeyboardInput();
 #ifdef __APPLE__
@@ -228,6 +232,9 @@ private:
                                 int fps, bool from_secure_desktop);
 
   GuiRuntime &owner_;
+#ifdef __APPLE__
+  DeferredAudioOpen audio_start_;
+#endif
   uint32_t output_device_ = 0;
   std::unordered_map<std::string, SDL_AudioStream*> output_streams_;
   // Bookkeeping for the playback queue cap: how many bytes were trimmed from

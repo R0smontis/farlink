@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' as ui;
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
@@ -6,9 +7,10 @@ import 'package:farlink_app/core/farlink_ffi.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/file_transfer_dialog.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart' show PointerScrollEvent;
+import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerScrollEvent;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_svg/flutter_svg.dart' as flutter_svg;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
@@ -162,6 +164,17 @@ Future<void> _pumpDialog(WidgetTester tester, _FileClient client, {
 Finder _button(Finder child) =>
     find.ancestor(of: child, matching: find.byType(ShadButton));
 
+Finder _send(String side) => find.byKey(ValueKey('ft-send-$side'));
+
+void _expectSend(WidgetTester tester, String side, {required bool enabled, String? label}) {
+  final button = _send(side);
+  expect(tester.getSize(button), const Size(68, 28));
+  expect(tester.getSemantics(button), isSemantics(
+    isButton: true, hasEnabledState: true, isEnabled: enabled, isFocusable: enabled,
+    hasTapAction: enabled, label: label,
+  ));
+}
+
 Future<void> _open(WidgetTester tester, _FileClient client) async {
   await tester.pump();
   for (final req in client.listings) {
@@ -192,7 +205,7 @@ class _AndroidController extends FarlinkController {
     required ValueChanged<Map<String, dynamic>> onEvent,
   }) async {
     receive = onEvent;
-    return (command: (action, args) async {
+    return (independentDevice: session == null ? device : null, command: (action, args) async {
       if (action == 'filesDownload') download = args['path'] as String;
       if (action == 'filesUpload') destination = args['path'] as String;
       return true;
@@ -201,6 +214,141 @@ class _AndroidController extends FarlinkController {
 }
 
 void main() {
+  test('All eight Windows send assets decode at their native size', () async {
+    for (final side in ['local', 'remote']) {
+      for (final state in ['normal', 'hover', 'clicked', 'disabled']) {
+        final path = 'assets/windows_icons/send_${side}_$state.svg';
+        final info = await flutter_svg.vg.loadPicture(flutter_svg.SvgAssetLoader(path), null);
+        addTearDown(info.picture.dispose);
+        expect(info.size, const Size(68, 28), reason: path);
+      }
+    }
+  });
+
+  test('macOS transfer arrows are bundled as original 2x images', () async {
+    for (final arrow in FileTransferArrow.values) {
+      final bytes = await rootBundle.load(arrow.assetPath);
+      final codec = await ui.instantiateImageCodec(Uint8List.sublistView(bytes));
+      addTearDown(codec.dispose);
+      final frame = await codec.getNextFrame();
+      addTearDown(frame.image.dispose);
+      expect(frame.image.width, 32, reason: arrow.assetPath);
+      expect(frame.image.height, 32, reason: arrow.assetPath);
+    }
+  });
+
+  for (final brightness in Brightness.values) {
+    testWidgets('Send artwork, hit boxes and directions stay aligned in $brightness', (tester) async {
+      tester.view.devicePixelRatio = 1.5;
+      tester.view.physicalSize = const Size(1080, 720) * 1.5;
+      addTearDown(tester.view.reset);
+      final client = _FileClient();
+      const locale = Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hans', countryCode: 'CN');
+      await tester.pumpWidget(ShadApp(
+        locale: locale, supportedLocales: const [locale],
+        theme: buildFarlinkTheme(brightness),
+        home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true,
+            defaultQuickDir: '/authorized'),
+      ));
+      await _open(tester, client);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      final windows = defaultTargetPlatform == TargetPlatform.windows;
+      final local = tester.getRect(_send('local'));
+      final remote = tester.getRect(_send('remote'));
+      expect(remote.left - local.right, 12);
+      expect(local.top, remote.top);
+
+      for (final side in ['local', 'remote']) {
+        final button = _send(side);
+        final bounds = side == 'local' ? local : remote;
+        final action = side == 'local' ? '发送到远端' : '发送到本机';
+        final artwork = find.descendant(of: button, matching: find.byType(windows ? flutter_svg.SvgPicture : Image));
+        void check(String state) {
+          final disabled = state == 'disabled';
+          _expectSend(tester, side, enabled: !disabled, label: disabled ? action : '$action（已选 1 项）');
+          expect(tester.getRect(_send('local')), local);
+          expect(tester.getRect(_send('remote')), remote);
+          if (windows) {
+            final loader = tester.widget<flutter_svg.SvgPicture>(artwork).bytesLoader as flutter_svg.SvgAssetLoader;
+            expect(loader.assetName, 'assets/windows_icons/send_${side}_$state.svg');
+            expect(loader.colorMapper != null, brightness == Brightness.dark);
+            expect(tester.getRect(artwork), bounds);
+          } else {
+            final arrow = side == 'local'
+                ? (disabled ? 'outstop' : 'arrowblue')
+                : (disabled ? 'instop' : 'arrowgreen');
+            final image = tester.widget<Image>(artwork).image as AssetImage;
+            expect(image.assetName, 'assets/home_icons/mac_icon_file_$arrow.png');
+            expect(tester.getSize(artwork), const Size.square(16));
+            expect(tester.getCenter(artwork).dx > bounds.center.dx, side == 'local');
+          }
+        }
+
+        check('disabled');
+        await tester.tap(button);
+        await tester.tap(find.text('$side.txt'));
+        await tester.pumpAndSettle();
+        check('normal');
+        await mouse.moveTo(bounds.center);
+        await tester.pumpAndSettle();
+        check('hover');
+        expect(find.text('$action（已选 1 项）'), findsOneWidget);
+        await mouse.down(bounds.center);
+        await tester.pump(const Duration(milliseconds: 120));
+        check('clicked');
+        await mouse.moveTo(Offset.zero);
+        await mouse.up();
+        await tester.pumpAndSettle();
+        check('normal');
+        await tester.tap(find.byKey(ValueKey('select-all-$side')));
+        await tester.pumpAndSettle();
+        check('disabled');
+      }
+      expect(client.copies, isEmpty);
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox());
+    }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
+  }
+
+  testWidgets('Localized send keeps multiple selections out of the layout and accepts the keyboard',
+      (tester) async {
+    final client = _FileClient();
+    await _pumpDialog(tester, client);
+    final entries = List.generate(12, (i) => _file('file-$i.txt'));
+    for (final request in client.listings) {
+      if (request.path == '@roots') {
+        client.directory(request.id, '@roots', const []);
+      } else {
+        client.directory(request.id, request.local ? '/src' : '/dest', entries);
+      }
+    }
+    await tester.pump(const Duration(milliseconds: 250));
+    for (final side in ['local', 'remote']) {
+      final button = _send(side);
+      final before = tester.getRect(button);
+      expect(find.descendant(of: button, matching: find.byType(flutter_svg.SvgPicture)), findsNothing);
+      await tester.tap(find.byKey(ValueKey('select-all-$side')));
+      await tester.pumpAndSettle();
+      final destination = side == 'local' ? 'remote' : 'local';
+      _expectSend(tester, side, enabled: true, label: 'Send to $destination device (12 selected)');
+      expect(tester.getRect(button), before);
+      final label = find.descendant(of: button, matching: find.text('Send'));
+      Focus.of(tester.element(label)).requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(side == 'local' ? LogicalKeyboardKey.enter : LogicalKeyboardKey.space);
+      await tester.pumpAndSettle();
+      expect(client.copies.last.paths, hasLength(12));
+      expect(client.copies.last.download, side == 'remote');
+      _expectSend(tester, side, enabled: false);
+      expect(tester.getRect(button), before);
+      client.events.add(const FarlinkFileBrowserEvent(id: 0, result: {'ok': true, 'message': 'queued'}));
+      await tester.pump(const Duration(milliseconds: 250));
+    }
+    expect(client.copies, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS, TargetPlatform.linux}));
+
   testWidgets('Desktop file window dedicates three rows to tasks and all extra height to browsing',
       (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -260,10 +408,10 @@ void main() {
     final check = find.byKey(const ValueKey('check-local:/authorized/local.txt'));
     await tester.tap(check);
     await tester.pumpAndSettle();
-    expect(find.text('发送 (1)'), findsOneWidget);
+    _expectSend(tester, 'local', enabled: true, label: 'Send to remote device (1 selected)');
     await tester.tap(check);
     await tester.pumpAndSettle();
-    expect(find.text('发送 (1)'), findsNothing);
+    _expectSend(tester, 'local', enabled: false);
     expect(client.copies, isEmpty);
     await tester.pumpWidget(const SizedBox());
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
@@ -303,8 +451,10 @@ void main() {
       home: FileTransferDialog(client: client, peerName: 'Peer', standaloneWindow: true),
     ));
     await _open(tester, client);
+    final before = tester.getRect(_send('local'));
     await tester.tap(find.text('local.txt'));
     await tester.pump();
+    expect(tester.getRect(_send('local')), before);
     for (final dpr in [1.0, 1.25, 1.5, 2.0]) {
       tester.view.devicePixelRatio = dpr;
       tester.view.physicalSize = const Size(464, 278) * dpr;
@@ -318,14 +468,17 @@ void main() {
           expect(find.text('51% · 1.0 MB/s'), findsOneWidget);
           expect(find.byKey(const ValueKey('task-cancel-75')).hitTestable(), findsOneWidget);
         }
-        if (i == 0) expect(find.text('发送 (1)'), findsOneWidget);
+        if (i == 0) {
+          _expectSend(tester, 'local', enabled: true, label: 'Send to remote device (1 selected)');
+          expect(tester.getRect(_send('local')), before);
+        }
       }
     }
     tester.view.physicalSize = const Size(780, 520) * 2;
     await tester.pumpAndSettle();
     expect(find.text('local.txt'), findsOneWidget);
     expect(find.text('remote.txt'), findsOneWidget);
-    expect(find.text('发送 (1)'), findsOneWidget);
+    _expectSend(tester, 'local', enabled: true, label: 'Send to remote device (1 selected)');
     await tester.pumpWidget(const SizedBox());
   }, variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.macOS}));
 
@@ -429,13 +582,21 @@ void main() {
     ));
     await tester.tap(find.text('文件传输'));
     await tester.pumpAndSettle();
+    final submit = find.byKey(const ValueKey('ft-mobile-submit'));
+    final busySize = tester.getSize(submit);
+    expect(tester.widget<ShadButton>(submit).enabled, isFalse);
     controller.receive({'listing': jsonEncode({
       'path': r'C:\Users\测试', 'parent': r'C:\Users', 'entries': [
         {'name': '报告.pdf', 'directory': false, 'size': 1024},
       ],
     })});
     await tester.pumpAndSettle();
+    expect(tester.widget<ShadButton>(submit).enabled, isTrue);
+    expect(tester.getSize(submit), busySize);
     await tester.tap(find.text('发送文件到此目录'));
+    await tester.pump();
+    expect(tester.widget<ShadButton>(submit).enabled, isFalse);
+    expect(tester.getSize(submit), busySize);
     expect(controller.destination, r'C:\Users\测试');
     controller.receive({'message': '已取消选择'});
     await tester.pumpAndSettle();
@@ -447,6 +608,7 @@ void main() {
     controller.receive({'message': '已接收', 'readyToSave': true});
     await tester.pumpAndSettle();
     expect(find.text('保存到手机'), findsOneWidget);
+    expect(tester.getSize(submit), busySize);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(controller.closed, isTrue);
@@ -784,15 +946,14 @@ void main() {
       final client = _FileClient();
       await _pumpDialog(tester, client);
       await _open(tester, client);
-      ShadButton send() => tester.widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')));
-      expect(send().enabled, isFalse);
-      final disabledColor = send().backgroundColor;
+      _expectSend(tester, 'local', enabled: false);
+      final disabledRect = tester.getRect(_send('local'));
       expect(tester.widget<ShadButton>(_button(find.text('全部取消'))).enabled, isFalse);
       expect(tester.widget<ShadButton>(_button(find.text('删除已结束'))).enabled, isFalse);
       await tester.tap(find.text('local.txt'));
-      await tester.pump();
-      expect(send().enabled, isTrue);
-      expect(send().backgroundColor, isNot(disabledColor));
+      await tester.pumpAndSettle();
+      _expectSend(tester, 'local', enabled: true);
+      expect(tester.getRect(_send('local')), disabledRect);
       await tester.tap(find.byKey(const ValueKey('ft-send-local')));
       await tester.pump();
       final upload = client.copies.single;
@@ -866,12 +1027,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('local.txt'));
       await tester.pump();
-      expect(
-        tester
-            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
-            .onPressed,
-        isNull,
-      );
+      _expectSend(tester, 'local', enabled: false);
       expect(find.textContaining('对方尚未打开并授权'), findsOneWidget);
       expect(client.sent, isEmpty);
       expect(client.copies, isEmpty);
@@ -886,12 +1042,7 @@ void main() {
       await _pumpDialog(tester, client);
       await _open(tester, client);
       expect(find.text('对方仅支持旧版文件协议'), findsOneWidget);
-      expect(
-        tester
-            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-remote')))
-            .onPressed,
-        isNull,
-      );
+      _expectSend(tester, 'remote', enabled: false);
       await tester.tap(find.text('local.txt'));
       await tester.pump();
       await tester.tap(find.byKey(const ValueKey('ft-send-local')));
@@ -906,12 +1057,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.tap(find.text('folder'));
       await tester.pump(const Duration(milliseconds: 100));
-      expect(
-        tester
-            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
-            .onPressed,
-        isNull,
-      );
+      _expectSend(tester, 'local', enabled: false);
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(milliseconds: 100));
     },
@@ -975,12 +1121,7 @@ void main() {
         tester.widget<ShadButton>(find.byKey(const ValueKey('task-cancel-42'))).onPressed,
         isNull,
       );
-      expect(
-        tester
-            .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
-            .onPressed,
-        isNull,
-      );
+      _expectSend(tester, 'local', enabled: false);
       expect(find.textContaining('授权已失效'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
@@ -1003,12 +1144,7 @@ void main() {
     expect(find.text('stale.txt'), findsNothing);
     expect(find.text('local.txt'), findsNothing);
     expect(find.textContaining('授权已失效'), findsOneWidget);
-    expect(
-      tester
-          .widget<ShadButton>(find.byKey(const ValueKey('ft-send-local')))
-          .onPressed,
-      isNull,
-    );
+    _expectSend(tester, 'local', enabled: false);
     expect(client.openCalls, 1);
     await tester.pumpWidget(const SizedBox());
   });

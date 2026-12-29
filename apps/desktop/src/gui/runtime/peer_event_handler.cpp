@@ -94,6 +94,17 @@ PeerEventHandler::PeerEventHandler(GuiRuntime& owner) : owner_(owner) {
   owner_.transfers_.Connected(this, "");
 }
 
+std::shared_ptr<gui_detail::RemoteSession> PeerEventHandler::ControllerSession() const {
+  // C- identifies the local controller login. Concurrent outgoing sessions
+  // share that login, but each has its own callback handler.
+  std::shared_lock lock(owner_.remote_sessions_mutex_);
+  if (owner_.peer_events_.get() == this) return nullptr;
+  for (const auto& [_, session] : owner_.remote_sessions_) {
+    if (session && session->peer_events_.get() == this && !session->closing_) return session;
+  }
+  return nullptr;
+}
+
 int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const char* message,
     size_t size, char* response, size_t capacity, void* user_data) {
   auto* handler = static_cast<PeerEventHandler*>(user_data);
@@ -102,6 +113,13 @@ int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const c
   if (!callback) return -1;
   if (stage == MiniRtcSignalExchangeStage::IncomingMessage &&
       !handler->device_login_.Pending()) return 0;
+  if (stage == MiniRtcSignalExchangeStage::PrepareLogin) {
+    if (auto session = handler->ControllerSession()) {
+      using Phase = gui_detail::RemoteSession::NegotiationPhase;
+      auto previous = Phase::signaling;
+      session->negotiation_phase_.compare_exchange_strong(previous, Phase::authenticating);
+    }
+  }
   try {
     const bool was_pending = handler->device_login_.Pending();
     const int rc = handler->device_login_.Exchange(stage,
@@ -138,6 +156,16 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
       (type == "presence" || type == "presence_update"))
     runtime->local_host_->Send({{"op", "signal"}, {"message", s}});
 #endif
+  if (type == "account_control_activity" || type == "control_disconnect" ||
+      type == "account_control_policy_changed") {
+    if (size > 16384) return;
+    {
+      std::shared_lock lock(runtime->remote_sessions_mutex_);
+      if (runtime->peer_events_.get() != handler || !runtime->signal_connected_.load()) return;
+    }
+    runtime->ReceiveControlSignal(j, *handler);
+    return;
+  }
   if (type == "trust_auth_required" && j.contains("user_id") &&
       j["user_id"].is_string()) {
     bool is_host_peer = false;
@@ -255,7 +283,7 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     runtime->password_change_result_uncertain_ = runtime->password_change_recovery_ &&
                                                 !runtime->password_change_succeeded_;
     runtime->password_change_result_ready_ = true;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   } else if (type == "display_invite_result") {
     {
       std::shared_lock lock(runtime->remote_sessions_mutex_);
@@ -348,26 +376,24 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
       return;
     }
 
-    // C- identifies the local controller login, not the remote session ID.
-    // Multiple outgoing peers use that same login but have distinct handlers.
-    gui_detail::RemoteSessionPtr props;
-    {
-      std::shared_lock lock(runtime->remote_sessions_mutex_);
-      for (const auto& [_, session] : runtime->remote_sessions_) {
-        if (session && session->peer_events_.get() == handler) {
-          props = session;
-          break;
-        }
-      }
-    }
-    if (!props || props->closing_) return;
+    auto props = handler->ControllerSession();
+    if (!props) return;
     using Phase = gui_detail::RemoteSession::NegotiationPhase;
     if (status == MiniRtcSignalConnected) {
-      auto previous = Phase::signaling;
-      props->negotiation_phase_.compare_exchange_strong(previous, Phase::authenticating);
+      // The login callback follows the submission of any queued Join. ICE
+      // callbacks can already have advanced the same session in the meantime.
+      auto previous = Phase::authenticating;
+      if (!props->negotiation_phase_.compare_exchange_strong(previous, Phase::logged_in) &&
+          previous == Phase::signaling)
+        props->negotiation_phase_.compare_exchange_strong(previous, Phase::logged_in);
     } else if (status == MiniRtcSignalConnecting || status == MiniRtcSignalReconnecting) {
-      props->negotiation_phase_ = Phase::signaling;
+      // A queued Join survives an initial socket retry. Once login or ICE was
+      // reached, a fresh login alone does not resubmit the old request.
+      const auto previous = props->negotiation_phase_.exchange(Phase::signaling);
+      if (previous == Phase::logged_in || previous == Phase::ice_checking)
+        props->join_submitted_ = false;
     } else {
+      props->join_submitted_ = false;
       props->negotiation_phase_ = Phase::failed;
     }
     props->signal_status_ = status;

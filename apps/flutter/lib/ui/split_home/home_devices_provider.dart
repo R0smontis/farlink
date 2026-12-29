@@ -13,6 +13,7 @@ final allDevicesListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
     farlinkControllerProvider.select(
       (state) => _DeviceSources(
         state.snapshot.local.deviceId,
+        state.snapshot.account.signedIn,
         state.snapshot.devices,
         state.snapshot.account.devices,
       ),
@@ -40,7 +41,6 @@ final homeDeviceListProvider = Provider.autoDispose<List<DeviceEntry>>((ref) {
   );
 });
 
-
 final homeSelectedDeviceProvider = Provider.autoDispose<DeviceEntry?>((ref) {
   final selectedId = ref.watch(
     farlinkControllerProvider.select((state) => state.selectedDeviceId),
@@ -57,9 +57,10 @@ final homeSelectedDeviceProvider = Provider.autoDispose<DeviceEntry?>((ref) {
 // Snapshots are immutable by convention and normally contain fresh objects.
 // Compare fields before invoking the merge; keep source order significant.
 class _DeviceSources {
-  const _DeviceSources(this.localId, this.recent, this.account);
+  const _DeviceSources(this.localId, this.signedIn, this.recent, this.account);
 
   final String localId;
+  final bool signedIn;
   final List<DeviceEntry> recent;
   final List<AccountDeviceEntry> account;
 
@@ -67,11 +68,13 @@ class _DeviceSources {
   bool operator ==(Object other) =>
       other is _DeviceSources &&
       localId == other.localId &&
+      signedIn == other.signedIn &&
       _sameEntries(recent, other.recent, _sameRecent) &&
       _sameEntries(account, other.account, _sameAccount);
 
   @override
-  int get hashCode => Object.hash(localId, recent.length, account.length);
+  int get hashCode =>
+      Object.hash(localId, signedIn, recent.length, account.length);
 }
 
 bool _sameEntries<T>(List<T> a, List<T> b, bool Function(T, T) same) {
@@ -113,6 +116,9 @@ bool _sameRecent(DeviceEntry a, DeviceEntry b) =>
 bool _sameAccount(AccountDeviceEntry a, AccountDeviceEntry b) =>
     a.deviceId == b.deviceId &&
     a.name == b.name &&
+    a.alias == b.alias &&
+    a.hostName == b.hostName &&
+    a.wakeMac == b.wakeMac &&
     a.platform == b.platform &&
     a.deviceInfoJson == b.deviceInfoJson &&
     a.online == b.online &&

@@ -14,7 +14,9 @@ import '../../core/farlink_models.dart';
 import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import 'home_devices_provider.dart';
+import 'device_control_panel.dart';
 import 'host_file_drop_prompt.dart';
+import '../dialogs/account_actions.dart';
 import '../dialogs/account_trusted_settings_dialogs.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/connect_error_dialog.dart';
@@ -180,6 +182,14 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       if (retryLan) {
         ctrl.emitToast('直连地址无效，请重新输入 IP 地址', isError: true);
         return;
+      }
+      // Use the same admission decision for a typed account ID as for its
+      // device card. Unknown IDs still follow the normal password flow.
+      final current = ref.read(farlinkControllerProvider);
+      for (final device in current.snapshot.unifiedDevices) {
+        if (device.id == host && !device.lan && current.activityFor(device) != null) {
+          return _connectDevice(device);
+        }
       }
       return _openQuickConnect(host);
     }
@@ -516,7 +526,25 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       unawaited(FarlinkNativeBridge.focusSessionWindow());
       return;
     }
-    final snapshot = appState.snapshot;
+    final exclusive = appState.snapshot.account.controlPolicy?.allowMultiControl == false;
+    final activity = viewOnly || !exclusive ? null : appState.activityFor(device);
+    if (activity != null && activity.controlHandles.isNotEmpty) {
+      if (!activity.canTakeOver) {
+        ctrl.emitToast('已有设备正在控制，请先断开原连接，或使用观看模式', isError: true);
+        return;
+      }
+      if (!await confirmDeviceTakeover(context) || !mounted) return;
+      await ctrl.connectForTakeover(
+        device, activity, () => _beginDeviceConnection(device, viewOnly: false),
+      );
+      return;
+    }
+    await _beginDeviceConnection(device, viewOnly: viewOnly);
+  }
+
+  Future<void> _beginDeviceConnection(DeviceEntry device, {required bool viewOnly}) async {
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final snapshot = ref.read(farlinkControllerProvider).snapshot;
     // Android hosts issue per-session passwords, even for account devices.
     final androidHost = device.platform == 'android';
     final reuseCredentials =
@@ -729,7 +757,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _confirmDeleteDevice(DeviceEntry device) async {
-    final message = '确定移除「${device.displayName.isNotEmpty ? device.displayName : device.id}」？';
+    final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final message = '确定删除「$name」的本机记录吗？此操作不会解除账号绑定。';
     final confirmed = await showDeviceConfirmation(
       context: context,
       title: '删除设备',
@@ -755,6 +784,41 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     if (confirmed && mounted) {
       ref.read(farlinkControllerProvider.notifier).deleteDevice(device.id);
     }
+  }
+
+  Future<void> _confirmRevokeDevice(
+    CoreSnapshot original,
+    AccountDeviceEntry device,
+  ) async {
+    bool stillBound() {
+      final state = ref.read(farlinkControllerProvider);
+      final current = state.snapshot.remoteAccountDevice(device.deviceId);
+      if (state.canActOnAccount(original) &&
+          current?.publicKey == device.publicKey) {
+        return true;
+      }
+      ref
+          .read(farlinkControllerProvider.notifier)
+          .emitToast('账号或设备状态已变化，请重新打开设备详情', isError: true);
+      return false;
+    }
+
+    if (!stillBound()) return;
+    final name = device.name.isEmpty
+        ? device.deviceId
+        : '${device.name}（ID ${device.deviceId}）';
+    final confirmed = await confirmAccountAction(
+      context,
+      title: '移出账号',
+      message:
+          '确定将「$name」从账号「${original.account.username}」中移出吗？'
+          '移出后，该设备将不再与此账号同步。',
+      confirmLabel: '确认移出',
+    );
+    if (!mounted || !confirmed || !stillBound()) return;
+    ref
+        .read(farlinkControllerProvider.notifier)
+        .accountRevokeDevice(device.deviceId);
   }
 
   void _copyDeviceAddress(DeviceEntry device) {
@@ -948,6 +1012,35 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final appState = ref.read(farlinkControllerProvider);
     final local = appState.snapshot.local;
     final name = device.displayName.isNotEmpty ? device.displayName : device.id;
+    final member = isLocal
+        ? null
+        : appState.snapshot.remoteAccountDevice(device.id);
+    final VoidCallback? onDelete = isLocal
+        ? null
+        : () => _confirmDeleteDevice(device);
+    final VoidCallback? onRevoke = member == null
+        ? null
+        : () => _confirmRevokeDevice(appState.snapshot, member);
+
+    List<Widget> deviceActions(BuildContext dialog) {
+      Widget action(String label, VoidCallback next) {
+        final button = ShadButton.outline(
+          size: ShadButtonSize.sm,
+          onPressed: () {
+            Navigator.of(dialog).pop();
+            next();
+          },
+          child: Text(label, style: TextStyle(color: tokens.danger)),
+        );
+        return appState.mobileViewer ? Expanded(child: button) : button;
+      }
+
+      return [
+        if (onDelete != null) action('删除设备', onDelete),
+        if (onRevoke != null) action('移出账号', onRevoke),
+      ];
+    }
+
     final rawInfo = isLocal
         ? (local.deviceInfoJson.isNotEmpty
             ? local.deviceInfoJson
@@ -1068,18 +1161,9 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               ],
             ),
           ),
-          footerBuilder: !isLocal
-              ? (pageCtx) => ShadButton.outline(
-                    onPressed: () {
-                      Navigator.of(pageCtx).pop();
-                      _confirmDeleteDevice(device);
-                    },
-                    child: Text(
-                      '删除设备',
-                      style: TextStyle(color: tokens.danger),
-                    ),
-                  )
-              : null,
+          footerBuilder: isLocal
+              ? null
+              : (pageCtx) => Row(spacing: 10, children: deviceActions(pageCtx)),
         ),
       );
       return;
@@ -1107,7 +1191,8 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             ('连接类型', isLocal ? '本机' : (device.lan ? '局域网' : '远端')),
           ],
           onRename: isLocal ? null : () => _renameDevice(device),
-          onDelete: isLocal ? null : () => _confirmDeleteDevice(device),
+          onDelete: onDelete,
+          onRevoke: onRevoke,
         ),
       );
       return;
@@ -1118,18 +1203,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         closeIcon: const HomeDialogClose(),
         title: const Text('设备详情'),
         actions: [
-          if (!isLocal)
-            ShadButton.outline(
-              size: ShadButtonSize.sm,
-              onPressed: () {
-                Navigator.of(ctx).pop();
-                _confirmDeleteDevice(device);
-              },
-              child: Text(
-                '删除设备',
-                style: TextStyle(color: tokens.danger),
-              ),
-            ),
+          ...deviceActions(ctx),
           ShadButton(
             size: ShadButtonSize.sm,
             onPressed: () => Navigator.of(ctx).pop(),
@@ -1332,13 +1406,28 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     );
   }
 
-  void _openAccountDialog() {
-    if (ref.read(farlinkControllerProvider).mobileViewer) {
-      unawaited(
-        pushMobileSecondaryPage<void>(
-          context,
-          title: '账号与同步',
-          bodyBuilder: (_) => const AccountDialog(),
+  void _openAccountLogin() {
+    final state = ref.read(farlinkControllerProvider);
+    if (state.appLocked ||
+        state.snapshot.account.signedIn ||
+        state.snapshot.account.busy) {
+      return;
+    }
+    if (state.mobileViewer) {
+      final navigator = Navigator.of(context);
+      navigator.push(
+        MobileSecondaryPageRoute<void>(
+          builder: (_) => AccountLoginDialog(
+            onConfigureServer: () => navigator.push(
+              MobileSecondaryPageRoute<void>(
+                builder: (_) => const MobileSecondaryPageScaffold(
+                  title: '信令服务器设置',
+                  scrollable: false,
+                  child: SettingsPage(initialTab: 3),
+                ),
+              ),
+            ),
+          ),
         ),
       );
       return;
@@ -1346,7 +1435,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     showShadDialog<void>(
       context: context,
       barrierColor: formBackdrop,
-      builder: (_) => const AccountDialog(),
+      builder: (_) => const AccountLoginDialog(),
     );
   }
 
@@ -1481,7 +1570,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
             child: MobileHomeShell(
               onConnectDevice: _connectDevice,
               onConnectPartner: _openPartner,
-              onOpenAccount: _openAccountDialog,
+              onOpenAccount: _openAccountLogin,
               onFileTransfer: (d) => _connectTool(d, SessionToolIntent.files),
               onPortForward: (d) => _connectTool(d, SessionToolIntent.ports),
               onOpenMoreTools: _openMoreTools,
@@ -1584,7 +1673,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
               onShowUpdates: _revealUpdates,
               onDeviceInfo: (device) => _showDeviceInfoDialog(device, false),
               onAddFavorite: _openAddFavoriteDialog,
-              onOpenAccount: _openAccountDialog,
+              onOpenAccount: _openAccountLogin,
               onRenameDevice: _renameDevice,
               onEditPreferences: _openDevicePreferences,
               onDeleteDevice: _confirmDeleteDevice,

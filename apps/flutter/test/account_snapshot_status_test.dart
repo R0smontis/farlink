@@ -5,6 +5,7 @@ import 'package:farlink_app/core/farlink_models.dart';
 import 'package:farlink_app/core/mobile_account_client.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/dialogs/account_trusted_settings_dialogs.dart';
+import 'package:farlink_app/ui/split_home/split_home_shell.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,6 +22,7 @@ CoreSnapshot _snapshot({
 }) => CoreSnapshot.fromJsonString(
   jsonEncode({
     'abi_version': 2,
+    'local': {'platform': 'ios'},
     'account': {
       'signed_in': signedIn,
       'username': '示例账号',
@@ -47,11 +49,17 @@ Future<_Controller> _mount(WidgetTester tester, CoreSnapshot snapshot) async {
       overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
       child: ShadApp(
         theme: buildFarlinkTheme(Brightness.light),
-        home: const AccountDialog(),
+        home: const SplitHomeShell(),
       ),
     ),
   );
   await tester.pumpAndSettle();
+  await tester.tap(find.text('我的').last);
+  await tester.pumpAndSettle();
+  if (!snapshot.account.signedIn) {
+    await tester.tap(find.text('点击登录账号'));
+    await tester.pumpAndSettle();
+  }
   return controller;
 }
 
@@ -100,8 +108,9 @@ void main() {
     tester,
   ) async {
     final controller = await _mount(tester, _snapshot(includeError: false));
-    expect(find.text('账号设备 (1)'), findsOneWidget);
-    expect(find.text('示例设备'), findsOneWidget);
+    expect(find.text('示例账号'), findsOneWidget);
+    expect(find.byType(AccountLoginDialog), findsNothing);
+    expect(find.text('账号设备 (1)'), findsNothing);
     expect(find.textContaining('已同步设备'), findsNothing);
     expect(find.text(_notice), findsNothing);
 
@@ -109,22 +118,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(_notice), findsOneWidget);
     expect(find.text(_opaqueError), findsNothing);
-    expect(find.text('示例设备'), findsOneWidget);
+    expect(find.text('示例账号'), findsOneWidget);
     expect(find.text('立即同步'), findsOneWidget);
 
     controller.publish(_snapshot(error: 42));
     await tester.pumpAndSettle();
     expect(find.text(_notice), findsNothing);
-    expect(find.text('示例设备'), findsOneWidget);
+    expect(find.text('示例账号'), findsOneWidget);
 
     controller.publish(_snapshot(error: _opaqueError, includeDevice: false));
     await tester.pumpAndSettle();
     expect(find.text(_notice), findsOneWidget);
-    expect(find.text('暂无账号设备'), findsOneWidget);
+    expect(find.text('暂无账号设备'), findsNothing);
+    expect(find.text('立即同步'), findsOneWidget);
     controller.publish(_snapshot(error: ''));
     await tester.pumpAndSettle();
     expect(find.text(_notice), findsNothing);
-    expect(find.text('示例设备'), findsOneWidget);
+    expect(find.text('示例账号'), findsOneWidget);
   });
 
   testWidgets('signed-out view retains its existing error presentation', (

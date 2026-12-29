@@ -101,9 +101,10 @@ class ScreenCapturerWin : public ScreenCapturer {
   void SetSuperScreenDisplay(const std::wstring& device_name,
                              super_screen_policy::Mode mode);
   void SetSuperScreenTopologyOwned(bool owned);
-  // The runtime registers one extra stream at Init. Publish that final slot
-  // only while the session's exact GDI source and target are available.
-  bool BindSessionVirtualDisplay(const std::string& display_device);
+  // Only bind a reserved stream to the exact source and target provisioned
+  // for this session. Windows can reuse a GDI name after a topology change.
+  bool BindSessionVirtualDisplay(const std::string& display_device,
+                                 const std::string& expected_key);
   // Returns true if removing the selected session output reset capture to 0.
   bool UnbindSessionVirtualDisplay(const std::string& display_key = {});
   bool HasCapturedCurrentOutput() const { return frame_generation_.Ready(); }
@@ -162,6 +163,8 @@ class ScreenCapturerWin : public ScreenCapturer {
   bool IsSessionVirtualSlotLocked(int slot) const {
     return session_virtual_slot_index_ >= 0 && slot >= session_virtual_slot_index_;
   }
+  const BoundSessionVirtual* SessionOutputLocked(int slot) const;
+  bool SessionOutputCurrentLocked(int slot) const;
   void ClearSessionDisplayLocked(const std::string& display_key = {});
   std::atomic<bool> session_refresh_pending_{false};
   std::condition_variable session_refresh_complete_;

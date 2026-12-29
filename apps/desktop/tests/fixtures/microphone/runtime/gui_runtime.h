@@ -5,6 +5,9 @@
 #define _GUI_RUNTIME_H_
 #include <SDL3/SDL_audio.h>
 #include <atomic>
+#ifdef _WIN32
+#include "features/devices/virtual_microphone.h"
+#endif
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,7 +74,11 @@ class GuiRuntime {
   bool CanReceiveVoice(const std::string&) { return video && !watch_only; }
   bool SuppressSystemAudioForVoice() const;
   const char* MicrophonePlaybackUnavailable() const;
-  static const char* MicrophoneInputUnavailable(bool = false);
+  const char* MicrophoneInputUnavailable(bool = false);
+#ifdef __APPLE__
+  bool mac_microphone_probe_requested_ = false;
+  bool mac_microphone_can_request_ = false;
+#endif
   int SendMicrophoneControl(RemoteSession&, uint32_t, bool);
   void SendMicrophoneStatus(const std::string&, uint32_t, MicrophoneReply);
   std::shared_mutex remote_sessions_mutex_;
@@ -97,6 +104,13 @@ class GuiRuntime {
     uint64_t next_check_ms = 0;
 #endif
   } microphone_playback_;
+#ifdef _WIN32
+  voice::CableMonitor microphone_cable_;
+  std::atomic<voice::CableBlock> microphone_cable_warning_{voice::CableBlock::none};
+  std::atomic<bool> microphone_cable_dirty_{false};
+  const char* CableWarning() const;
+  bool UnmuteCableInputFromSettings();
+#endif
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
   std::atomic<bool> microphone_playback_allowed_{false};
   std::atomic<uint64_t> suppress_system_audio_until_ms_{0};

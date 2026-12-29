@@ -11,8 +11,10 @@ import 'package:flutter/gestures.dart'
     show GestureBinding, PointerDeviceKind, PointerScrollEvent, kDoubleTapTimeout;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_svg/flutter_svg.dart' as flutter_svg;
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../core/connection_history.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
@@ -21,6 +23,7 @@ import '../widgets/mobile_page_route.dart';
 import 'macos_transfer_window.dart';
 import 'windows_transfer_window.dart';
 
+part 'file_transfer_send_button.dart';
 part 'mobile_file_transfer.dart';
 
 final _visibleFileTransfers = <String>{};
@@ -1520,9 +1523,9 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              viewBtn('list', LucideIcons.list, '列表'),
-              viewBtn('grid', LucideIcons.layoutGrid, '网格'),
-              viewBtn('large', LucideIcons.image, '大图标'),
+              viewBtn('list', _windowsWindow ? fluent.WindowsIcons.list : LucideIcons.list, '列表'),
+              viewBtn('grid', _windowsWindow ? fluent.WindowsIcons.grid_view : LucideIcons.layoutGrid, '网格'),
+              viewBtn('large', _windowsWindow ? fluent.WindowsIcons.photo : LucideIcons.image, '大图标'),
             ],
           ),
         ),
@@ -1808,10 +1811,18 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
   }
 
   Widget _buildTopHeaderRow(FarlinkTokens tokens, String localTitle, {bool tabbed = false}) {
-    final localSelected = _local.selected.length;
-    final remoteSelected = _remote.selected.length;
     final isDark = ShadTheme.of(context).brightness == Brightness.dark;
     final desktopHeader = _desktopWindow && !tabbed;
+
+    Widget sendButton(_DirectoryPane source) {
+      final download = !source.isLocal;
+      return _TransferSendButton(
+        key: ValueKey(download ? 'ft-send-remote' : 'ft-send-local'),
+        download: download,
+        selected: source.selected.length,
+        onPressed: _canCopy(download: download) ? () => _copy(download: download) : null,
+      );
+    }
 
     Widget pillBadge(String text, {bool green = false}) {
       final lightHeader = desktopHeader && !isDark;
@@ -1868,52 +1879,14 @@ class _FileTransferDialogState extends State<FileTransferDialog> {
           children: [
             hostLabel(localTitle, remote: false),
             const SizedBox(width: 8),
-            _fileAction(tokens,
-              key: const ValueKey('ft-send-local'),
-              outlined: desktopHeader, windows: _windowsWindow,
-              height: 28,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              onPressed: _canCopy(download: false)
-                  ? () => _copy(download: false)
-                  : null,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    localSelected > 0 ? '发送 ($localSelected)' : '发送',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  const SizedBox(width: 4),
-                  const Icon(LucideIcons.arrowRight, size: 13),
-                ],
-              ),
-            ),
+            sendButton(_local),
           ],
         );
 
         final rightBar = Row(
           children: [
-            _fileAction(tokens,
-              key: const ValueKey('ft-send-remote'),
-              outlined: desktopHeader, windows: _windowsWindow,
-              height: 28,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              onPressed: _canCopy(download: true)
-                  ? () => _copy(download: true)
-                  : null,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(LucideIcons.arrowLeft, size: 13),
-                  const SizedBox(width: 4),
-                  Text(
-                    remoteSelected > 0 ? '发送 ($remoteSelected)' : '发送',
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ],
-              ),
-            ),
-            if (_defaultQuickDir.isNotEmpty && remoteSelected > 0) ...[
+            sendButton(_remote),
+            if (_defaultQuickDir.isNotEmpty && _remote.selected.isNotEmpty) ...[
               const SizedBox(width: 6),
               _fileAction(tokens,
                 height: 28,
@@ -3197,17 +3170,23 @@ class _NavIconGroup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
+    final windows = fluent.FluentTheme.maybeOf(context) != null;
+    final english = windows && Localizations.localeOf(context).languageCode != 'zh';
     Widget btn(IconData? icon, String label, bool enabled, VoidCallback onTap) {
-      if (fluent.FluentTheme.maybeOf(context) != null) {
-        return SizedBox.square(
-          dimension: 28,
-          child: fluent.IconButton(
-            onPressed: enabled ? onTap : null,
-            style: const fluent.ButtonStyle(padding: WidgetStatePropertyAll(EdgeInsets.zero)),
-            icon: icon == null
-                ? Semantics(label: label, child: _folderImage(path, size: 19,
-                    create: true, enabled: enabled, accent: tokens.brandBlue))
-                : Icon(icon, size: 16, semanticLabel: label),
+      if (windows) {
+        return fluent.Tooltip(
+          message: label,
+          excludeFromSemantics: true,
+          child: SizedBox.square(
+            dimension: 28,
+            child: fluent.IconButton(
+              onPressed: enabled ? onTap : null,
+              style: const fluent.ButtonStyle(padding: WidgetStatePropertyAll(EdgeInsets.zero)),
+              icon: icon == null
+                  ? Semantics(label: label, child: _folderImage(path, size: 19,
+                      create: true, enabled: enabled, accent: tokens.brandBlue))
+                  : Icon(icon, size: 14, semanticLabel: label),
+            ),
           ),
         );
       }
@@ -3232,13 +3211,16 @@ class _NavIconGroup extends StatelessWidget {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          btn(LucideIcons.chevronLeft, '后退', canBack, onBack),
+          btn(windows ? fluent.WindowsIcons.back : LucideIcons.chevronLeft,
+              english ? 'Back' : '后退', canBack, onBack),
           gap,
-          btn(LucideIcons.chevronUp, '上一级', canUp, onUp),
+          btn(windows ? fluent.WindowsIcons.up : LucideIcons.chevronUp,
+              english ? 'Up one level' : '上一级', canUp, onUp),
           gap,
-          btn(LucideIcons.rotateCw, '刷新', canRefresh, onRefresh),
+          btn(windows ? fluent.WindowsIcons.refresh : LucideIcons.rotateCw,
+              english ? 'Refresh' : '刷新', canRefresh, onRefresh),
           gap,
-          btn(null, '新建文件夹', canMkdir, onMkdir),
+          btn(null, english ? 'New folder' : '新建文件夹', canMkdir, onMkdir),
         ],
       ),
     );

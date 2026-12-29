@@ -1055,6 +1055,9 @@ function setup_targets()
             "apps/desktop/src",
             "deps/submodules/minirtc/src/api",
             "libs/wire/include")
+        if is_plat("windows") then
+            add_syslinks("ole32", "uuid", "user32")
+        end
         add_files("apps/desktop/tests/session_microphone_playback_test.cpp",
             "apps/desktop/src/gui/runtime/session_microphone.cpp")
 
@@ -1294,6 +1297,15 @@ function setup_targets()
         add_includedirs("apps/desktop/src",
             "apps/desktop/src/platform/windows/virtual_display")
         add_files("apps/desktop/tests/super_screen_test.cpp")
+
+    if is_os("windows") then
+        target("windows_dxgi_color_probe_test")
+            set_kind("binary")
+            set_default(false)
+            set_languages("c++20")
+            add_includedirs("apps/desktop/src/platform/windows/screen_capturer")
+            add_files("apps/desktop/tests/windows_dxgi_color_probe_test.cpp")
+    end
 
     -- Pure policy vectors run on every desktop host; the Windows branch also
     -- builds a headless WARP device and drives the production ScRgbNormalizer.

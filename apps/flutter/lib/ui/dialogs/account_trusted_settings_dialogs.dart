@@ -2,30 +2,31 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
-import '../widgets/form_dialog.dart';
-
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/server_certificate.dart';
 import '../../theme/farlink_theme.dart';
+import '../widgets/form_dialog.dart';
 import '../widgets/home_icon.dart';
+import '../widgets/mobile_page_route.dart';
+import 'account_actions.dart';
 import 'server_certificate_dialog.dart';
 
-/// Account Login / Register / Auto-Mesh Sync Dialog.
-class AccountDialog extends ConsumerStatefulWidget {
-  const AccountDialog({super.key});
+class AccountLoginDialog extends ConsumerStatefulWidget {
+  const AccountLoginDialog({super.key, this.onConfigureServer});
+
+  final VoidCallback? onConfigureServer;
 
   @override
-  ConsumerState<AccountDialog> createState() => _AccountDialogState();
+  ConsumerState<AccountLoginDialog> createState() => _AccountLoginDialogState();
 }
 
-class _AccountDialogState extends ConsumerState<AccountDialog> {
+class _AccountLoginDialogState extends ConsumerState<AccountLoginDialog> {
   bool _registerMode = false;
   final _inviteCtrl = TextEditingController();
   final _userCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final _totpCtrl = TextEditingController();
-  String? _validationError;
 
   @override
   void dispose() {
@@ -36,452 +37,280 @@ class _AccountDialogState extends ConsumerState<AccountDialog> {
     super.dispose();
   }
 
-  void _openNetworkSettings(FarlinkController ctrl) {
-    Navigator.of(context).pop();
-    ctrl.openSettings(tab: 3);
-  }
-
-  Future<void> _openCertDialog(
-    FarlinkController ctrl,
-    String host,
-    int port, {
-    bool retrySyncAfterTrust = false,
-  }) async {
-    final trusted = await showServerCertificateDialog(
-      context,
-      host: host,
-      port: port,
-    );
-    if (!mounted || !trusted) return;
-    setState(() => _validationError = null);
-    if (retrySyncAfterTrust) {
-      ctrl.accountSync();
-    }
-  }
-
-  void _submit(FarlinkController ctrl, bool serverConfigured) {
-    if (!serverConfigured) {
-      setState(() => _validationError = '请先配置自建信令服务器后再进行账号操作。');
-      return;
-    }
-    final user = _userCtrl.text.trim();
-    final pass = _passCtrl.text;
-    if (_registerMode && _inviteCtrl.text.trim().isEmpty) {
-      setState(() => _validationError = '请输入管理员提供的邀请码。');
-      return;
-    }
-    if (user.isEmpty || pass.isEmpty) {
-      setState(() => _validationError = '请输入用户名和密码。');
-      return;
-    }
-    setState(() => _validationError = null);
-    if (_registerMode) {
-      ctrl.accountRegister(_inviteCtrl.text, user, pass);
-    } else {
-      ctrl.accountLogin(user, pass, _totpCtrl.text);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(farlinkControllerProvider);
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final local = state.snapshot.local;
     final acct = state.snapshot.account;
-    final tokens = FarlinkTokens.of(context);
+    if (acct.signedIn) {
+      // Never pop a certificate dialog, another route or the underlying home.
+      final route = ModalRoute.of(context);
+      if (route != null && route.isCurrent && !route.isFirst) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              route.isCurrent &&
+              !route.isFirst &&
+              ref.read(farlinkControllerProvider).snapshot.account.signedIn) {
+            Navigator.of(context).pop();
+          }
+        });
+      }
+      return const SizedBox.shrink();
+    }
 
-    final activeHost = acct.serverHost.isNotEmpty
-        ? acct.serverHost
-        : local.serverHost;
-    final activePort = acct.serverPort > 0
-        ? acct.serverPort
-        : (local.serverPort > 0 ? local.serverPort : 9099);
+    if (_registerMode) {
+      // Mobile registration creates the account but requires a separate login.
+      ref.listen(farlinkControllerProvider.select((s) => s.snapshot.account), (
+        previous,
+        next,
+      ) {
+        if (previous?.busy == true &&
+            !next.busy &&
+            !next.signedIn &&
+            (next.totpRequired ||
+                (next.error.isEmpty &&
+                    next.errorCode.isEmpty &&
+                    !next.tlsError))) {
+          setState(() => _registerMode = false);
+        }
+      });
+    }
+
+    final tokens = FarlinkTokens.of(context);
+    final (host: activeHost, port: activePort) = state.snapshot.accountServer;
     final serverConfigured = activeHost.isNotEmpty;
-    final needsCertTrust =
-        serverConfigured &&
-        (local.signalTlsError ||
-            acct.tlsError ||
-            acct.errorCode == 'tls_cert_error');
+    final needsCertTrust = state.snapshot.accountNeedsTrust;
     final friendlyError = localizeAccountError(
       errorCode: acct.errorCode,
       rawError: acct.error,
       tlsError: acct.tlsError,
     );
 
-    if (acct.signedIn) {
-      return ShadDialog(
-        closeIcon: const HomeDialogClose(),
-        title: Text(acct.username),
-        actions: [
-          ShadButton.outline(
-            size: ShadButtonSize.sm,
-            onPressed: acct.busy ? null : ctrl.accountSync,
-            child: Text(acct.busy ? '同步中…' : '立即同步'),
+    void configureServer() {
+      Navigator.of(context).pop();
+      if (widget.onConfigureServer != null) {
+        widget.onConfigureServer!();
+      } else {
+        ctrl.openSettings(tab: 3);
+      }
+    }
+
+    void inspectCertificate() {
+      showServerCertificateDialog(context, host: activeHost, port: activePort);
+    }
+
+    final valid =
+        !acct.busy &&
+        serverConfigured &&
+        !needsCertTrust &&
+        _userCtrl.text.trim().isNotEmpty &&
+        _passCtrl.text.isNotEmpty &&
+        (_registerMode
+            ? _inviteCtrl.text.trim().isNotEmpty
+            : !acct.totpRequired || _totpCtrl.text.trim().isNotEmpty);
+    void changed(String _) => setState(() {});
+    void submit() {
+      final latest = ref.read(farlinkControllerProvider);
+      if (!valid ||
+          latest.appLocked ||
+          latest.snapshot.account.busy ||
+          latest.snapshot.account.signedIn ||
+          latest.snapshot.accountNeedsTrust ||
+          latest.snapshot.accountServer != state.snapshot.accountServer) {
+        return;
+      }
+      final user = _userCtrl.text.trim();
+      final pass = _passCtrl.text;
+      if (_registerMode) {
+        ctrl.accountRegister(_inviteCtrl.text.trim(), user, pass);
+      } else {
+        ctrl.accountLogin(user, pass, _totpCtrl.text.trim());
+      }
+    }
+
+    final title = _registerMode ? '注册账号' : '登录账号';
+    final switchMode = ShadButton.ghost(
+      size: ShadButtonSize.sm,
+      enabled: !acct.busy,
+      onPressed: () => setState(() {
+        _registerMode = !_registerMode;
+        _totpCtrl.clear();
+      }),
+      child: Text(_registerMode ? '返回登录' : '注册新账号'),
+    );
+    final submitButton = ShadButton(
+      size: ShadButtonSize.sm,
+      enabled: valid,
+      backgroundColor: valid ? tokens.brandBlue : tokens.textMuted,
+      onPressed: valid ? submit : null,
+      child: Text(acct.busy ? '提交中…' : (_registerMode ? '注册' : '登录')),
+    );
+    final fields = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _AccountServerBar(
+            tokens: tokens,
+            local: local,
+            host: activeHost,
+            port: activePort,
+            needsCertTrust: needsCertTrust,
+            onConfigureServer: configureServer,
+            onInspectCert: inspectCertificate,
           ),
-          ShadButton.destructive(
-            size: ShadButtonSize.sm,
-            onPressed: acct.busy
-                ? null
-                : () {
-                    ctrl.accountLogout();
-                    Navigator.of(context).pop();
-                  },
-            child: const Text('退出登录'),
-          ),
-          ShadButton(
-            size: ShadButtonSize.sm,
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('完成'),
-          ),
-        ],
-        child: SizedBox(
-          width: 440,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _AccountServerBar(
-                  tokens: tokens,
-                  local: local,
-                  host: activeHost,
-                  port: activePort,
-                  needsCertTrust: needsCertTrust,
-                  onConfigureServer: () => _openNetworkSettings(ctrl),
-                  onInspectCert: () => _openCertDialog(
-                    ctrl,
-                    activeHost,
-                    activePort,
-                    retrySyncAfterTrust: true,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  '账号设备 (${acct.devices.length})',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: tokens.textMuted,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                if (friendlyError.isNotEmpty) ...[
-                  Semantics(
-                    liveRegion: true,
-                    child: Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: (needsCertTrust ? tokens.warning : tokens.danger)
-                            .withValues(alpha: 0.10),
-                        borderRadius: farlinkFieldRadius,
-                        border: Border.all(
-                          color:
-                              (needsCertTrust ? tokens.warning : tokens.danger)
-                                  .withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              needsCertTrust
-                                  ? friendlyError
-                                  : '账号操作出现过错误，设备列表可能未更新。',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: tokens.textPrimary,
-                              ),
-                            ),
-                          ),
-                          if (needsCertTrust) ...[
-                            const SizedBox(width: 8),
-                            ShadButton(
-                              size: ShadButtonSize.sm,
-                              onPressed: () => _openCertDialog(
-                                ctrl,
-                                activeHost,
-                                activePort,
-                                retrySyncAfterTrust: true,
-                              ),
-                              child: const Text('查看证书'),
-                            ),
-                          ],
-                        ],
-                      ),
+          const SizedBox(height: 12),
+          if (!serverConfigured && acct.error.isEmpty) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              margin: const EdgeInsets.only(bottom: 12),
+              decoration: BoxDecoration(
+                color: tokens.cardBg,
+                borderRadius: farlinkPanelRadius,
+                border: Border.all(color: tokens.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '尚未配置账号/信令服务器',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: tokens.textPrimary,
                     ),
                   ),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 4),
+                  Text(
+                    '请先在「网络设置」中填写自建服务器地址与端口并完成证书核对，随后即可登录或注册账号。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: tokens.textSecondary,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  ShadButton(
+                    size: ShadButtonSize.sm,
+                    onPressed: configureServer,
+                    child: const Text('前往配置服务器'),
+                  ),
                 ],
-                if (acct.devices.isEmpty)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: Center(
-                      child: Text(
-                        '暂无账号设备',
-                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
+              ),
+            ),
+          ],
+          if (serverConfigured || acct.error.isNotEmpty) ...[
+            if (needsCertTrust) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: tokens.warning.withValues(alpha: 0.10),
+                  borderRadius: farlinkPanelRadius,
+                  border: Border.all(
+                    color: tokens.warning.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '目标服务器 TLS 证书未受信任',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
                       ),
                     ),
-                  )
-                else
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 240),
-                    child: ListView.separated(
-                      shrinkWrap: true,
-                      itemCount: acct.devices.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 6),
-                      itemBuilder: (context, idx) {
-                        final d = acct.devices[idx];
-                        return Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: tokens.cardBg,
-                            borderRadius: farlinkFieldRadius,
-                            border: Border.all(color: tokens.border),
-                          ),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: d.online
-                                      ? tokens.onlineGreen
-                                      : tokens.textMuted,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      d.name.isNotEmpty ? d.name : d.deviceId,
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: tokens.textPrimary,
-                                      ),
-                                    ),
-                                    Text(
-                                      '${d.deviceId} · ${d.platform}',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: tokens.textMuted,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              ShadButton.ghost(
-                                size: ShadButtonSize.sm,
-                                onPressed: () =>
-                                    ctrl.accountRevokeDevice(d.deviceId),
-                                child: HomeIcon(
-                                  HomeGlyph.delete,
-                                  size: 17,
-                                  semanticLabel: '移除账号设备',
-                                  color: tokens.danger,
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
+                    const SizedBox(height: 4),
+                    Text(
+                      '请先查看 $activeHost:$activePort 的证书指纹并确认信任，之后即可正常登录与同步设备。',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: tokens.textSecondary,
+                        height: 1.4,
+                      ),
                     ),
-                  ),
-              ],
+                    const SizedBox(height: 8),
+                    ShadButton(
+                      size: ShadButtonSize.sm,
+                      onPressed: inspectCertificate,
+                      child: const Text('查看并信任目标证书'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            if (_registerMode) ...[
+              ShadInput(
+                controller: _inviteCtrl,
+                onChanged: changed,
+                placeholder: const Text('邀请码'),
+              ),
+              const SizedBox(height: 8),
+            ],
+            ShadInput(
+              controller: _userCtrl,
+              onChanged: changed,
+              autofocus: !needsCertTrust,
+              placeholder: const Text('用户名'),
             ),
-          ),
+            const SizedBox(height: 8),
+            PasswordInput(
+              key: ValueKey(_registerMode),
+              controller: _passCtrl,
+              onChanged: changed,
+              placeholder: const Text('密码'),
+              onSubmitted: valid ? (_) => submit() : null,
+            ),
+            if (!_registerMode && acct.totpRequired) ...[
+              const SizedBox(height: 8),
+              ShadInput(
+                controller: _totpCtrl,
+                onChanged: changed,
+                placeholder: const Text('双因素验证码 (TOTP)'),
+                onSubmitted: valid ? (_) => submit() : null,
+              ),
+            ],
+            if (friendlyError.isNotEmpty && !needsCertTrust) ...[
+              const SizedBox(height: 10),
+              Text(
+                friendlyError,
+                style: TextStyle(fontSize: 12, color: tokens.danger),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+    if (state.mobileViewer) {
+      return MobileSecondaryPageScaffold(
+        title: title,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            fields,
+            submitButton,
+            const SizedBox(height: 8),
+            switchMode,
+          ],
         ),
       );
     }
-
-    final valid = !acct.busy && serverConfigured && !needsCertTrust &&
-        _userCtrl.text.trim().isNotEmpty && _passCtrl.text.isNotEmpty &&
-        (_registerMode ? _inviteCtrl.text.trim().isNotEmpty :
-            !acct.totpRequired || _totpCtrl.text.trim().isNotEmpty);
-    void changed(String _) => setState(() => _validationError = null);
     return FormDialog(
-      title: Text(_registerMode ? '注册账号' : '登录账号'),
+      title: Text(title),
       actions: [
-        ShadButton.ghost(
-          size: ShadButtonSize.sm,
-          onPressed: () => setState(() {
-            _registerMode = !_registerMode;
-            _validationError = null;
-          }),
-          child: Text(_registerMode ? '返回登录' : '注册新账号'),
-        ),
+        switchMode,
         ShadButton.outline(
           size: ShadButtonSize.sm,
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),
         ),
-        ShadButton(
-          size: ShadButtonSize.sm,
-          enabled: valid,
-          backgroundColor: valid ? tokens.brandBlue : tokens.textMuted,
-          onPressed: !valid
-              ? null
-              : () => _submit(ctrl, serverConfigured),
-          child: Text(acct.busy ? '提交中…' : (_registerMode ? '注册' : '登录')),
-        ),
+        submitButton,
       ],
-      child: SizedBox(
-        width: 400,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _AccountServerBar(
-                tokens: tokens,
-                local: local,
-                host: activeHost,
-                port: activePort,
-                needsCertTrust: needsCertTrust,
-                onConfigureServer: () => _openNetworkSettings(ctrl),
-                onInspectCert: () =>
-                    _openCertDialog(ctrl, activeHost, activePort),
-              ),
-              const SizedBox(height: 12),
-              if (!serverConfigured && acct.error.isEmpty) ...[
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: tokens.cardBg,
-                    borderRadius: farlinkPanelRadius,
-                    border: Border.all(color: tokens.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '尚未配置账号/信令服务器',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '请先在「网络设置」中填写自建服务器地址与端口并完成证书核对，随后即可登录或注册账号。',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: tokens.textSecondary,
-                          height: 1.4,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      ShadButton(
-                        size: ShadButtonSize.sm,
-                        onPressed: () => _openNetworkSettings(ctrl),
-                        child: const Text('前往配置服务器'),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              if (serverConfigured || acct.error.isNotEmpty) ...[
-                if (needsCertTrust) ...[
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    margin: const EdgeInsets.only(bottom: 12),
-                    decoration: BoxDecoration(
-                      color: tokens.warning.withValues(alpha: 0.10),
-                      borderRadius: farlinkPanelRadius,
-                      border: Border.all(
-                        color: tokens.warning.withValues(alpha: 0.35),
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '目标服务器 TLS 证书未受信任',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: tokens.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '请先查看 $activeHost:$activePort 的证书指纹并确认信任，之后即可正常登录与同步设备。',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: tokens.textSecondary,
-                            height: 1.4,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        ShadButton(
-                          size: ShadButtonSize.sm,
-                          onPressed: () =>
-                              _openCertDialog(ctrl, activeHost, activePort),
-                          child: const Text('查看并信任目标证书'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                if (_registerMode) ...[
-                  ShadInput(
-                    controller: _inviteCtrl,
-                  onChanged: changed,
-                    placeholder: const Text('邀请码'),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                ShadInput(
-                  controller: _userCtrl,
-                  onChanged: changed,
-                  autofocus: !needsCertTrust,
-                  placeholder: const Text('用户名'),
-                ),
-                const SizedBox(height: 8),
-                PasswordInput(
-                  key: ValueKey(_registerMode),
-                  controller: _passCtrl,
-                  onChanged: changed,
-                  placeholder: const Text('密码'),
-                  onSubmitted: valid ? (_) => _submit(ctrl, serverConfigured) : null,
-                ),
-                if (!_registerMode && acct.totpRequired) ...[
-                  const SizedBox(height: 8),
-                  ShadInput(
-                    controller: _totpCtrl,
-                  onChanged: changed,
-                    placeholder: const Text('双因素验证码 (TOTP)'),
-                    onSubmitted: valid ? (_) => _submit(ctrl, serverConfigured) : null,
-                  ),
-                ],
-                if (_validationError case final msg?) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    msg,
-                    style: TextStyle(fontSize: 12, color: tokens.danger),
-                  ),
-                ] else if (friendlyError.isNotEmpty && !needsCertTrust) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    friendlyError,
-                    style: TextStyle(fontSize: 12, color: tokens.danger),
-                  ),
-                ],
-              ],
-            ],
-          ),
-        ),
-      ),
+      child: fields,
     );
   }
 }

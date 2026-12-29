@@ -229,13 +229,11 @@ void main() {
     expect(bridge.creations, 1);
     await bridge.action('account');
     await tester.pumpAndSettle();
-    expect(find.text('立即同步'), findsOneWidget);
-    expect(bridge.data['enabled'], false);
-    await bridge.action('devices');
-    await tester.pumpAndSettle();
-    expect(find.text('自动检查更新'), findsOneWidget);
-    await tester.tap(find.text('完成'));
-    await tester.pumpAndSettle();
+    // A delayed action from an old toolbar must not reopen the former
+    // account manager after sign-in.
+    expect(find.text('账号管理'), findsNothing);
+    expect(find.text('登录账号'), findsNothing);
+    expect(find.text('立即同步'), findsNothing);
     expect(bridge.data['enabled'], true);
     await bridge.action('devices');
     await tester.pumpAndSettle();

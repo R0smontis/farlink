@@ -154,6 +154,7 @@ int ScreenCapturerDxgi::Start(bool show_cursor) {
     return -1;
   }
 
+  color_probe_.Start([](const wchar_t* name) { return QueryDisplayColorState(name); });
   paused_ = false;
   running_ = true;
   thread_ = std::thread([this]() { CaptureLoop(); });
@@ -164,6 +165,7 @@ int ScreenCapturerDxgi::Stop() {
   if (!running_) return 0;
   running_ = false;
   if (thread_.joinable()) thread_.join();
+  color_probe_.Stop();  // No capture gate held during shutdown.
   auto lock = capture_gate_.LockForControl();
   ReleaseDuplication();
   return 0;
@@ -448,7 +450,14 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   rotation_ = desc.Rotation;
   const bool fp16_desktop =
       desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-  color_state_ = QueryDisplayColorState(outputs_[monitor_index].Get());
+  // Keep the initial decision synchronous. Cache only the GDI source name
+  // for periodic refreshes, never a backend object.
+  color_device_ = {};
+  DXGI_OUTPUT_DESC color_desc{};
+  if (SUCCEEDED(outputs_[monitor_index]->GetDesc(&color_desc))) {
+    std::copy_n(color_desc.DeviceName, color_device_.size(), color_device_.begin());
+    color_state_ = QueryDisplayColorState(color_device_.data());
+  }
   hdr_source_.store(fp16_desktop && color_state_.hdr10);
   next_color_query_tick_ = GetTickCount64() + 1000;
   if (color_state_.hdr10 && !fp16_desktop) {
@@ -553,14 +562,22 @@ bool ScreenCapturerDxgi::StageTexture(
 
 void ScreenCapturerDxgi::RefreshDisplayColorState(int monitor_index) {
   const ULONGLONG now = GetTickCount64();
-  if (now < next_color_query_tick_) return;
-  next_color_query_tick_ = now + 1000;
   if (monitor_index < 0 ||
       monitor_index >= static_cast<int>(outputs_.size()) ||
-      !outputs_[monitor_index]) {
-    return;
+      !outputs_[monitor_index]) return;
+
+  DisplayColorState state{};
+  if (color_probe_.active() && color_device_[0]) {
+    const auto result = color_probe_.Poll(color_device_, duplication_generation_,
+                                          now, next_color_query_tick_);
+    if (!result) return;
+    state = *result;
+  } else {
+    // Preserve the old recovery path if no worker or GDI name is available.
+    if (now < next_color_query_tick_) return;
+    next_color_query_tick_ = now + 1000;
+    state = QueryDisplayColorState(outputs_[monitor_index].Get());
   }
-  const auto state = QueryDisplayColorState(outputs_[monitor_index].Get());
   if (!state.queried) return;
   if (state.hdr10 != color_state_.hdr10 ||
       state.sdr_white_level != color_state_.sdr_white_level ||
@@ -825,7 +842,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
 
     const int frame_monitor = monitor_index_.load();
-    // Never run display configuration queries while holding a DWM frame.
+    // Apply a completed refresh between frames, before the next acquisition.
     if (scrgb_normalizer_ && !pending) RefreshDisplayColorState(frame_monitor);
     const bool draw_cursor = show_cursor_.load(std::memory_order_relaxed);
     const auto read_cursor = [&] {

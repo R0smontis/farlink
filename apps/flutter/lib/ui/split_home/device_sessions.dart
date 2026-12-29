@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
@@ -9,57 +7,12 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import 'incoming_sessions_button.dart';
+import 'session_elapsed.dart';
+import 'device_control_panel.dart' show DeviceControlPanel;
 
-class ControlledBadge extends ConsumerWidget {
-  const ControlledBadge(this.device, {super.key});
-  final DeviceEntry device;
+export 'session_elapsed.dart';
+export 'device_control_panel.dart' show ControlledBadge;
 
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final count = ref.watch(
-      farlinkControllerProvider.select((state) {
-        if (device.id.isNotEmpty &&
-            state.snapshot.local.deviceId == device.id) {
-          return state.snapshot.incomingSessions
-              .where((r) => !r.dataOnly)
-              .length;
-        }
-        return state.windowForDevice(device)?.isConnected == true ? 1 : 0;
-      }),
-    );
-    if (count == 0) return const SizedBox.shrink();
-    final color = ShadTheme.of(context).brightness == Brightness.dark
-        ? const Color(0xFF81B5FF)
-        : const Color(0xFF2269EA);
-    return Container(
-      margin: const EdgeInsets.only(left: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-      decoration: BoxDecoration(
-        border: Border.all(color: color),
-        borderRadius: farlinkCompactButtonRadius,
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        spacing: 3,
-        children: [
-          HomeIcon(HomeGlyph.session, color: color, size: 12),
-          Text(
-            '$count',
-            semanticsLabel: '被控中 $count',
-            style: TextStyle(
-              color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// The account device list excludes this computer. Its incoming sessions are
-// shown on All Devices. A remote detail page knows only our own active window.
 class DeviceSessions extends ConsumerStatefulWidget {
   const DeviceSessions({super.key, this.device});
   final DeviceEntry? device;
@@ -74,6 +27,7 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
   @override
   Widget build(BuildContext context) {
     final device = widget.device;
+    if (device != null) return DeviceControlPanel(device: device);
     final tokens = FarlinkTokens.of(context);
     final rows = <Widget>[];
     VoidCallback? disconnectAll;
@@ -124,51 +78,25 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
       ),
     );
 
-    if (device == null) {
-      final incoming = ref.watch(
-        farlinkControllerProvider.select((s) => s.snapshot.incomingSessions),
-      );
-      final viewers = incoming.where((row) => !row.dataOnly).toList();
-      if (viewers.isEmpty) return const SizedBox.shrink();
-      for (final row in viewers) {
-        rows.add(
-          session(
-            row.displayName,
-            row.connectionDetail,
-            row.elapsed.inSeconds,
-            row.canDisconnect
-                ? () => confirmIncomingDisconnect(context, ref, [row])
-                : null,
-          ),
-        );
-      }
-      if (viewers.every((r) => r.canDisconnect)) {
-        disconnectAll = () => confirmIncomingDisconnect(context, ref, viewers);
-      }
-    } else {
-      final details = ref.watch(
-        farlinkControllerProvider.select((s) {
-          final current = s.windowForDevice(device);
-          if (current == null || !current.isConnected) return null;
-          return (
-            s.snapshot.local.hostName,
-            current.connectionDetail,
-            current.elapsedSeconds,
-          );
-        }),
-      );
-      if (details == null) return const SizedBox.shrink();
-      disconnectAll = () => ref
-          .read(farlinkControllerProvider.notifier)
-          .showSessionWindow(device, disconnect: true);
+    final incoming = ref.watch(
+      farlinkControllerProvider.select((s) => s.snapshot.incomingSessions),
+    );
+    final viewers = incoming.where((row) => !row.dataOnly).toList();
+    if (viewers.isEmpty) return const SizedBox.shrink();
+    for (final row in viewers) {
       rows.add(
         session(
-          details.$1.isEmpty ? '本机' : '${details.$1}（本机）',
-          details.$2,
-          details.$3,
-          disconnectAll,
+          row.displayName,
+          row.connectionDetail,
+          row.elapsed.inSeconds,
+          row.canDisconnect
+              ? () => confirmIncomingDisconnect(context, ref, [row])
+              : null,
         ),
       );
+    }
+    if (viewers.every((r) => r.canDisconnect)) {
+      disconnectAll = () => confirmIncomingDisconnect(context, ref, viewers);
     }
 
     return Container(
@@ -198,10 +126,7 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
                           size: 16,
                           color: tokens.brandBlue,
                         ),
-                        Text(
-                          device == null ? '本机被控中' : '被控中',
-                          style: const TextStyle(fontSize: 14),
-                        ),
+                        Text('本机被控中', style: const TextStyle(fontSize: 14)),
                         Text(
                           '${rows.length}',
                           style: TextStyle(
@@ -241,54 +166,6 @@ class _DeviceSessionsState extends ConsumerState<DeviceSessions> {
           ),
         ],
       ),
-    );
-  }
-}
-
-class SessionElapsed extends StatefulWidget {
-  const SessionElapsed(this.seconds, {super.key, this.style});
-  final int seconds;
-  final TextStyle? style;
-  @override
-  State<SessionElapsed> createState() => _ElapsedState();
-}
-
-class _ElapsedState extends State<SessionElapsed> {
-  final _clock = Stopwatch()..start();
-  Timer? _timer;
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
-  }
-
-  @override
-  void didUpdateWidget(SessionElapsed oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.seconds != widget.seconds) _clock.reset();
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final time = Duration(seconds: widget.seconds + _clock.elapsed.inSeconds);
-    final label = [
-      time.inHours,
-      time.inMinutes % 60,
-      time.inSeconds % 60,
-    ].map((n) => n.toString().padLeft(2, '0')).join(':');
-    return Text(
-      label,
-      style: TextStyle(
-        fontSize: 12,
-        color: FarlinkTokens.of(context).textSecondary,
-        fontFeatures: const [FontFeature.tabularFigures()],
-      ).merge(widget.style),
     );
   }
 }

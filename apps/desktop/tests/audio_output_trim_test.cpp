@@ -15,11 +15,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <mutex>
 #include <vector>
 
 #include "SDL3/SDL.h"
 
 #include "audio_output_trim.h"
+#include "deferred_audio_open.h"
 #include "virtual_microphone.h"
 
 namespace {
@@ -41,9 +44,79 @@ using crossdesk::kAudioOutputQueueCapBytesStereo;
 constexpr int kInputFrameBytes = kAudioOutputMonoFrameBytes;
 constexpr int kCapBytes = kAudioOutputQueueCapBytesMono;
 
+void TestDeferredOpen() {
+  using namespace std::chrono_literals;
+  using Starter = crossdesk::DeferredAudioOpen;
+  std::mutex delivery;
+  Starter startup;
+  std::promise<void> opening;
+  std::promise<void> release;
+  std::promise<Starter::Frames> completed;
+  auto result = completed.get_future();
+  auto open = [&] {
+    opening.set_value();
+    release.get_future().wait();
+    return 17u;
+  };
+  auto ready = [&](uint32_t device, Starter::Frames frames) {
+    if (device != 17) frames.clear();
+    completed.set_value(std::move(frames));
+  };
+  {
+    std::lock_guard lock(delivery);
+    if (!startup.Start(delivery, open, ready)) {
+      CHECK(false);
+      return;
+    }
+    startup.Enqueue("muted", "x", 1);
+  }
+  CHECK(opening.get_future().wait_for(2s) == std::future_status::ready);
+  {
+    // The driver is still blocked. Receive and mute must both be possible.
+    std::lock_guard lock(delivery);
+    CHECK(startup.pending());
+    CHECK(!startup.Start(delivery, open, ready));
+    startup.Forget("muted");
+    startup.Enqueue("again", "old", 3);
+    startup.Forget("again");
+    startup.Enqueue("again", "new", 3);
+    startup.Enqueue("format", "1", 1);
+    startup.Enqueue("format", "22", 2);
+    for (char c = '0'; c <= '9'; ++c) startup.Enqueue("live", &c, 1);
+  }
+  release.set_value();
+  if (result.wait_for(2s) == std::future_status::ready) {
+    const auto frames = result.get();
+    CHECK(frames.size() == 3 && !frames.count("muted"));
+    CHECK(frames.at("again") == std::deque<std::string>{"new"});
+    CHECK(frames.at("format") == std::deque<std::string>{"22"});
+    CHECK(frames.at("live") == (std::deque<std::string>{"6", "7", "8", "9"}));
+  } else {
+    CHECK(false);
+  }
+
+  // Reopen after completion. An unbound/dropped peer must never be replayed.
+  std::promise<bool> drained;
+  {
+    std::lock_guard lock(delivery);
+    CHECK(!startup.pending());
+    CHECK(startup.Start(delivery, [] { return 0u; },
+                        [&](uint32_t device, Starter::Frames frames) {
+                          drained.set_value(!device && frames.empty());
+                        }));
+    startup.Enqueue("gone", "x", 1);
+    startup.Forget("gone");
+  }
+  startup.Stop(delivery);
+  CHECK(!startup.pending());
+  auto done = drained.get_future();
+  CHECK(done.wait_for(0ms) == std::future_status::ready && done.get());
+}
+
 }  // namespace
 
 int main() {
+  TestDeferredOpen();
   // SDL 3 renamed the hint. Do not let an inherited driver choice make a
   // headless test probe ALSA, WASAPI or the operator's actual speakers.
   if (!SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE)) {
@@ -287,6 +360,24 @@ int main() {
     }
     SDL_DestroyAudioStream(s);
   }
+  using crossdesk::voice::CableBlock;
+  crossdesk::voice::CableMonitor check;
+  check.Begin();
+  CHECK(check.Poll(1, [] { return CableBlock::input; }) == CableBlock::none);
+  CHECK(!check.Checked());
+  check.Begin();  // retire the in-flight result before it can stop a new viewer
+  CableBlock result = CableBlock::none;
+  for (int i = 0; i < 500 && !check.Checked(); ++i) {
+    result = check.Poll(2, [] { return CableBlock::output; });
+    SDL_Delay(1);
+  }
+  CHECK(check.Checked() && result == CableBlock::output);
+  CHECK(check.Poll(600, [] { return CableBlock::input; }) == CableBlock::none);
+  for (int i = 0; i < 500 && result != CableBlock::application; ++i) {
+    result = check.Poll(1600, [] { return CableBlock::application; });
+    SDL_Delay(1);
+  }
+  CHECK(result == CableBlock::application);
   using crossdesk::voice::CableEndpoint;
   CHECK(CableEndpoint(std::string_view("CABLE Input (VB-Audio Virtual Cable)"), false));
   CHECK(CableEndpoint(std::wstring_view(L"CABLE Output (VB-Audio Virtual Cable)"), true));

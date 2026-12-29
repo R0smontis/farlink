@@ -1,5 +1,6 @@
 #include "mobile_device_trust.h"
 #include "display_invite.h"
+#include "control_activity.h"
 
 #include "minirtc.h"
 
@@ -157,6 +158,13 @@ std::string DeviceTrustIdentity::ProveTrust(std::string_view nonce, const std::s
                                           const std::string& name) const {
   return impl_->ProveTrust(nonce, id, name);
 }
+std::string DeviceTrustIdentity::SignControlDisconnect(
+    std::string_view request, std::string_view local_id) const noexcept {
+  if (request.empty() || request.size() > 4096) return {};
+  auto json = nlohmann::json::parse(request, nullptr, false);
+  return control_activity::Disconnect(json, local_id, *this);
+}
+
 std::optional<std::string> DeviceTrustIdentity::VerifyDisplayInvite(
     std::string_view message, std::string_view local_id) const noexcept {
   try {

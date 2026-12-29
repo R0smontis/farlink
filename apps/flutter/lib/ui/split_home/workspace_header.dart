@@ -23,6 +23,7 @@ import '../widgets/windows_fluent.dart';
 import 'home_devices_provider.dart';
 import 'about_window.dart';
 import 'macos_home_toolbar.dart';
+import 'windows_home_toolbar.dart';
 import 'status_detail_popover.dart';
 import 'windows_home_layout.dart';
 
@@ -214,11 +215,29 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
           onTap: _statusPopoverCtrl.toggle,
         ),
       ),
-      _CapsuleIconButton(
-        icon: HomeGlyph.account,
-        color: macInk,
-        dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
-        onTap: widget.onOpenAccount,
+      DesktopAccountAndHistory(
+        onAccount: widget.onOpenAccount,
+        onShowUpdates: widget.onShowUpdates,
+        builder: (openHistory, openAccount) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Semantics(
+              label: '连接记录',
+              button: true,
+              child: _CapsuleIconButton(
+                icon: HomeGlyph.history,
+                color: toolInk,
+                onTap: openHistory,
+              ),
+            ),
+            _CapsuleIconButton(
+              icon: HomeGlyph.account,
+              color: macInk,
+              dotColor: state.accountSignedIn ? tokens.onlineGreen : null,
+              onTap: openAccount,
+            ),
+          ],
+        ),
       ),
       if (state.appLockEnabled)
         Semantics(
@@ -259,7 +278,11 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
                       onDoubleTap: _toggleMaximized,
                     ),
                   ),
-                  ...actionButtons,
+                  WindowsHomeToolbar(
+                    onAccount: widget.onOpenAccount,
+                    onDeviceInfo: widget.onDeviceInfo,
+                    onShowUpdates: widget.onShowUpdates,
+                  ),
                   Container(
                     margin: const EdgeInsets.symmetric(horizontal: 4),
                     width: 1,
@@ -725,8 +748,23 @@ class _IconTapTargetState extends State<_IconTapTarget> {
   Widget build(BuildContext context) {
     final tokens = FarlinkTokens.of(context);
     final isMac = _useMacHeader;
+    if (WindowsHome.enabled) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: WindowsHomeFeedback(
+          builder: (state) => HomeIcon(
+            widget.icon,
+            size: 32,
+            windowsState: widget.selected ? WidgetState.pressed : state,
+            color: widget.color,
+            semanticLabel: '更多设备操作',
+          ),
+        ),
+      );
+    }
     return MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: SystemMouseCursors.basic,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = _pressed = false),
       child: GestureDetector(

@@ -53,6 +53,7 @@ nlohmann::json BuildSessionJson(const AccountSession& session,
       {"access_expires_at", session.access_expires_at},
       {"refresh_expires_at", session.refresh_expires_at},
       {"bound_device_id", session.bound_device_id},
+      {"control_policy", session.control_policy.ToJson()},
       {"devices", std::move(devices)},
       {"groups", std::move(groups)},
   };
@@ -84,6 +85,7 @@ std::optional<AccountSession> AccountSessionStore::Load(
     s.access_expires_at = JsonInt64(j, "access_expires_at", 0);
     s.refresh_expires_at = JsonInt64(j, "refresh_expires_at", 0);
     s.bound_device_id = JsonString(j, "bound_device_id");
+    if (j.contains("control_policy")) s.control_policy = AccountControlPolicy::Parse(j.at("control_policy"));
     if (j.contains("devices") && j["devices"].is_array()) {
       for (const auto& item : j["devices"]) {
         auto d = AccountDeviceFromJson(item);

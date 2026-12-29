@@ -203,6 +203,10 @@ int SignalExchange(MiniRtcSignalExchangeStage stage, const char* data, size_t si
                    char* response, size_t capacity, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
   if (!ctx || !ctx->owner || ctx->owner->stopping || !data) return -1;
+  if (ctx->controller && stage == MiniRtcSignalExchangeStage::PrepareLogin) {
+    // The controller transport is open. Do not expose the login payload.
+    ctx->owner->Event(13, json::object());
+  }
   auto& exchange = ctx->controller ? ctx->owner->controller_login_exchange
                                    : ctx->owner->identity_login_exchange;
   return exchange.Exchange(stage, std::string_view(data, size), ctx->owner->trust.get(),
@@ -218,6 +222,9 @@ void SignalMessage(const char* data, size_t size, void* user) {
   if (type == "presence" || type == "presence_update") {
     message["generation"] = generation;
     ctx->owner->Event(9, message);
+  } else if ((type == "account_control_activity" || type == "account_control_policy_changed") && size <= 16384 &&
+             ctx->owner->signal_status == MiniRtcSignalConnected) {
+    ctx->owner->Event(14, {{"generation", generation}, {"activity", message}});
   } else if (type == "display_invite" || type == "account_device_updated") {
     auto* s = ctx->owner;
     if (!s->identity || !s->trust || s->signal_status != MiniRtcSignalConnected ||
@@ -626,6 +633,13 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(directEndpoint)(JNIEnv* env, jcl
   auto endpoint = mobile_controller::DirectConnection::Endpoint(String(env, input));
   return env->NewStringUTF(endpoint.c_str());
 }
+extern "C" JNIEXPORT jint JNICALL JNI_METHOD(nResumeSignal)(JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return -1;
+  auto* peer = s->identity ? s->identity : s->controller;
+  return peer ? MiniRtcResumeSignal(peer) : -1;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
     JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password,
     jstring connection_mode, jboolean account_trust_only) {
@@ -824,6 +838,19 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPumpFiles)(JNIEnv*, jclass, jl
   if (!s || s->stopping) return false;
   s->files.Pump();
   return s->files.Sending();
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nControlDisconnect)(
+    JNIEnv* env, jclass, jlong handle, jstring local, jbyteArray request) {
+  auto* s = From(handle);
+  if (!s || !s->identity || s->stopping || !s->trust || !local || !request ||
+      s->signal_status != MiniRtcSignalConnected) return false;
+  const auto size = env->GetArrayLength(request);
+  if (size <= 0 || size > 4096) return false;
+  std::string bytes(size, '\0');
+  env->GetByteArrayRegion(request, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+  if (env->ExceptionCheck()) return false;
+  const auto message = s->trust->SignControlDisconnect(bytes, String(env, local));
+  return !message.empty() && MiniRtcSendSignalMessage(s->identity, message.data(), message.size()) == 0;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPresenceRequest)(
     JNIEnv* env, jclass, jlong handle, jbyteArray data) {

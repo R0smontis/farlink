@@ -826,6 +826,26 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   });
 }
 
+- (void)disconnectDeviceControls:(NSDictionary<NSString *, id> *)request
+                      completion:(void (^)(BOOL sent))completion {
+  if (![NSJSONSerialization isValidJSONObject:request]) { completion(NO); return; }
+  NSData *payload = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+  if (!payload.length || payload.length > 4096) { completion(NO); return; }
+  const uint64_t generation = _identityGeneration.load();
+  const uint64_t signal = _signalGeneration.load();
+  dispatch_async(_rtcQueue, ^{
+    const auto &state = *self->_state;
+    BOOL sent = NO;
+    if (generation == self->_identityGeneration.load() && signal == self->_signalGeneration.load() &&
+        state.identity_ready && state.identity_peer && state.trust && !state.identity_base.empty()) {
+      const auto data = state.trust->SignControlDisconnect(
+          std::string_view(static_cast<const char *>(payload.bytes), payload.length), state.identity_base);
+      sent = !data.empty() && MiniRtcSendSignalMessage(state.identity_peer, data.data(), data.size()) == 0;
+    }
+    DispatchMain(^{ completion(sent); });
+  });
+}
+
 - (void)invalidatePresence {
   _presenceGeneration.fetch_add(1);
 }
@@ -1675,6 +1695,18 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   NSDictionary *object = static_cast<NSDictionary *>(decoded);
   NSString *type = object[@"type"];
   if (![type isKindOfClass:NSString.class]) return;
+
+  if (([type isEqualToString:@"account_control_activity"] ||
+       [type isEqualToString:@"account_control_policy_changed"]) && size <= 16384) {
+    DispatchMain(^{
+      if (generation != self->_identityGeneration.load() ||
+          signal_generation != self->_signalGeneration.load()) return;
+      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+      if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveControlActivity:)])
+        [delegate rtcBridge:self didReceiveControlActivity:object];
+    });
+    return;
+  }
 
   if ([type isEqualToString:@"display_invite"] || [type isEqualToString:@"account_device_updated"]) {
     if (_activeControllerGeneration.load()) return;

@@ -350,6 +350,23 @@ AccountApiError AccountSyncClient::Logout(const AccountEndpoint& endpoint,
   return unbind(refreshed.session.access_token);
 }
 
+AccountApiError AccountSyncClient::UpdateControlPolicy(const AccountEndpoint& endpoint,
+    const std::string& token, const AccountControlPolicy& change) {
+  nlohmann::json parsed;
+  const auto raw = PerformHttpRequest(endpoint, "PUT", "/api/v1/account/control-policy",
+                                      token, change.ToJson().dump());
+  auto error = ParseApiResponse(raw, &parsed);
+  if (error.Ok()) {
+    const auto confirmed = AccountControlPolicy::Parse(parsed);
+    if (confirmed.revision != change.revision + 1 ||
+        confirmed.allow_multi_control != change.allow_multi_control) {
+      error.http_status = 0;
+      error.code = "invalid_control_policy";
+    }
+  }
+  return error;
+}
+
 AccountDevicesResult AccountSyncClient::ListDevices(
     const AccountEndpoint& endpoint, const std::string& access_token) {
   AccountDevicesResult out;
@@ -363,6 +380,8 @@ AccountDevicesResult AccountSyncClient::ListDevices(
     out.error.code = "invalid_account_device_list";
     return out;
   }
+  if (parsed.contains("control_policy"))
+    out.control_policy = AccountControlPolicy::Parse(parsed.at("control_policy"));
   out.devices.reserve(parsed["devices"].size());
   for (const auto& item : parsed["devices"]) {
     // An older server may echo an update event but silently ignore wake_mac.

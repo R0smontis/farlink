@@ -1,6 +1,7 @@
 import 'dart:async';
+import 'dart:io' show File, FileSystemEntity, FileSystemEntityType;
 import 'dart:math' as math;
-import 'dart:ui' show ViewFocusEvent, ViewFocusState;
+import 'dart:ui' show ImageFilter, TileMode, ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
@@ -21,6 +22,7 @@ import '../../core/native_bridge.dart';
 import '../../theme/farlink_theme.dart';
 import '../dialogs/connect_dialogs.dart';
 import '../dialogs/device_confirmation.dart';
+import '../split_home/device_control_panel.dart' show confirmDeviceTakeover;
 import '../widgets/farlink_toast.dart';
 import '../widgets/desktop_control_cursor.dart';
 import 'android_remote_ime.dart';
@@ -101,6 +103,32 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   bool _appActive = true;
   bool _localDialogOpen = false;
   bool _confirmingMobileDisconnect = false;
+  String? _lastTakeoverPrompt;
+
+  Future<void> _confirmWaitingControl(String handle) async {
+    if (!mounted || _localDialogOpen) return;
+    final ctrl = ref.read(farlinkControllerProvider.notifier);
+    final report = ref.read(farlinkControllerProvider).waitingControl;
+    if (report == null || report.pendingHandle != handle || ctrl.awaitingConfirmedTakeover) return;
+    _localDialogOpen = true;
+    _syncPointerLockAndCursor();
+    try {
+      if (!report.canTakeOver) {
+        ctrl.emitToast('已有设备正在控制，请先断开原连接，或使用观看模式', isError: true);
+        return;
+      }
+      final accepted = await confirmDeviceTakeover(context);
+      if (!mounted || ref.read(farlinkControllerProvider).waitingControl?.pendingHandle != handle) return;
+      if (accepted) {
+        await ctrl.endDeviceControls(report, report.controlHandles, takeover: handle);
+      } else {
+        await ctrl.disconnectActiveSession();
+      }
+    } finally {
+      _localDialogOpen = false;
+      if (mounted) _syncPointerLockAndCursor();
+    }
+  }
   bool _listeningWindowManager = false;
   bool _listeningNativeSessionFocus = false;
   String? _focusedViewportId;
@@ -1630,10 +1658,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   remoteId: s.remoteId,
                   displayName: s.displayName,
                   status: s.status,
+                  isFailed: s.isFailed,
                   hostDisconnected: s.hostDisconnected,
                   connectionPhase: s.connectionPhase,
                   connectionDetail: s.connectionDetail,
                   connectionMode: s.connectionMode,
+                  lanEndpoint: s.lanAddress.isNotEmpty,
                   isConnected: s.isConnected,
                   traversal: s.traversal,
                   width: s.width,
@@ -1672,8 +1702,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   hdrBinding: s.media.hdrRequested ? s.media.binding : null,
                   mobileHdr: value.mobileViewer && s.media.hdrRequested,
                   hdrInput: s.media.hdrInput,
+                  bgra: s.media.texture == 'bgra8',
                   hdrUnavailable: s.media.hdrUnavailable,
-                  microphoneBinding: s.media.binding,
+                  mediaBinding: s.media.binding,
                   microphoneActive: s.media.microphoneActive,
                   microphoneRequested: s.media.microphoneRequested,
                   canToggleMicrophone: value.snapshot.coreLoaded && s.media.canToggleMicrophone,
@@ -1684,6 +1715,17 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     );
     final ctrl = ref.read(farlinkControllerProvider.notifier);
     final session = state.session;
+    final waiting = ref.watch(
+      farlinkControllerProvider.select((s) => s.waitingControl?.pendingHandle),
+    );
+    if (waiting == null) {
+      _lastTakeoverPrompt = null;
+    } else if (!_localDialogOpen && _lastTakeoverPrompt != waiting) {
+      _lastTakeoverPrompt = waiting;
+      if (!ctrl.awaitingConfirmedTakeover) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_confirmWaitingControl(waiting)));
+      }
+    }
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       ref.listen(
         farlinkControllerProvider.select((value) {
@@ -1918,7 +1960,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         ? _hdrPanels : null;
     final desktopHdr = !state.mobileViewer && hdrBinding != null && texture != null &&
         session.width > 0 && session.height > 0
-        ? _HdrViewport(
+        ? _DesktopVideoPlane(
             key: ValueKey((hdrBinding, texture)),
             texture: texture,
             visible: session.hdrInput && (mac ||
@@ -1929,9 +1971,48 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             onResult: (shown) => ctrl.reportHdrOutput(session.remoteId, hdrBinding, shown),
           )
         : null;
+    final macPlane = mac && !state.mobileViewer && session.bgra && !session.hdrInput &&
+        texture != null && frame == null
+        ? _DesktopVideoPlane(
+            key: ValueKey(('sdr', session.mediaBinding, texture)),
+            texture: texture,
+            visible: true,
+            panels: null,
+            highlights: 0,
+            macSdr: true,
+          )
+        : null;
     final videoTop = state.mobileViewer || hasNativeNotchBar ||
         (state.fullscreen && !isMacFullscreen)
         ? 0.0 : barHeight;
+    final hasPreview = !state.mobileViewer && frame != null;
+    final hasVideoSize = session.width > 0 && session.height > 0;
+    final showProgress = !session.credentialRejected &&
+        !session.isFailed &&
+        (!session.isConnected ||
+            (texture == null && !hasPreview) ||
+            !hasVideoSize);
+    // A session can already have a picture size while waiting for a texture
+    // or reconnecting. Keep its controls and live network readouts mounted.
+    final showSessionControls = !showProgress || hasVideoSize;
+    final progress = showProgress
+        ? _ConnectionProgressOverlay(
+            key: ValueKey(session.remoteId),
+            mobile: state.mobileViewer,
+            android: state.androidViewer,
+            lanEndpoint: session.lanEndpoint,
+            displayName: session.displayName,
+            status: session.status,
+            connectionPhase: session.connectionPhase,
+            connectionDetail: session.connectionDetail,
+            connectionMode: session.connectionMode,
+            traversal: session.traversal,
+            hasTexture: texture != null,
+            onCancel: state.mobileViewer && !state.androidViewer
+                ? () => unawaited(_handleMobileBack(ctrl))
+                : null,
+          )
+        : null;
     final androidControl = state.androidViewer && !session.watchOnly;
     Widget buildViewport(BuildContext context, BoxConstraints constraints) {
       final android = androidControl
@@ -1957,16 +2038,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             child: Padding(
               padding: EdgeInsets.only(top: videoTop),
 
-              child: _VideoViewport(
+              child: progress ?? _VideoViewport(
                 textureId: state.activeTextureId,
                 mobileHdr: session.mobileHdr,
-                desktopFrame: frame ?? (mac && session.hdrInput ? desktopHdr : null),
-                status: session.status,
+                desktopFrame: frame ?? macPlane ?? (mac && session.hdrInput ? desktopHdr : null),
+                isFailed: session.isFailed,
                 hostDisconnected: session.hostDisconnected,
-                connectionPhase: session.connectionPhase,
-                connectionDetail: session.connectionDetail,
-                connectionMode: session.connectionMode,
-                traversal: session.traversal,
                 sourceWidth: session.width,
                 sourceHeight: session.height,
                 credentialRejected: session.credentialRejected,
@@ -2138,7 +2215,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             ),
 
           // Mobile landscape immersive overlay (right-side toolbar + drawer + HUD)
-          if (state.mobileViewer && !session.hostDisconnected)
+          if (showSessionControls && state.mobileViewer && !session.hostDisconnected)
             MobileRemoteControlOverlay(
               key: _mobileControls,
               pictureRect: texture != null && session.isConnected &&
@@ -2273,7 +2350,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                         onToggleMicrophone: session.canToggleMicrophone
                             ? () => ctrl.toggleSessionMicrophone(
                                   session.remoteId,
-                                  session.microphoneBinding,
+                                  session.mediaBinding,
                                 )
                             : null,
                         ownedVirtualKeys: session.ownedVirtualKeys,
@@ -2331,8 +2408,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             SessionNetworkHudOverlay(
               cardKey: panels?.hud,
               viewport: constraints.biggest,
-              visible: state.showStatsOverlay && !state.smallWindowMode &&
-                  !session.hostDisconnected,
+              visible: showSessionControls && state.showStatsOverlay &&
+                  !state.smallWindowMode && !session.hostDisconnected,
               duration: _elapsed,
               onClose: ctrl.toggleStatsOverlay,
             ),
@@ -2485,7 +2562,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 child: McpAccess(
                   key: _agentAccess,
                   controller: ctrl,
-                  identity: (session.remoteId, session.microphoneBinding, texture,
+                  identity: (session.remoteId, session.mediaBinding, texture,
                       session.displayBinding, session.activeDisplayId,
                       session.watchOnly, session.viewOnlyLocked),
                   panelKey: panels?.agent,
@@ -2562,27 +2639,29 @@ typedef _RemotePointerDispatch = void Function(
   bool isHover,
 );
 
-// A native HDR plane is not a Flutter texture. Publish its physical bounds
-// after layout, and confirm output only after the platform presented a frame.
-class _HdrViewport extends StatefulWidget {
-  const _HdrViewport({super.key, required this.texture, required this.visible,
-    required this.onResult, required this.panels, required this.highlights});
+// macOS composites BGRA and HDR on a native video plane. Windows publishes
+// the HDR plane's geometry after layout. Only HDR negotiates a host change.
+class _DesktopVideoPlane extends StatefulWidget {
+  const _DesktopVideoPlane({super.key, required this.texture, required this.visible,
+    this.onResult, required this.panels, required this.highlights, this.macSdr = false});
+  final bool macSdr;
   final WindowsHdrPanels? panels;
   final int highlights;
   final int texture;
   final bool visible;
-  final ValueChanged<bool> onResult;
+  final ValueChanged<bool>? onResult;
 
   @override
-  State<_HdrViewport> createState() => _HdrViewportState();
+  State<_DesktopVideoPlane> createState() => _DesktopVideoPlaneState();
 }
 
-class _HdrViewportState extends State<_HdrViewport> {
+class _DesktopVideoPlaneState extends State<_DesktopVideoPlane> {
   Timer? _probe;
   int _revision = 0;
   int _reported = 0;
   final _waitingForOutput = Stopwatch();
   int? _appKitViewId;
+  bool _fallback = false;
 
   (Rect, bool, int)? _lastLayout;
   Int32List? _lastPanels;
@@ -2602,7 +2681,7 @@ class _HdrViewportState extends State<_HdrViewport> {
   }
 
   Future<void> _sync({bool geometryOnly = false}) async {
-    if (!mounted) return;
+    if (!mounted || _fallback) return;
     final box = context.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize || box.size.isEmpty) return;
     final panels = widget.panels;
@@ -2611,7 +2690,7 @@ class _HdrViewportState extends State<_HdrViewport> {
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       revision = ++_revision;
       final id = _appKitViewId;
-      status = id == null ? 0 : await FarlinkNativeBridge.macHdrStatus(widget.texture, id);
+      status = id == null ? 0 : await FarlinkNativeBridge.macSurfaceStatus(widget.texture, id);
     } else {
       final ratio = View.of(context).devicePixelRatio;
       final rect = box.localToGlobal(Offset.zero) * ratio & (box.size * ratio);
@@ -2628,7 +2707,8 @@ class _HdrViewportState extends State<_HdrViewport> {
       );
     }
     if (!mounted || revision != _revision) return;
-    // Count only continuous visible PQ time. Menus keep the same plane and ACK.
+    // Count only visible startup time. Keep an established surface mounted
+    // through menus and geometry changes.
     if (widget.visible && status == 0) {
       _waitingForOutput.start();
       if (_waitingForOutput.elapsed >= const Duration(seconds: 6)) status = -1;
@@ -2639,7 +2719,12 @@ class _HdrViewportState extends State<_HdrViewport> {
     }
     if (widget.visible && status != 0 && status != _reported) {
       _reported = status;
-      widget.onResult(status > 0);
+      if (widget.macSdr && status < 0) {
+        _probe?.cancel();
+        setState(() => _fallback = true);
+        return;
+      }
+      widget.onResult?.call(status > 0);
     }
     _probe?.cancel();
     if (status >= 0) _probe = Timer(Duration(milliseconds: status == 0 ? 300 : 1500), _sync);
@@ -2648,11 +2733,12 @@ class _HdrViewportState extends State<_HdrViewport> {
   @override
   Widget build(BuildContext context) {
     MediaQuery.sizeOf(context);
+    if (_fallback) return Texture(textureId: widget.texture, filterQuality: FilterQuality.medium);
     if (widget.panels == null) WidgetsBinding.instance.addPostFrameCallback((_) => _sync());
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       return AppKitView(
         viewType: 'cn.farlink.app/hdr',
-        creationParams: widget.texture,
+        creationParams: widget.macSdr ? {'sdr': widget.texture} : widget.texture,
         creationParamsCodec: const StandardMessageCodec(),
         hitTestBehavior: PlatformViewHitTestBehavior.transparent,
         onPlatformViewCreated: (id) {
@@ -2704,12 +2790,8 @@ class _VideoViewport extends StatelessWidget {
     required this.textureId,
     required this.mobileHdr,
     required this.desktopFrame,
-    required this.status,
+    required this.isFailed,
     required this.hostDisconnected,
-    this.connectionPhase = '',
-    this.connectionDetail = '',
-    this.connectionMode = 'auto',
-    this.traversal = 'unknown',
     required this.sourceWidth,
     required this.sourceHeight,
     required this.credentialRejected,
@@ -2752,12 +2834,8 @@ class _VideoViewport extends StatelessWidget {
   final int? textureId;
   final bool mobileHdr;
   final Widget? desktopFrame;
-  final String status;
+  final bool isFailed;
   final bool hostDisconnected;
-  final String connectionPhase;
-  final String connectionDetail;
-  final String connectionMode;
-  final String traversal;
   final int sourceWidth;
   final int sourceHeight;
   final bool credentialRejected;
@@ -2802,10 +2880,7 @@ class _VideoViewport extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Independent small-window error view (`ControlDeviceSmallWindowErrorView`)
-    if (credentialRejected ||
-        status == 'failed' ||
-        status == 'disconnected' ||
-        status == 'closed') {
+    if (credentialRejected || isFailed) {
       final endedByHost = hostDisconnected && !credentialRejected;
       return Center(
         child: Padding(
@@ -2868,23 +2943,6 @@ class _VideoViewport extends StatelessWidget {
             ],
           ),
         ),
-      );
-    }
-
-    final hasPreview = mobileInsets == null && desktopFrame != null;
-    if ((textureId == null && !hasPreview) ||
-        status != 'connected' ||
-        sourceWidth <= 0 ||
-        sourceHeight <= 0) {
-      return _ConnectionProgressOverlay(
-        displayName: displayName,
-        status: status,
-        connectionPhase: connectionPhase,
-        connectionDetail: connectionDetail,
-        connectionMode: connectionMode,
-        traversal: traversal,
-        hasTexture: textureId != null,
-        onCancel: onDisconnect,
       );
     }
 
@@ -4293,6 +4351,9 @@ class _RemotePointerSurfaceState extends State<_RemotePointerSurface> {
       child: Listener(
         behavior: HitTestBehavior.opaque,
         onPointerHover: (event) {
+          // A focus or layout change can synthesize a hover at an old point.
+          // It is not input and must not move the host pointer back there.
+          if (event.synthesized) return;
           widget.onHoverChanged?.call(true);
           _send(0, event.localPosition);
         },
@@ -5531,8 +5592,147 @@ class _SmallWindowTopBar extends StatelessWidget {
   }
 }
 
-class _ConnectionProgressOverlay extends StatefulWidget {
+enum _ConnectionStep {
+  starting('准备远程连接'),
+  network('等待网络恢复'),
+  identity('确认本机在线'),
+  signaling('连接信令通道'),
+  lan('建立局域网直连'),
+  auth('验证设备身份'),
+  media('准备媒体通道'),
+  request('等待对方响应'),
+  gathering('收集网络地址'),
+  checking('协商连接路径'),
+  retry('重试 P2P 直连'),
+  relay('建立中转通道'),
+  frame('接收视频首帧'),
+  display('准备显示画面');
+
+  const _ConnectionStep(this.label);
+  final String label;
+}
+
+// A separate instance per attempt, including when a previous session is reused.
+@visibleForTesting
+final connectionStopwatchProvider = Provider<Stopwatch Function()>(
+  (_) => Stopwatch.new,
+);
+
+typedef _WallpaperKey = ({String device, String path, String version});
+
+// Never use unifiedDevices here. It can inherit a thumbnail from a different
+// record based on a hostname, MAC or a previously used network address.
+_WallpaperKey? _connectionWallpaper(FarlinkAppState state) {
+  if (state.configuredSaveRemotePreviews != true ||
+      state.configuredRemotePreviewSource != 'wallpaper') {
+    return null;
+  }
+  final session = state.activeSession;
+  if (session == null) return null;
+  final direct = session.lanAddress.isNotEmpty;
+  final id = direct ? session.lanDeviceId : session.remoteId;
+  if (id.isEmpty) return null; // An address alone can be reassigned.
+
+  for (final device in state.snapshot.devices) {
+    if (device.lan != direct || device.fromAccount || device.id.isEmpty) {
+      continue;
+    }
+    if ((direct ? device.lanDeviceId : device.id) != id) continue;
+    final path = device.thumbnailPath;
+    if (path.isEmpty || !File(path).isAbsolute) continue;
+    // Mobile's source-filtered payload publishes only wallpaper_file in
+    // wallpaper mode. Its screenshots also use JPEG, so the explicit source
+    // check above is essential. Desktop stores frames separately as PNG.
+    final name = path.replaceAll(r'\', '/').split('/').last;
+    if (state.mobileViewer) {
+      if (!_mobilePreviewName.hasMatch(name)) continue;
+    } else if (name != '${device.id}.jpg') {
+      continue;
+    }
+    return (device: device.id, path: path, version: device.thumbnailVersion);
+  }
+  return null;
+}
+
+final _mobilePreviewName = RegExp(
+  r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.jpg$',
+  caseSensitive: false,
+);
+
+// Read once per device/path/version. A new version can replace a desktop JPG
+// in place, so a path-only FileImage cache could return the previous contents.
+final _wallpaperBytes = FutureProvider.autoDispose
+    .family<Uint8List?, _WallpaperKey>((_, key) async {
+      final file = File(key.path);
+      if (await FileSystemEntity.type(key.path, followLinks: false) !=
+              FileSystemEntityType.file ||
+          await file.length() > 1024 * 1024) {
+        return null;
+      }
+      final bytes = await file.readAsBytes();
+      if (bytes.length < 3 ||
+          bytes[0] != 0xff ||
+          bytes[1] != 0xd8 ||
+          bytes[2] != 0xff) {
+        return null;
+      }
+      return bytes;
+    });
+
+class _ConnectionBackground extends ConsumerWidget {
+  const _ConnectionBackground({required this.dark});
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final key = ref.watch(
+      farlinkControllerProvider.select(_connectionWallpaper),
+    );
+    final bytes = key == null
+        ? null
+        : ref.watch(_wallpaperBytes(key)).asData?.value;
+    final fallback = ColoredBox(color: Color(dark ? 0xff191b20 : 0xfff2f3f5));
+    if (bytes == null) return fallback;
+    return RepaintBoundary(
+      child: Image.memory(
+        bytes,
+        key: ValueKey(key),
+        excludeFromSemantics: true,
+        fit: BoxFit.cover,
+        cacheWidth: 960,
+        errorBuilder: (_, _, _) => fallback,
+        frameBuilder: (_, child, frame, _) {
+          if (frame == null) return fallback;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              ImageFiltered(
+                imageFilter: ImageFilter.blur(
+                  sigmaX: 14,
+                  sigmaY: 14,
+                  tileMode: TileMode.clamp,
+                ),
+                child: child,
+              ),
+              if (dark) const ColoredBox(color: Color(0xc0080a0f)),
+              ColoredBox(
+                key: const ValueKey('connection-wallpaper-overlay'),
+                color: Color(dark ? 0x14ffffff : 0xc4ffffff),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ConnectionProgressOverlay extends ConsumerStatefulWidget {
   const _ConnectionProgressOverlay({
+    super.key,
+    required this.mobile,
+    required this.android,
+    required this.lanEndpoint,
     required this.displayName,
     required this.status,
     required this.connectionPhase,
@@ -5543,6 +5743,9 @@ class _ConnectionProgressOverlay extends StatefulWidget {
     required this.onCancel,
   });
 
+  final bool mobile;
+  final bool android;
+  final bool lanEndpoint;
   final String displayName;
   final String status;
   final String connectionPhase;
@@ -5550,304 +5753,490 @@ class _ConnectionProgressOverlay extends StatefulWidget {
   final String connectionMode;
   final String traversal;
   final bool hasTexture;
-  final VoidCallback onCancel;
+  final VoidCallback? onCancel;
+
+  bool get lan =>
+      lanEndpoint ||
+      connectionPhase == 'lan_connecting' ||
+      connectionPhase == 'preparing_media';
+
+  _ConnectionStep get current {
+    if (connectionPhase == 'waiting_frame') return _ConnectionStep.frame;
+    if (status == 'connected' || connectionPhase == 'connected') {
+      return hasTexture ? _ConnectionStep.frame : _ConnectionStep.display;
+    }
+    return switch (connectionPhase) {
+      'waiting_network' => _ConnectionStep.network,
+      'signaling_identity' => _ConnectionStep.identity,
+      'signaling' => _ConnectionStep.signaling,
+      'lan_connecting' => _ConnectionStep.lan,
+      'authenticating' => _ConnectionStep.auth,
+      'preparing_media' => _ConnectionStep.media,
+      'requesting' => _ConnectionStep.request,
+      'gathering' => _ConnectionStep.gathering,
+      'ice_checking' => _ConnectionStep.checking,
+      'p2p_retrying' => _ConnectionStep.retry,
+      'turn_connecting' => _ConnectionStep.relay,
+      _ => _ConnectionStep.starting,
+    };
+  }
+
+  // A route is only a preview of the following lines. Never infer completion
+  // from the preferred route, an elapsed timeout or a skipped callback.
+  _ConnectionStep? _following(_ConnectionStep step) {
+    return switch (step) {
+      _ConnectionStep.starting || _ConnectionStep.network =>
+        lan
+            ? _ConnectionStep.lan
+            : mobile
+            ? _ConnectionStep.identity
+            : _ConnectionStep.signaling,
+      _ConnectionStep.identity => _ConnectionStep.signaling,
+      // Mobile direct sessions only publish their final transport result.
+      _ConnectionStep.lan when mobile => _ConnectionStep.frame,
+      _ConnectionStep.signaling when mobile && !android =>
+        _ConnectionStep.request,
+      _ConnectionStep.signaling || _ConnectionStep.lan => _ConnectionStep.auth,
+      _ConnectionStep.auth when lan => _ConnectionStep.media,
+      _ConnectionStep.auth || _ConnectionStep.media => _ConnectionStep.request,
+      _ConnectionStep.request when lan => _ConnectionStep.checking,
+      _ConnectionStep.request => _ConnectionStep.gathering,
+      _ConnectionStep.gathering =>
+        traversal == 'relay' || connectionMode == 'relay'
+            ? _ConnectionStep.relay
+            : _ConnectionStep.checking,
+      _ConnectionStep.checking ||
+      _ConnectionStep.relay ||
+      _ConnectionStep.retry => _ConnectionStep.frame,
+      _ConnectionStep.frame || _ConnectionStep.display => null,
+    };
+  }
+
+  String get detail {
+    if (current == _ConnectionStep.network) return '网络受限';
+    if (connectionDetail.trim().isNotEmpty) return connectionDetail.trim();
+    if (lan || traversal == 'lan') return '局域网直连';
+    if (current == _ConnectionStep.retry) return '仅使用 P2P 直连';
+    if (current == _ConnectionStep.relay || traversal == 'relay') return '中转通道';
+    if (traversal == 'direct') return 'P2P 直连';
+    return switch (connectionMode) {
+      'relay' => '中转通道',
+      'p2p' => 'P2P 直连',
+      _ => '智能选路',
+    };
+  }
 
   @override
-  State<_ConnectionProgressOverlay> createState() =>
+  ConsumerState<_ConnectionProgressOverlay> createState() =>
       _ConnectionProgressOverlayState();
 }
 
-class _ConnectionProgressOverlayState extends State<_ConnectionProgressOverlay>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _spin = AnimationController(
+class _ConnectionProgressOverlayState
+    extends ConsumerState<_ConnectionProgressOverlay>
+    with TickerProviderStateMixin {
+  late final _spin = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 950),
-  )..repeat();
-  late final DateTime _startedAt = DateTime.now();
-  Timer? _elapsedTimer;
-  int _elapsedTenths = 0;
+    duration: const Duration(milliseconds: 960),
+  );
+  late final _scroll = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 440),
+  );
+  final _elapsedTenths = ValueNotifier<int>(0);
+  late final Stopwatch _clock;
+  late final Timer _timer;
+  bool _reduceMotion = false;
+  final _history = <_ConnectionStep>[];
+  Map<_ConnectionStep, double> _from = {};
+  Map<_ConnectionStep, double> _to = {};
 
   @override
   void initState() {
     super.initState();
-    _elapsedTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
-      if (!mounted) return;
-      final tenths =
-          DateTime.now().difference(_startedAt).inMilliseconds ~/ 100;
-      if (tenths != _elapsedTenths) {
-        setState(() => _elapsedTenths = tenths);
-      }
-    });
+    _clock = ref.read(connectionStopwatchProvider)()..start();
+    _timer = Timer.periodic(
+      const Duration(milliseconds: 100),
+      (_) => _elapsedTenths.value = _clock.elapsedMilliseconds ~/ 100,
+    );
+    _updateLines();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    if (_reduceMotion) {
+      _spin.stop();
+      _scroll.value = 1;
+    } else if (!_spin.isAnimating) {
+      _spin.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_ConnectionProgressOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateLines();
   }
 
   @override
   void dispose() {
-    _elapsedTimer?.cancel();
+    _timer.cancel();
+    _clock.stop();
+    _elapsedTenths.dispose();
     _spin.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
-  int _activeStepIndex() {
-    if (widget.status == 'connected' ||
-        widget.connectionPhase == 'waiting_frame' ||
-        widget.connectionPhase == 'connected') {
-      return 3;
+  // Slots above the card are actual events, including optional LAN, retry and
+  // network states. A regression rewinds this attempt instead of adding ticks.
+  void _updateLines() {
+    final current = widget.current;
+    if (_history.lastOrNull != current) {
+      final previous = _history.indexOf(current);
+      if (previous >= 0) _history.length = previous;
+      _history.add(current);
     }
-    return switch (widget.connectionPhase) {
-      'authenticating' => 2,
-      'gathering' ||
-      'ice_checking' ||
-      'p2p_retrying' ||
-      'turn_connecting' ||
-      'lan_connecting' => 1,
-      _ => widget.traversal != 'unknown' ? 1 : 0,
+    final next = <_ConnectionStep, double>{
+      for (final (i, step) in _history.reversed.take(4).indexed)
+        step: -i.toDouble(),
     };
+    var step = current;
+    for (var i = 1; i <= 2; i++) {
+      final following = widget._following(step);
+      if (following == null || next.containsKey(following)) break;
+      next[following] = i.toDouble();
+      step = following;
+    }
+    if (mapEquals(next, _to)) return;
+    final animate = _to.isNotEmpty && !_reduceMotion;
+    // Retarget from the painted positions, with no queue of stale callbacks.
+    // If the route branches, slide in the new preview after the active line.
+    final shift = _to[current] ?? 1.0;
+    _from = {
+      for (final entry in next.entries)
+        entry.key:
+            _to.containsKey(entry.key) &&
+                (entry.value <= 0 || _to.containsKey(current))
+            ? _position(entry.key)
+            : entry.value + (entry.value > 0 ? math.max(1.0, shift) : shift),
+    };
+    _to = next;
+    if (animate) {
+      _scroll.forward(from: 0);
+    } else {
+      _scroll.value = 1;
+    }
   }
 
-  String _headline(int step) {
-    if (widget.status == 'connected' || step == 3) {
-      return widget.hasTexture ? '正在接收远端视频首帧…' : '正在初始化视频解码画面…';
-    }
-    return switch (widget.connectionPhase) {
-      'lan_connecting' => '正在建立局域网直连…',
-      'gathering' => '正在收集网络穿透候选地址…',
-      'ice_checking' => '正在协商 P2P 穿透路径…',
-      'p2p_retrying' => 'P2P 尚未打通，正在持续重试（不回退中继）…',
-      'turn_connecting' => '正在建立中转安全通道…',
-      'authenticating' => '正在进行设备信任与安全验证…',
-      'signaling' => '正在连接信令服务器…',
-      _ => '正在建立远程连接…',
-    };
-  }
-
-  String _routeBadge() {
-    if (widget.connectionDetail.isNotEmpty) return widget.connectionDetail;
-    if (widget.traversal == 'lan' || widget.connectionMode == 'direct') {
-      return '局域网直连';
-    }
-    if (widget.traversal == 'direct') return 'P2P 直连';
-    if (widget.traversal == 'relay' ||
-        widget.connectionPhase == 'turn_connecting') {
-      return '中转通道';
-    }
-    return '智能选路';
+  double _position(_ConnectionStep step) {
+    final end = _to[step]!;
+    if (_scroll.isCompleted) return end;
+    final begin = _from[step]!;
+    final delay = math.max(0.0, (end + 1) * .05);
+    final t = ((_scroll.value - delay) / .82).clamp(0.0, 1.0);
+    return begin + (end - begin) * const Cubic(.32, .05, .28, 1).transform(t);
   }
 
   @override
   Widget build(BuildContext context) {
-    final step = _activeStepIndex();
     final tokens = FarlinkTokens.of(context);
-    final accent = tokens.brandBlue;
-    const steps = [
-      ('信令通道', '连接节点'),
-      ('路径协商', '直连/打洞/中转'),
-      ('安全认证', '加密握手'),
-      ('视频首帧', '解码渲染'),
-    ];
-    final elapsedText = '${(_elapsedTenths / 10).toStringAsFixed(1)}s';
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final compact = constraints.maxHeight < 280;
-        return Center(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.symmetric(
-              horizontal: compact ? 10 : 20,
-              vertical: compact ? 8 : 16,
-            ),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Container(
-                padding: compact
-                    ? const EdgeInsets.fromLTRB(14, 12, 14, 12)
-                    : const EdgeInsets.fromLTRB(22, 22, 22, 18),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC13161D),
-                  borderRadius: compact ? farlinkPanelRadius : farlinkDialogRadius,
-                  border: Border.all(color: const Color(0x26FFFFFF)),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Color(0x45000000),
-                      blurRadius: 28,
-                      offset: Offset(0, 12),
-                    ),
-                  ],
-                ),
-                child: Column(
+    final dark = ShadTheme.of(context).brightness == Brightness.dark;
+    final highContrast = MediaQuery.highContrastOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final canCancel = widget.onCancel != null;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _ConnectionBackground(dark: dark),
+        SafeArea(
+          minimum: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          child: Center(
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final height = box.maxHeight;
+                final compact = height < 320;
+                final font = compact ? 17.0 : 19.0;
+                final scaled = scaler.scale(font);
+                final width = math.min(box.maxWidth, scaled * 7 + 94);
+                final action = canCancel
+                    ? math.min(height, math.max(44.0, scaler.scale(14) * 1.6))
+                    : 0.0;
+                final card = math.min(
+                  height - action,
+                  scaled * 1.4 + (compact ? 26 : 36),
+                );
+                final pitch = scaled * 1.1 + (compact ? 16 : 20);
+                final gap = compact ? 10.0 : 20.0;
+                final titleHeight = scaler.scale(15) * 1.4 + 2;
+                final detailHeight = scaler.scale(12) * 1.4 + 2;
+                // On iOS the caption shares the top margin with the name.
+                // Elsewhere the route and clock balance the name below the lines.
+                final room = height - card - action;
+                final showDetails =
+                    room >= detailHeight + (canCancel ? 2 : 1) * gap;
+                final showName =
+                    widget.displayName.isNotEmpty &&
+                    room >=
+                        titleHeight +
+                            detailHeight +
+                            2 * gap +
+                            (canCancel ? 4 : 0);
+                final header =
+                    (showName ? titleHeight : 0.0) +
+                    (canCancel && showDetails
+                        ? detailHeight + (showName ? 4 : 0)
+                        : 0.0);
+                final available =
+                    room -
+                    (header > 0 ? header + gap : 0) -
+                    (showDetails ? gap + (canCancel ? 0 : detailHeight) : 0);
+                final neighbors = (available / (2 * pitch)).floor().clamp(0, 2);
+                final lines = (card: card, pitch: pitch, neighbors: neighbors);
+                final style = TextStyle(
+                  fontSize: font,
+                  fontWeight: FontWeight.w600,
+                  color: tokens.textPrimary,
+                  height: 1.25,
+                );
+                return Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-              SizedBox(
-                width: 48,
-                height: 48,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: accent.withValues(alpha: 0.12),
+                    if (header > 0) ...[
+                      SizedBox(
+                        height: header,
+                        child: _caption(
+                          tokens,
+                          highContrast,
+                          canCancel,
+                          showName,
+                        ),
                       ),
-                    ),
-                    RotationTransition(
-                      turns: _spin,
-                      child: Icon(
-                        LucideIcons.loaderCircle,
-                        size: 30,
-                        color: accent,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 14),
-              if (widget.displayName.isNotEmpty) ...[
-                Text(
-                  widget.displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFFF9FAFB),
-                  ),
-                ),
-                const SizedBox(height: 4),
-              ],
-              Text(
-                _headline(step),
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 13,
-                  color: Color(0xFFD1D5DB),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: accent.withValues(alpha: 0.16),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: accent.withValues(alpha: 0.35)),
-                    ),
-                    child: Text(
-                      _routeBadge(),
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w500,
-                        color: accent,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    elapsedText,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      color: Color(0xFF9CA3AF),
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (var i = 0; i < steps.length; i++) ...[
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 22,
-                            height: 22,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: i < step
-                                  ? const Color(0xFF10B981)
-                                  : i == step
-                                  ? accent
-                                  : const Color(0xFF262B36),
-                              border: Border.all(
-                                color: i <= step
-                                    ? const Color(0x44FFFFFF)
-                                    : const Color(0xFF374151),
+                      SizedBox(height: gap),
+                    ],
+                    SizedBox(
+                      width: width,
+                      height: card + 2 * neighbors * pitch,
+                      child: Semantics(
+                        container: true,
+                        liveRegion: true,
+                        label: '正在${widget.current.label}',
+                        excludeSemantics: true,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            _focusCard(
+                              tokens,
+                              dark,
+                              highContrast,
+                              Size(width, card),
+                            ),
+                            ClipRect(
+                              child: RepaintBoundary(
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  fit: StackFit.expand,
+                                  children: [
+                                    for (final step in _to.keys)
+                                      _line(step, style, highContrast, lines),
+                                  ],
+                                ),
                               ),
                             ),
-                            child: Center(
-                              child: i < step
-                                  ? const Icon(
-                                      LucideIcons.check,
-                                      size: 12,
-                                      color: Color(0xFFFFFFFF),
-                                    )
-                                  : Text(
-                                      '${i + 1}',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: i == step
-                                            ? const Color(0xFFFFFFFF)
-                                            : const Color(0xFF9CA3AF),
-                                      ),
-                                    ),
-                            ),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            steps[i].$1,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: i == step
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              color: i <= step
-                                  ? const Color(0xFFF3F4F6)
-                                  : const Color(0xFF6B7280),
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            steps[i].$2,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              fontSize: 9.5,
-                              color: Color(0xFF6B7280),
-                            ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                    if (i < steps.length - 1)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 10),
-                        child: Container(
-                          width: 14,
-                          height: 1.5,
-                          color: i < step
-                              ? const Color(0xFF10B981)
-                              : const Color(0xFF374151),
+                    if (showDetails || canCancel)
+                      SizedBox(
+                        height: showDetails
+                            ? gap
+                            : (room - 2 * neighbors * pitch).clamp(0, gap),
+                      ),
+                    if (showDetails && !canCancel)
+                      SizedBox(
+                        height: detailHeight,
+                        child: _details(tokens, highContrast),
+                      ),
+                    if (canCancel)
+                      SizedBox(
+                        height: action,
+                        child: ShadButton.outline(
+                          height: action,
+                          width: math.min(
+                            width,
+                            math.max(112.0, scaler.scale(14) * 4 + 40),
+                          ),
+                          foregroundColor: tokens.textPrimary,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          expands: true,
+                          onPressed: widget.onCancel,
+                          child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text('取消连接'),
+                          ),
                         ),
                       ),
                   ],
-                ],
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _caption(
+    FarlinkTokens tokens,
+    bool highContrast,
+    bool withDetails,
+    bool showName,
+  ) {
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        if (showName) ...[
+          Text(
+            widget.displayName,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 15,
+              height: 1.35,
+              fontWeight: FontWeight.w600,
+              color: tokens.textPrimary,
+            ),
+          ),
+          if (withDetails) const SizedBox(height: 4),
+        ],
+        if (withDetails) _details(tokens, highContrast),
+      ],
+    );
+  }
+
+  Widget _details(FarlinkTokens tokens, bool highContrast) {
+    final style = TextStyle(
+      fontSize: 12,
+      height: 1.35,
+      color: highContrast
+          ? tokens.textPrimary
+          : tokens.textPrimary.withValues(alpha: .74),
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return RepaintBoundary(
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              widget.detail,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: style,
+            ),
+          ),
+          Flexible(
+            child: ExcludeSemantics(
+              child: ValueListenableBuilder(
+                valueListenable: _elapsedTenths,
+                builder: (_, tenths, _) => Text(
+                  '  ·  ${(tenths / 10).toStringAsFixed(1)} s',
+                  key: const ValueKey('connection-elapsed'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
               ),
-              SizedBox(height: compact ? 10 : 16),
-              ShadButton.outline(
-                size: ShadButtonSize.sm,
-                onPressed: widget.onCancel,
-                child: const Text('取消连接'),
-              ),
-            ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _focusCard(
+    FarlinkTokens tokens,
+    bool dark,
+    bool highContrast,
+    Size size,
+  ) {
+    final ring = math.min(24.0, math.min(size.width * .13, size.height * .36));
+    return Container(
+      key: const ValueKey('connection-focus'),
+      height: size.height,
+      decoration: BoxDecoration(
+        color: dark ? tokens.softButtonBg : tokens.workspaceBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: highContrast
+              ? tokens.textSecondary
+              : dark
+              ? const Color(0xff393c44)
+              : const Color(0xfffdfdfd),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Color(dark ? 0x52000000 : 0x1a0e1a32),
+            offset: const Offset(0, 8),
+            blurRadius: 32,
+          ),
+        ],
+      ),
+      alignment: const Alignment(-.72, 0),
+      child: RepaintBoundary(
+        child: RotationTransition(
+          turns: _spin,
+          child: CustomPaint(
+            size: Size.square(ring),
+            painter: _ConnectionRing(tokens.textSecondary),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _line(
+    _ConnectionStep step,
+    TextStyle style,
+    bool highContrast,
+    ({double card, double pitch, int neighbors}) lines,
+  ) {
+    return AnimatedBuilder(
+      key: ValueKey(step),
+      animation: _scroll,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(step.label, maxLines: 1, style: style),
+      ),
+      builder: (context, child) {
+        final slot = _position(step);
+        final distance = slot.abs();
+        final focus = 1 - distance.clamp(0.0, 1.0);
+        final y =
+            slot * lines.pitch +
+            slot.clamp(-1.0, 1.0) * (lines.card - lines.pitch) / 2;
+        // Fade before a moving line meets the clip, including compact views
+        // with room for a single neighbor on either side.
+        final fade = lines.neighbors == 0 ? 1.5 : 2.8;
+        final edge = (1 - (distance - lines.neighbors) * fade).clamp(0.0, 1.0);
+        final alpha = highContrast
+            ? .84 + .16 * focus
+            : (.78 - .21 * distance + .22 * focus).clamp(0.0, 1.0);
+        return Transform.translate(
+          offset: Offset(0, y),
+          child: FractionallySizedBox(
+            widthFactor: .64,
+            alignment: const Alignment(.6, 0),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Opacity(
+                opacity: alpha * edge,
+                child: Transform.scale(
+                  scale: .84 + .16 * focus,
+                  alignment: Alignment.centerLeft,
+                  child: child,
                 ),
               ),
             ),
@@ -5856,4 +6245,30 @@ class _ConnectionProgressOverlayState extends State<_ConnectionProgressOverlay>
       },
     );
   }
+}
+
+class _ConnectionRing extends CustomPainter {
+  const _ConnectionRing(this.color);
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pen = Paint()
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = size.shortestSide * .115
+      ..style = PaintingStyle.stroke
+      ..color = color;
+    final circle = (Offset.zero & size).deflate(pen.strokeWidth / 2);
+    canvas.drawArc(circle, -1.25, 2.65, false, pen);
+    canvas.drawArc(
+      circle,
+      1.94,
+      2.2,
+      false,
+      pen..color = color.withValues(alpha: .65),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ConnectionRing oldDelegate) => color != oldDelegate.color;
 }

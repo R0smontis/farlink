@@ -36,6 +36,7 @@ class DeviceTrustIdentity {
       std::string_view local_id) const noexcept;
   std::string ProveTrust(std::string_view nonce, const std::string& device_id,
                         const std::string& name) const;
+  std::string SignControlDisconnect(std::string_view request, std::string_view local_id) const noexcept;
   // Compact JSON proof using this identity and the canonical account-bind transcript.
   std::string SignAccountBind(std::string_view username, std::string_view device_id,
                              int64_t timestamp) const;

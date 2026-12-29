@@ -47,6 +47,7 @@
 
 namespace {
 constexpr char kNativeChannel[] = "cn.farlink.app/native";
+constexpr char kHistoryChannel[] = "cn.farlink.app/connection-history";
 constexpr size_t kMaximumTextureBytes = 512u * 1024u * 1024u;
 
 using VideoCallbackSetter =
@@ -820,6 +821,7 @@ HCURSOR BitmapCursor(const flutter::EncodableMap& args,
 
 constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
 constexpr wchar_t kAboutWindowClassName[] = L"FARLINK_ABOUT_WINDOW";
+constexpr wchar_t kHistoryWindowClassName[] = L"FARLINK_HISTORY_WINDOW";
 constexpr wchar_t kFileTransferWindowClassName[] = L"FARLINK_FILE_TRANSFER_WINDOW";
 constexpr UINT kInterceptedKeyMessage = WM_APP + 102;
 }  // namespace
@@ -1274,9 +1276,11 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     FlutterDesktopEngineRef engine_ref = engine_for_id(engine_id);
     if (!engine_ref) return false;
 
-    const wchar_t* class_name = kind_ == WindowKind::kSession
-                                    ? kSessionWindowClassName
-                                    : kind_ == WindowKind::kAbout ? kAboutWindowClassName : kFileTransferWindowClassName;
+    const wchar_t* class_name =
+        kind_ == WindowKind::kSession ? kSessionWindowClassName :
+        kind_ == WindowKind::kAbout ? kAboutWindowClassName :
+        kind_ == WindowKind::kHistory ? kHistoryWindowClassName :
+        kFileTransferWindowClassName;
     if (!RegisterAuxiliaryClass(class_name)) return false;
 
     const HMONITOR monitor = origin
@@ -1329,6 +1333,10 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
     if (kind_ == WindowKind::kSession) {
       ApplyDarkFrameAndExtendTop(hwnd_);
+    } else if (kind_ == WindowKind::kHistory) {
+      // Keep the standard resizable frame, system caption buttons and Snap.
+      const BOOL dark = TRUE;
+      DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     } else if (kind_ == WindowKind::kFileTransfer) {
       // Flutter paints the transfer title and toolbar in the same row.
       // Keep the OS frame for snapping, resizing and the system menu.
@@ -1384,6 +1392,9 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     user_frame_restored_ = false;
     if (!hwnd_ && !controller_) return;
     programmatic_close_ = true;
+    // A lock or account change must remove the last frame before waiting for
+    // the engine to release the secondary view.
+    if (kind_ == WindowKind::kHistory && hwnd_) ShowWindow(hwnd_, SW_HIDE);
     DetachShellDrag();
     if (controller_) {
       auto* controller = controller_;
@@ -1563,6 +1574,10 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   }
 
  private:
+  bool UsesSystemCaption() const {
+    return kind_ == WindowKind::kAbout || kind_ == WindowKind::kHistory;
+  }
+
   static bool RegisterAuxiliaryClass(const wchar_t* class_name) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1602,7 +1617,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
                          LPARAM lparam) noexcept {
     switch (message) {
       case WM_NCCALCSIZE: {
-        if (kind_ == WindowKind::kAbout) break;
+        if (UsesSystemCaption()) break;
         if (wparam == TRUE) {
           auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
           if (fullscreen_) {
@@ -1631,7 +1646,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_NCACTIVATE: {
-        if (kind_ == WindowKind::kAbout) break;
+        if (UsesSystemCaption()) break;
         if (!IsIconic(hwnd)) {
           return 1;
         }
@@ -1639,7 +1654,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_NCHITTEST: {
-        if (kind_ == WindowKind::kAbout) break;
+        if (UsesSystemCaption()) break;
         const LRESULT def_hit = DefWindowProcW(hwnd, message, wparam, lparam);
         if (def_hit == HTCLIENT && !fullscreen_ && !IsZoomed(hwnd)) {
           RECT wr{};
@@ -1759,11 +1774,14 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
 
       case WM_CLOSE: {
         if (!programmatic_close_) {
-          if (kind_ == WindowKind::kAbout) {
+          if (UsesSystemCaption()) {
             const auto closed_id = view_id_;
             Close();
-            if (closed_id) channel_->InvokeMethod("onAboutWindowClosed",
-                std::make_unique<flutter::EncodableValue>(*closed_id));
+            if (closed_id) {
+              channel_->InvokeMethod(
+                  kind_ == WindowKind::kHistory ? "closed" : "onAboutWindowClosed",
+                  std::make_unique<flutter::EncodableValue>(*closed_id));
+            }
           } else if (kind_ == WindowKind::kFileTransfer) {
             Close();
             channel_->InvokeMethod("onFileTransferWindowCloseRequested", nullptr);
@@ -1784,6 +1802,12 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
           FlutterDesktopViewControllerDestroy(controller);
         }
         hwnd_ = nullptr;
+        if (kind_ == WindowKind::kHistory && !programmatic_close_ && view_id_) {
+          // Also handle destruction that bypasses WM_CLOSE.
+          const auto id = *view_id_;
+          view_id_.reset();
+          channel_->InvokeMethod("closed", std::make_unique<flutter::EncodableValue>(id));
+        }
         return 0;
       }
 
@@ -1885,9 +1909,17 @@ FarlinkNativePlugin::FarlinkNativePlugin(flutter::FlutterEngine* engine,
       [this](const auto& call, auto result) {
         HandleMethodCall(call, std::move(result));
       });
+  history_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      engine->messenger(), kHistoryChannel, &flutter::StandardMethodCodec::GetInstance());
+  history_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleHistoryCall(call, std::move(result));
+      });
 }
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
+  if (history_channel_) history_channel_->SetMethodCallHandler(nullptr);
+  history_window_.reset();
   CloseSessionWindow();
   about_window_.reset();
   file_transfer_window_.reset();
@@ -1915,16 +1947,63 @@ std::optional<int64_t> FarlinkNativePlugin::OpenAuxiliaryWindow(
     WindowKind kind, int64_t engine_id, const std::string& title,
     double width, double height, std::optional<POINT> origin) {
   auto& window = kind == WindowKind::kSession ? session_window_ :
-      kind == WindowKind::kAbout ? about_window_ : file_transfer_window_;
+      kind == WindowKind::kAbout ? about_window_ :
+      kind == WindowKind::kHistory ? history_window_ : file_transfer_window_;
   if (!window) {
     if (kind == WindowKind::kSession) pointer_->Reset();
-    window = std::make_unique<AuxiliaryWindow>(kind, channel_.get());
+    window = std::make_unique<AuxiliaryWindow>(
+        kind, kind == WindowKind::kHistory ? history_channel_.get() : channel_.get());
   }
   if (!window->Open(engine_id, MainRootWindow(), title, width, height, origin)) {
     window.reset();
     return std::nullopt;
   }
   return window->view_id();
+}
+
+void FarlinkNativePlugin::HandleHistoryCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  // The default messenger dispatches on the Win32 platform thread. Never
+  // enqueue a blind WM_CLOSE that could dismiss a subsequently reopened view.
+  if (!engine_->IsPlatformThread()) {
+    result->Error("wrong_thread", "History requires the platform thread");
+    return;
+  }
+  const auto* args = call.arguments();
+  const auto* map = args ? std::get_if<flutter::EncodableMap>(args) : nullptr;
+  if (call.method_name() == "open") {
+    int64_t engine_id = 0;
+    std::string title = u8"\u8fde\u63a5\u8bb0\u5f55";
+    double width = 920, height = 600;
+    if (!map || !ReadInt64(*map, "engineId", &engine_id)) {
+      result->Success();
+      return;
+    }
+    ReadString(*map, "title", &title);
+    ReadDouble(*map, "width", &width);
+    ReadDouble(*map, "height", &height);
+    if (!std::isfinite(width) || !std::isfinite(height)) {
+      result->Success();
+      return;
+    }
+    const auto id = OpenAuxiliaryWindow(WindowKind::kHistory, engine_id, title,
+                                        width, height, std::nullopt);
+    if (id) {
+      result->Success(flutter::EncodableValue(*id));
+    } else {
+      result->Success();
+    }
+  } else if (call.method_name() == "close") {
+    int64_t id = 0;
+    if (map && ReadInt64(*map, "viewId", &id) && history_window_ &&
+        history_window_->view_id() == id) {
+      history_window_->Close();
+    }
+    result->Success();
+  } else {
+    result->NotImplemented();
+  }
 }
 
 void FarlinkNativePlugin::CloseSessionWindow() {

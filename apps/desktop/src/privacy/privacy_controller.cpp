@@ -194,7 +194,12 @@ void PrivacyController::Run(Factory factory) {
       if (last_capability_check_ == 0 ||
           (!engaged_.load() && Now() - last_capability_check_ >= 2000)) {
         last_capability_check_ = Now();
+        // The backend is owned by this worker. In particular, macOS permission
+        // IPC must not block a foreground tick reading the privacy snapshot.
+        lock.unlock();
         const auto caps = backend_ ? backend_->Query() : PrivacyCapabilities{};
+        lock.lock();
+        if (quit_) break;
         const bool changed = status_.supported != caps.overlay ||
                              status_.input_block_supported != caps.block_input;
         status_.supported = caps.overlay;

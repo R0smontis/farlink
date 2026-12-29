@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:cupertino_ui/cupertino_ui.dart' show GlobalCupertinoLocalizations;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 import 'package:window_manager/window_manager.dart';
@@ -47,10 +48,10 @@ Future<void> main() async {
       await windowManager.focus();
     });
   }
-  if (Platform.isMacOS || Platform.isWindows) {
+  if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
     runWidget(const ProviderScope(child: FarlinkMultiViewRoot()));
   } else {
-    runApp(const ProviderScope(child: FarlinkApp()));
+    runApp(const ProviderScope(child: FarlinkMultiViewRoot()));
   }
 }
 
@@ -59,6 +60,7 @@ Widget _buildThemedShadApp(
   WidgetRef ref, {
   required Widget home,
   bool enableAppLock = true,
+  bool enableToasts = true,
 }) {
   final themeMode = ref.watch(
     farlinkControllerProvider.select((s) => s.themeMode),
@@ -98,6 +100,7 @@ Widget _buildThemedShadApp(
         scriptCode: 'Hans',
         countryCode: 'CN',
       ),
+      localizationsDelegates: const [GlobalCupertinoLocalizations.delegate],
       supportedLocales: const [
         Locale.fromSubtags(
           languageCode: 'zh',
@@ -113,7 +116,9 @@ Widget _buildThemedShadApp(
         final navigator = Platform.isAndroid
             ? AndroidConsentTheme(child: routes)
             : routes;
-        final content = home is StandaloneFileTransferHost || home is FarlinkAboutPage
+        final content = !enableToasts ||
+                home is StandaloneFileTransferHost ||
+                home is FarlinkAboutPage
             ? navigator
             : FarlinkToastLayer(
                 sessionWindow: home is _FarlinkSessionHost,
@@ -190,10 +195,12 @@ int? resolveMainViewId({
   required int? implicitViewId,
   required int? sessionViewId,
   int? fileTransferViewId,
+  int? historyViewId,
   required bool preferExplicitView,
   int? stickyMainViewId,
 }) {
-  bool isSecondary(int id) => id == sessionViewId || id == fileTransferViewId;
+  bool isSecondary(int id) =>
+      id == sessionViewId || id == fileTransferViewId || id == historyViewId;
   if (stickyMainViewId != null && !isSecondary(stickyMainViewId)) {
     for (final v in views) {
       if (v.viewId == stickyMainViewId) return v.viewId;
@@ -249,15 +256,19 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     with WidgetsBindingObserver {
   static const _mainMenu = MethodChannel('cn.farlink.app/main_menu');
   int? _mainViewId;
-  void _aboutChanged() { if (mounted) setState(() {}); }
+  void _auxiliaryViewChanged() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void initState() {
     super.initState();
+    ConnectionHistory.attach(ref);
+    if (Platform.isAndroid || Platform.isIOS) return;
     WidgetsBinding.instance.addObserver(this);
-    FarlinkNativeBridge.aboutView.addListener(_aboutChanged);
+    FarlinkNativeBridge.aboutView.addListener(_auxiliaryViewChanged);
+    ConnectionHistory.viewId.addListener(_auxiliaryViewChanged);
     if (Platform.isMacOS) {
-      ConnectionHistory.attach(ref);
       _mainMenu.setMethodCallHandler((call) async {
         if (call.method == 'openAbout') {
           if (mounted) {
@@ -279,9 +290,10 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
   void dispose() {
     if (Platform.isMacOS) {
       _mainMenu.setMethodCallHandler(null);
-      ConnectionHistory.dispose();
     }
-    FarlinkNativeBridge.aboutView.removeListener(_aboutChanged);
+    FarlinkNativeBridge.aboutView.removeListener(_auxiliaryViewChanged);
+    ConnectionHistory.viewId.removeListener(_auxiliaryViewChanged);
+    ConnectionHistory.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -293,6 +305,7 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
 
   @override
   Widget build(BuildContext context) {
+    if (Platform.isAndroid || Platform.isIOS) return const FarlinkApp();
     final (sessionViewId, fileTransferViewId) = ref.watch(
       farlinkControllerProvider.select(
         (s) => (s.sessionViewId, s.fileTransferViewId),
@@ -302,6 +315,8 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
     final views = dispatcher.views;
     final aboutId = FarlinkNativeBridge.aboutView.value;
     final aboutView = aboutId == null ? null : dispatcher.view(id: aboutId);
+    final historyId = ConnectionHistory.viewId.value;
+    final historyView = historyId == null ? null : dispatcher.view(id: historyId);
     final mainViewId = resolveMainViewId(
       views: views.where((v) => v.viewId != aboutId).map(
         (v) => (viewId: v.viewId, hasSize: v.physicalSize != Size.zero),
@@ -309,6 +324,7 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
       implicitViewId: dispatcher.implicitView?.viewId,
       sessionViewId: sessionViewId,
       fileTransferViewId: fileTransferViewId,
+      historyViewId: historyId,
       preferExplicitView: Platform.isMacOS,
       stickyMainViewId: _mainViewId,
     );
@@ -332,7 +348,21 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
           View(
             key: ValueKey('main-view-${mainView.viewId}'),
             view: mainView,
-            child: const FarlinkApp(popOutSessions: true),
+            child: FarlinkApp(popOutSessions: !Platform.isLinux),
+          ),
+        if (historyView != null)
+          View(
+            key: ValueKey('history-view-${historyView.viewId}'),
+            view: historyView,
+            child: Consumer(
+              builder: (context, ref, _) => _buildThemedShadApp(
+                context,
+                ref,
+                home: ConnectionHistory.window(historyView.viewId),
+                enableAppLock: false,
+                enableToasts: false,
+              ),
+            ),
           ),
         if (aboutView != null)
           View(

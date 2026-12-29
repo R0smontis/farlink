@@ -142,6 +142,7 @@ class _AndroidDeviceState extends ConsumerState<_AndroidDevice> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
               children: [
+                DeviceControlPanel(key: ValueKey(d.id), device: d, mobile: true),
                 ClipRRect(
                   borderRadius: AndroidStyle.radius,
                   child: ColoredBox(

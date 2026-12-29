@@ -24,6 +24,7 @@ struct ServerCapabilities {
   bool account_api = false;
   bool display_invite_v1 = false;
   int presence_version = 1;
+  bool control_activity_v1 = false;
 };
 
 // A device list may grant trust only while its authenticated revocation feed is current.
@@ -106,6 +107,26 @@ struct AccountSnapshot {
   int online_router_count = 0;
 };
 
+struct AccountControlPolicy {
+  bool allow_multi_control = true;
+  int64_t revision = -1;  // Older server, or not synchronized yet.
+
+  static AccountControlPolicy Parse(const nlohmann::json& j) {
+    if (!j.is_object()) return {};
+    const auto enabled = j.find("allow_multi_control"), version = j.find("revision");
+    if (enabled == j.end() || !enabled->is_boolean() ||
+        version == j.end() || !version->is_number_integer()) return {};
+    const auto number = version->get<int64_t>();
+    if (number < 0 || number > (int64_t{1} << 53)) return {};
+    return {enabled->get<bool>(), number};
+  }
+
+  nlohmann::json ToJson() const {
+    if (revision < 0) return nullptr;
+    return {{"allow_multi_control", allow_multi_control}, {"revision", revision}};
+  }
+};
+
 struct AccountSession {
   std::string username;
   std::string role;
@@ -120,6 +141,7 @@ struct AccountSession {
   std::vector<AccountDevice> devices;
   std::vector<AccountGroup> groups;
   AccountSnapshot router_state;  // Live presence, never restored from disk.
+  AccountControlPolicy control_policy;
 
   bool IsSignedIn() const {
     return !username.empty() && !access_token.empty();
@@ -398,6 +420,7 @@ inline ServerCapabilities ParseServerCapabilities(const nlohmann::json& login_re
       else if (cap == "account_sync_v1") caps.account_sync_v1 = true;
       else if (cap == "auto_mesh_v1") caps.auto_mesh_v1 = true;
       else if (cap == "display_invite_v1") caps.display_invite_v1 = true;
+      else if (cap == "control_activity_v1") caps.control_activity_v1 = true;
     }
   }
   return caps;
