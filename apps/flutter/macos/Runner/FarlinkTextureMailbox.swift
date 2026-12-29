@@ -27,6 +27,13 @@ private struct FarlinkPullStats {
   var wait = 0.0
   var longestGap = 0.0
 
+  mutating func record(gap: TimeInterval, wait: TimeInterval, skipped: Int) {
+    count += 1
+    self.wait += wait
+    self.skipped += skipped
+    longestGap = max(longestGap, gap)
+  }
+
   mutating func sample(at now: TimeInterval) -> [String: Any]? {
     guard let start, now - start >= 0.5 else { return nil }
     var result: [String: Any] = [
@@ -42,6 +49,10 @@ private struct FarlinkPullStats {
   }
 }
 
+// Optional performance diagnostics. Independent of the network panel's
+// sampling window. Never log session identifiers or picture contents.
+private let traceTexturePulls = ProcessInfo.processInfo.environment["FARLINK_TRACE_PULLS"] == "1"
+
 /// No timer or prefill. The consumer's next draw is the presentation clock.
 /// Save a second frame only across a short burst, never a standing FIFO.
 /// Call under the owner's texture lock.
@@ -55,10 +66,31 @@ struct FarlinkFramePacer<Frame> {
   private var unread = 0
   private var lastGap: TimeInterval = 0
   private var regular = 0
+  private var fastArrivals = 0
   private var redraw = false
   private var stats = FarlinkPullStats()
+  private var trace = FarlinkPullStats()
+  private var traceDraws = 0
+  private var tracePublishGap: TimeInterval = 0
+  private var retried = false
 
   var hasPending: Bool { unread != 0 || redraw }
+
+  // Leave a little room for two uneven 120 Hz decodes crossing vsync.
+  // Never keep an older picture through two refresh intervals.
+  private var pairWindow: TimeInterval { fastArrivals >= 4 ? 0.0155 : 0.011 }
+
+  // At high rates a decode just after the engine's scheduling deadline
+  // would miss the next vsync, then two frames compete for the following
+  // pull. Allow one additional wake after an uneven stream narrowly misses
+  // the deadline. This must stop even if two consumes have the same timestamp.
+  mutating func shouldAnticipate(at now: TimeInterval, fresh: Bool) -> Bool {
+    guard fastArrivals >= 4, now >= enqueuedAt else { return false }
+    if fresh { return now - enqueuedAt < 0.016 }
+    guard !retried, regular < 3, now - enqueuedAt < 0.012 else { return false }
+    retried = true
+    return true
+  }
 
   mutating func push(_ frame: Frame, layout next: FarlinkFrameLayout?, at now: TimeInterval) {
     if layout != next {
@@ -70,9 +102,17 @@ struct FarlinkFramePacer<Frame> {
     // Drain any remaining lead once arrivals are steady. This avoids
     // carrying a permanent extra frame across a change in vsync phase.
     let gap = now - enqueuedAt
-    regular = abs(lastGap - gap) < 0.0008 ? min(regular + 1, 3) : 0
+    retried = false
+    if traceTexturePulls, latest != nil { tracePublishGap = max(tracePublishGap, gap) }
+    if latest != nil && gap > 0 && gap < 0.013 {
+      fastArrivals = min(9, fastArrivals + 1)
+    } else {
+      fastArrivals = gap < 0.022 && gap > 0 ? max(0, fastArrivals - 3) : 0
+    }
+    regular = abs(lastGap - gap) < 0.0008 ? min(regular + 1, 6) : 0
     lastGap = gap
-    earlier = unread == 1 && regular < 3 && gap >= 0 && gap < 0.011 ? latest : nil
+    let uneven = regular < (fastArrivals >= 4 ? 6 : 3)
+    earlier = unread == 1 && uneven && gap >= 0 && gap < pairWindow ? latest : nil
     earlierAt = enqueuedAt
     enqueuedAt = now
     latest = frame
@@ -80,13 +120,13 @@ struct FarlinkFramePacer<Frame> {
   }
 
   mutating func pull(at now: TimeInterval) -> Frame? {
+    if traceTexturePulls { traceDraws += 1 }
     if redraw {
       redraw = false
       return latest
     }
     guard unread > 0 else { return nil }
-    if let lastPull { stats.longestGap = max(stats.longestGap, now - lastPull) }
-    stats.count += 1
+    let gap = lastPull.map { now - $0 } ?? 0
     defer {
       lastPull = now
       earlier = nil
@@ -94,15 +134,34 @@ struct FarlinkFramePacer<Frame> {
     // Drop straight to the live edge on a missed draw, an idle window or
     // a third arrival. The age limit applies to the older frame only.
     if let earlier, let lastPull, now - lastPull < 0.018,
-       now >= enqueuedAt, now - earlierAt <= 0.012 {
-      stats.wait += now - earlierAt
+       now >= enqueuedAt, now - earlierAt <= max(0.012, pairWindow) {
+      record(at: now, gap: gap, wait: now - earlierAt, skipped: 0)
       unread = 1
       return earlier
     }
-    stats.skipped += unread - 1
-    stats.wait += max(0, now - enqueuedAt)
+    record(at: now, gap: gap, wait: max(0, now - enqueuedAt), skipped: unread - 1)
     unread = 0
     return latest
+  }
+
+  private mutating func record(at now: TimeInterval, gap: TimeInterval, wait: TimeInterval, skipped: Int) {
+    stats.record(gap: gap, wait: wait, skipped: skipped)
+    guard traceTexturePulls else { return }
+    guard let start = trace.start else { trace.start = now; return }
+    trace.record(gap: gap, wait: wait, skipped: skipped)
+    guard now - start >= 1 else { return }
+    let window = trace
+    let draws = traceDraws
+    let maxPublishGap = tracePublishGap
+    traceDraws = 0
+    tracePublishGap = 0
+    trace = FarlinkPullStats(start: now)
+    DispatchQueue.global(qos: .utility).async {
+      NSLog("Farlink pulls fps=%.2f skipped=%d waitMs=%.2f maxGapMs=%.2f draws=%.2f maxInputGapMs=%.2f",
+            Double(window.count) / (now - start), window.skipped,
+            1000 * window.wait / Double(window.count), 1000 * window.longestGap,
+            Double(draws) / (now - start), 1000 * maxPublishGap)
+    }
   }
 
   mutating func redrawIfIdle() {
@@ -176,10 +235,12 @@ final class FarlinkTextureMailbox<Frame> {
     -> (image: Frame?, wake: Bool) {
     lock.lock()
     defer { lock.unlock() }
-    let image = frames.pull(at: now) ?? frames.latest
-    let wake = frames.hasPending && !wakeQueued
+    let fresh = frames.pull(at: now)
+    let ahead = frames.shouldAnticipate(at: now, fresh: fresh != nil)
+    let wake = !wakeQueued && (frames.hasPending || ahead)
     if wake { wakeQueued = true }
-    return (image, wake)
+    // Even on an irregular stream, an empty pull can only retry once.
+    return (fresh ?? frames.latest, wake)
   }
 
   func clearPending() {

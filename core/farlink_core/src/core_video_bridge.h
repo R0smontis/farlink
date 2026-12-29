@@ -20,6 +20,7 @@
 #include "platform/common/gui/native_video_frame_ref.h"
 #endif
 #ifdef __APPLE__
+#include "macos_sdr_444.h"
 #include "platform/macos/video_true_color.h"
 #include "platform/macos/video_pixel_format.h"
 #include <sdr_color.h>
@@ -34,7 +35,7 @@ namespace {  // Internal to the core implementation, not exported.
 // plugin. The public callback lends its pixels only for the call; a close
 // preview can independently pin an immutable snapshot without holding a lock
 // across a frame-sized copy or the callback.
-class CoreVideoBridge final : public VideoRenderer {
+class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_from_this<CoreVideoBridge> {
   enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10,
                       dxgi_444_8, dxgi_444_10, hdr_10, hdr_444, unsupported_hdr };
  public:
@@ -174,12 +175,44 @@ class CoreVideoBridge final : public VideoRenderer {
       const auto format = CVPixelBufferGetPixelFormatType(pixel_buffer);
       if (const int bit_depth = MacTrueColorBitDepth(format)) {
         std::lock_guard lock(gpu_delivery_mutex_);
-        const auto output = true_color_texture_.Convert(pixel_buffer);
+        if (CVPixelBufferGetWidth(pixel_buffer) != frame.width ||
+            CVPixelBufferGetHeight(pixel_buffer) != frame.height) return SubmitResult::failed;
+        NativeBuffer output(true_color_texture_.Allocate(width, height), CVPixelBufferRelease);
         if (!output) return SubmitResult::dropped;
         const auto format = bit_depth == 10 ? Format::true_color_10 : Format::true_color_8;
-        const bool submitted = Dispatch(remote_id, width, height, nullptr, 0, output, format, generation);
+        // Don't hold the decoder's output reservation while waiting for color
+        // conversion. At most two commands can own extra surfaces per session.
+        // Keep the ordered transfer path for overload, startup and other formats.
+        const auto weak = weak_from_this();
+        uint64_t reserved = 0;
+        if (bit_depth == 8 && !weak.expired() && !metal_failed_.load() &&
+            metal_pending_.load() < 2) {
+          ++metal_pending_;
+          reserved = ++sequence_;
+          const bool queued = SubmitSdr444Metal(pixel_buffer, output.get(),
+              [weak, id = std::string(remote_id), width, height, buffer = output.get(),
+               generation, reserved, timing, pixel_buffer](bool ok) {
+                if (auto self = weak.lock()) {
+                  --self->metal_pending_;
+                  if (!ok) {
+                    self->metal_failed_.store(true);
+                    // The source remains pinned to this completion. Recover
+                    // even if this was the last frame of a static desktop.
+                    MacTrueColorTexture fallback;
+                    if (!fallback.Transfer(pixel_buffer, buffer)) return;
+                  }
+                  if (self->Dispatch(id, width, height, nullptr, 0, buffer,
+                                     Format::true_color_8, generation, reserved))
+                    timing.MarkSubmitted();
+                }
+              });
+          if (queued) return SubmitResult::submitted;
+          --metal_pending_;
+        }
+        if (!true_color_texture_.Transfer(pixel_buffer, output.get())) return SubmitResult::dropped;
+        const bool submitted = Dispatch(remote_id, width, height, nullptr, 0, output.get(),
+                                        format, generation, reserved);
         if (submitted) timing.MarkSubmitted();
-        CFRelease(output);
         return submitted ? SubmitResult::submitted : SubmitResult::dropped;
       }
       if (!IsMacNv12(format)) return SubmitResult::dropped;
@@ -623,10 +656,15 @@ class CoreVideoBridge final : public VideoRenderer {
  private:
   bool Dispatch(std::string_view remote_id, int width, int height,
                 const uint8_t* data, size_t size, void* native_buffer, Format format,
-                uint64_t generation) {
-    std::shared_lock delivery_lock(delivery_mutex_);
+                uint64_t generation, uint64_t asynchronous_sequence = 0) {
+    // An old GPU completion must not overtake a newer synchronous frame
+    // (including an HDR/SDR switch) or revive a retired Flutter texture.
+    std::shared_lock shared(delivery_mutex_, std::defer_lock);
+    std::unique_lock exclusive(delivery_mutex_, std::defer_lock);
+    if (asynchronous_sequence) exclusive.lock();
+    else shared.lock();
     if (!delivering_) return false;
-    const uint64_t seq = ++sequence_;
+    const uint64_t seq = asynchronous_sequence ? asynchronous_sequence : ++sequence_;
     FarlinkVideoFrameCallback fn;
     void* ud;
     {
@@ -640,6 +678,8 @@ class CoreVideoBridge final : public VideoRenderer {
       std::lock_guard lock(frame_mutex_);
       if (generation_ != generation) return false;
 #ifdef __APPLE__
+      if (asynchronous_sequence && seq <= published_sequence_) return false;
+      published_sequence_ = std::max(published_sequence_, seq);
       if (native_buffer) {
         latest_native_.reset(CVPixelBufferRetain(static_cast<CVPixelBufferRef>(native_buffer)));
         latest_.reset();
@@ -679,6 +719,9 @@ class CoreVideoBridge final : public VideoRenderer {
 #ifdef __APPLE__
   NativeBuffer latest_native_{nullptr, CVPixelBufferRelease};
   MacTrueColorTexture true_color_texture_;
+  uint64_t published_sequence_ = 0;  // guarded by frame_mutex_
+  std::atomic<int> metal_pending_{0};
+  std::atomic<bool> metal_failed_{false};
 #endif
 };
 

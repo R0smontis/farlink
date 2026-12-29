@@ -1245,15 +1245,16 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             ),
           ],
           divider(),
-          for (final fps
-              in mobile ? const [30, 60] : const [144, 120, 90, 60, 30])
+          for (final fps in session.platform == 'android'
+              ? const [120, 90, 60, 30].where((v) => v <= session.maxFps)
+              : mobile ? const [30, 60] : const [144, 120, 90, 60, 30])
             row(
               '$fps 帧',
               () => ctrl.setSessionQuality(targetFps: fps),
               checked: session.targetFps == fps,
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
-          if (!mobile)
+          if (!mobile && session.platform != 'android')
             subGroupRow(
               '自定义帧率',
               _SubGroup.customFps,

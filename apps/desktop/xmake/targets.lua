@@ -1864,6 +1864,8 @@ function setup_targets()
             {defines = version_define})
         if is_os("macosx") then
             add_files("apps/desktop/src/platform/macos/gui/runtime/*.mm")
+            add_files("core/farlink_core/src/macos_sdr_444.mm", {mxxflags = "-fobjc-arc"})
+            add_frameworks("Metal")
             add_files("apps/desktop/src/platform/macos/gui/shell_file_drag.mm",
                 {mxxflags = "-fobjc-arc"})
             add_files("apps/desktop/src/platform/macos/host_annotation_overlay_mac.mm",

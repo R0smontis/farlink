@@ -165,6 +165,7 @@ class _ConsentAlert extends StatefulWidget {
 
 class _ConsentAlertState extends State<_ConsentAlert> {
   bool _control = false;
+  bool _audio = false;
 
   @override
   Widget build(BuildContext context) {
@@ -187,7 +188,12 @@ class _ConsentAlertState extends State<_ConsentAlert> {
     Widget action(String label, String decision) => prism.TextButton(
       onPressed: () {
         if (ModalRoute.isCurrentOf(context) == true) {
-          Navigator.of(context).pop(decision);
+          final sendAudio =
+              _audio &&
+              !resume &&
+              args['canAudio'] == true &&
+              (decision == 'view' || decision == 'control');
+          Navigator.of(context).pop(sendAudio ? '${decision}_audio' : decision);
         }
       },
       child: Text(label),
@@ -212,6 +218,25 @@ class _ConsentAlertState extends State<_ConsentAlert> {
             TextSpan(text: '连接方  \u2068$peer\u2069\n$details'),
             style: const TextStyle(overflow: TextOverflow.visible),
           ),
+          if (!resume && args['canAudio'] == true)
+            Row(
+              children: [
+                prism.Checkbox(
+                  key: const ValueKey('host-audio-consent'),
+                  value: _audio,
+                  onChanged: (value) => setState(() => _audio = value == true),
+                ),
+                Expanded(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _audio = !_audio),
+                    child: const Text('共享设备声音（仅游戏和媒体，不含麦克风）'),
+                  ),
+                ),
+              ],
+            ),
+          if (_audio)
+            Text(enhanced ? '需额外授权录音和系统屏幕共享。部分应用禁止采集声音。' : '需授权录音。部分应用禁止采集声音。'),
           if (canControl && !resume)
             Row(
               children: [
@@ -225,8 +250,8 @@ class _ConsentAlertState extends State<_ConsentAlert> {
                     onTap: () => setState(() => _control = !_control),
                     child: Text(
                       enhanced
-                          ? '允许对方操作本机（含 Shizuku 按键，仅本次）'
-                          : '允许对方操作本机（仅本次，连接后返回桌面）',
+                          ? '允许对方操作本机（含键盘和 Shizuku 按键，仅本次）'
+                          : '允许对方操作本机（含键盘，仅本次，连接后返回桌面）',
                     ),
                   ),
                 ),

@@ -43,6 +43,7 @@ enum FarlinkTextureMailboxCheck {
   static func main() {
     checkBurstAndSingleFrame()
     checkPacing()
+    checkHighRateWakes()
     checkDrawDeadlines()
     checkPullStats()
     checkFrameLifetime()
@@ -50,6 +51,42 @@ enum FarlinkTextureMailboxCheck {
     checkRaces()
     checkTrackingMode()
     print("PASS: macOS texture pacing, teardown and nested menu tracking")
+  }
+
+  private static func checkHighRateWakes() {
+    let box = FarlinkTextureMailbox<Int>()
+    box.activate(2)
+    for i in 0..<7 {
+      let at = Double(i) / 120.0
+      if box.publish(i, at: at) { precondition(box.takeQueuedWake() == 2) }
+      let draw = box.consume(at: at + 0.002)
+      precondition(draw.image == i)
+      if i >= 4 {
+        precondition(draw.wake && box.takeQueuedWake() == 2)
+      }
+    }
+    // A pre-armed tick in a newly idle scene is the last one. It cannot
+    // inflate the fresh-frame counter or spin on a static desktop.
+    let idle = box.consume(at: 0.061)
+    precondition(!idle.wake && idle.image == 6 && box.takeQueuedWake() == nil)
+    let stats = box.sample(at: 1)!
+    precondition(stats["fps"] as? Int == 7 && stats["skipped"] as? Int == 0)
+    let burst = FarlinkTextureMailbox<Int>()
+    burst.activate(3)
+    for (n, at) in [0.0, 0.008, 0.018, 0.025, 0.034, 0.041, 0.05].enumerated() {
+      if burst.publish(n, at: at) { _ = burst.takeQueuedWake() }
+      if burst.consume(at: at + 0.001).wake { _ = burst.takeQueuedWake() }
+    }
+    let retry = burst.consume(at: 0.059)
+    precondition(retry.wake && retry.image == 6 && burst.takeQueuedWake() == 3)
+    precondition(!burst.consume(at: 0.059).wake)
+    precondition(!burst.consume(at: 0.070).wake)
+    precondition(burst.sample(at: 1)?["fps"] as? Int == 7)
+    for i in 1...10 {
+      let at = 2 + Double(i) / 60.0
+      precondition(box.publish(i, at: at) && box.takeQueuedWake() == 2)
+      precondition(!box.consume(at: at + 0.002).wake)
+    }
   }
 
   private static func checkPacing() {

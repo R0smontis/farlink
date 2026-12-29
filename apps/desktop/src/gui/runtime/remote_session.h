@@ -41,6 +41,7 @@
 #include "runtime/net_traffic_stats_cache.h"
 #include "runtime/display_fps.h"
 #include "runtime/received_video_stats.h"
+#include "runtime/live_video_settings.h"
 #include "runtime/connection_auth_state.h"
 
 namespace crossdesk {
@@ -124,6 +125,8 @@ struct RemoteSession {
   std::atomic<bool> preview_bandwidth_supported_{false};
   std::atomic<bool> high_bitrate_supported_{false};
   std::atomic<bool> high_fps_supported_{false};
+  // Zero outside an eligible Android editor. Never stores remote text.
+  std::atomic<int> android_editor_{0};
   // Advertised by peers implementing the chunked PNG clipboard protocol.
   // Image frames must never be sent to a session where this is false.
   std::atomic<bool> clipboard_image_supported_{false};
@@ -379,9 +382,7 @@ struct RemoteSession {
   std::atomic<double> display_refresh_hz_{0.0};
   bool video_settings_supported_ = false;
   VideoSettings applied_video_settings_{2, 60, 1, 0, false};
-  bool video_settings_pending_ = false;
-  bool video_settings_failed_ = false;
-  uint64_t video_settings_request_tick_ = 0;
+  LiveVideoSettings live_video_settings_;
   // In-session video bitrate cap (bps; 0 = Auto, no cap). UI-thread written;
   // folded into the subscription's max_bitrate_bps by the preview sync, which
   // is the negotiated runtime wire path. Not under video_settings_mutex_: it

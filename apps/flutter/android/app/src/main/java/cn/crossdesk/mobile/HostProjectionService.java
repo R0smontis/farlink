@@ -1,6 +1,5 @@
 package cn.crossdesk.mobile;
 
-import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -30,6 +29,8 @@ public final class HostProjectionService extends Service {
         int onEncoded(long ticket, ByteBuffer data, HostCapturePlan plan, boolean enhanced,
                 long pts, int kind, long generation);
         void onConfigured(long ticket, long requestId, int fps);
+        void onAudio(byte[] pcm);
+        void onAudioFailed();
 
         /** Main thread, after the last frame has returned and capture has been released. */
         void onStopped(long ticket, String reason);
@@ -48,15 +49,17 @@ public final class HostProjectionService extends Service {
         final String id = UUID.randomUUID().toString();
         final AtomicReference<String> reason = new AtomicReference<>();
         final Runnable timeout = () -> stop("service_timeout");
-        final boolean enhanced;
+        final boolean enhanced, hevc, audio;
         Intent grant;
         HostProjectionService owner; // Main thread only.
 
-        Request(long ticket, Listener listener, Intent grant) {
+        Request(long ticket, Listener listener, Intent grant, boolean enhanced, boolean hevc, boolean audio) {
             this.ticket = ticket;
             this.listener = listener;
             this.grant = grant;
-            enhanced = grant == null;
+            this.enhanced = enhanced;
+            this.hevc = hevc;
+            this.audio = audio;
         }
 
         void stop(String why) {
@@ -76,20 +79,18 @@ public final class HostProjectionService extends Service {
     }
 
     // API 34+: the Activity must request createConfigForDefaultDisplay() each time.
-    static void start(Context context, int resultCode, Intent data, long ticket, Listener listener) {
-        if (resultCode != Activity.RESULT_OK || data == null) {
+    static void start(Context context, Intent data, long ticket, Listener listener,
+                      boolean enhanced, boolean hevc, boolean audio) {
+        if ((!enhanced || audio) && data == null) {
             MAIN.post(() -> listener.onStopped(ticket, "permission_denied"));
             return;
         }
-        launch(context, new Request(ticket, listener, new Intent(data)));
-    }
-
-    static void startEnhanced(Context context, long ticket, Listener listener) {
-        if (!HostEnhancement.authorized()) {
+        if (enhanced && !HostEnhancement.authorized()) {
             MAIN.post(() -> listener.onStopped(ticket, "enhancement_unavailable"));
             return;
         }
-        launch(context, new Request(ticket, listener, null));
+        launch(context, new Request(ticket, listener, data == null ? null : new Intent(data),
+                enhanced, hevc, audio));
     }
 
     private static void launch(Context context, Request next) {
@@ -110,6 +111,13 @@ public final class HostProjectionService extends Service {
             Log.w(TAG, "Cannot launch projection service", failure);
             next.stop("service_start_failed");
         }
+    }
+
+    static void noteInput(long ticket) {
+        Request current = ACTIVE.get();
+        if (current != null && current.ticket == ticket && current.reason.get() == null
+                && current.owner != null && current.owner.capture != null)
+            current.owner.capture.noteInput();
     }
 
     static void settings(long ticket, int quality, int fps, long requestId) {
@@ -179,11 +187,11 @@ public final class HostProjectionService extends Service {
             thread = new HandlerThread("Farlink projection");
             thread.start();
             worker = new Handler(thread.getLooper());
-            capture = new HostProjectionCapture(this, worker, current.ticket, current.listener,
+            capture = new HostProjectionCapture(this, worker, current.ticket, current.hevc, current.listener,
                     () -> current.reason.get() != null, current::stop);
             Intent grant = current.grant;
             current.grant = null;
-            worker.post(() -> capture.open(grant));
+            worker.post(() -> capture.open(grant, current.enhanced, current.audio));
         } catch (RuntimeException failure) {
             Log.w(TAG, "Cannot start foreground projection", failure);
             current.stop("foreground_failed");
@@ -218,7 +226,9 @@ public final class HostProjectionService extends Service {
                 new Intent(stopAction).setPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
-                .setContentTitle(zh ? "Farlink 正在共享整个屏幕" : "Farlink is sharing your entire screen")
+                .setContentTitle(request.audio
+                        ? (zh ? "Farlink 正在共享屏幕和设备声音" : "Farlink is sharing your screen and device audio")
+                        : (zh ? "Farlink 正在共享整个屏幕" : "Farlink is sharing your entire screen"))
                 .setContentText(zh ? "对方可以看到屏幕内容，点按停止共享" : "Your screen is visible. Tap to stop sharing.")
                 .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
                 .setContentIntent(stop).setDeleteIntent(stop)
@@ -230,6 +240,7 @@ public final class HostProjectionService extends Service {
             int type = request.enhanced && Build.VERSION.SDK_INT >= 34
                     ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     : ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+            if (request.audio) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
             startForeground(NOTIFICATION, builder.build(), type);
         } else {
             startForeground(NOTIFICATION, builder.build());

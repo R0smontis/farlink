@@ -903,19 +903,24 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nRejectHost)(
 #define HOST_METHOD(name) Java_cn_crossdesk_mobile_HostTransport_##name
 using AndroidHost = crossdesk::android_host::Host;
 extern "C" JNIEXPORT jlong JNICALL HOST_METHOD(nStart)(
-    JNIEnv* env, jclass, jlong handle, jstring directory, jstring name, jstring version) {
+    JNIEnv* env, jclass, jlong handle, jstring directory, jstring name, jstring version, jboolean hevc, jboolean text) {
   try {
     auto host = std::make_unique<AndroidHost>(String(env, directory), String(env, name),
-                                              String(env, version));
-    if (auto* s = From(handle)) std::atomic_store(&s->incoming, host->gate);
+                                              String(env, version), hevc, text);
+    if (auto* s = From(handle)) {
+      if (MiniRtcUpdateConnectionSettingsWithCodec(s->identity, true,
+              hevc ? MiniRtcVideoCodec::H265 : MiniRtcVideoCodec::H264,
+              MiniRtcTurnAutoUdpTcp) != 0) return 0;
+      std::atomic_store(&s->incoming, host->gate);
+    }
     return reinterpret_cast<jlong>(host.release());
   } catch (...) { return 0; }
 }
 extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nTick)(
-    JNIEnv* env, jclass, jlong host, jlong handle, jboolean control, jboolean video_only) {
+    JNIEnv* env, jclass, jlong host, jlong handle, jboolean control, jboolean video_only, jint editor) {
   try {
     auto* s = From(handle);
-    auto update = reinterpret_cast<AndroidHost*>(host)->Tick(s ? s->identity : nullptr, control, video_only);
+    auto update = reinterpret_cast<AndroidHost*>(host)->Tick(s ? s->identity : nullptr, control, video_only, editor);
     if (update.is_null()) return nullptr;
     return env->NewStringUTF(update.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace).c_str());
   } catch (...) { return env->NewStringUTF("{\"end\":\"failed\"}"); }
@@ -927,6 +932,20 @@ extern "C" JNIEXPORT void JNICALL HOST_METHOD(nConfigured)(
     JNIEnv*, jclass, jlong host, jlong request_id, jint fps) {
   if (host && request_id >= 0 && request_id <= UINT32_MAX)
     reinterpret_cast<AndroidHost*>(host)->Configured(static_cast<uint32_t>(request_id), fps);
+}
+extern "C" JNIEXPORT void JNICALL HOST_METHOD(nAudio)(
+    JNIEnv* env, jclass, jlong host, jlong handle, jbyteArray data) {
+  if (!host || !data) return;
+  const jsize size = env->GetArrayLength(data);
+  if (size != 960 && size != 1920) return;
+  std::array<jbyte, 1920> pcm;
+  env->GetByteArrayRegion(data, 0, size, pcm.data());
+  if (env->ExceptionCheck()) return;
+  try {
+    auto* s = From(handle);
+    reinterpret_cast<AndroidHost*>(host)->Audio(s ? s->identity : nullptr,
+        reinterpret_cast<const char*>(pcm.data()), size);
+  } catch (...) { /* Missing audio must not end a video session. */ }
 }
 extern "C" JNIEXPORT jint JNICALL HOST_METHOD(nEncoded)(
     JNIEnv* env, jclass, jlong host, jobject buffer, jint w, jint h, jint fps,

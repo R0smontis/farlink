@@ -82,6 +82,33 @@ void main() {
     },
   );
 
+  testWidgets(
+    'playback capture is opt-in per connection and independent of control',
+    (tester) async {
+      await _mount(tester);
+      for (final watch in [true, false]) {
+        final reply = _call(tester, 'show', {
+          'watch': watch,
+          'canAudio': true,
+          'enhanced': true,
+        });
+        await tester.pumpAndSettle();
+        final audio = find.byKey(const ValueKey('host-audio-consent'));
+        expect(tester.widget<prism.Checkbox>(audio).value, isFalse);
+        await tester.tap(audio);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('需额外授权'), findsOneWidget);
+        if (!watch) {
+          await tester.tap(find.byType(prism.Checkbox).last);
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text(watch ? '仅观看' : '允许控制'));
+        await tester.pumpAndSettle();
+        expect(await reply, watch ? 'view_audio' : 'control_audio');
+      }
+    },
+  );
+
   testWidgets('only an explicit checkbox selection can return control', (
     tester,
   ) async {

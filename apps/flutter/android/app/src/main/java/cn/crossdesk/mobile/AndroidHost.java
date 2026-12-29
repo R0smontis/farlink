@@ -42,6 +42,8 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     private boolean connected, foreground = true, control, disposed;
     private boolean returnHome, enhanced, watchRequested;
     private boolean interrupted, suspending;
+    private boolean hevc, shareAudio, audioPermissionPending, mirrorAuthorized;
+    private boolean hevcFailed;
     private final Runnable inputChanged = this::inputChanged;
     private final String inputLabel;
     private long ticket;
@@ -189,7 +191,8 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     }
 
     private Map<String, Object> status() {
-        return mapOf("enhanced", enhanced && active(), "canEnhance", Build.VERSION.SDK_INT >= 34,
+        return mapOf("hevc", hevc, "hevcFailed", hevcFailed, "audio", shareAudio,
+                "enhanced", enhanced && active(), "canEnhance", Build.VERSION.SDK_INT >= 34,
                 "shizukuReady", HostEnhancement.available(), "enabled", active(), "phase", phase,
                 "inputAvailable", HostInputService.available(), "inputLabel", inputLabel,
                 "watchRequested", watchRequested, "canResume", canResume(),
@@ -219,7 +222,9 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 error = "";
                 phase = "waiting";
                 long current = ticket = NEXT.incrementAndGet();
-                live = new HostTransport(context, Build.MODEL, signal,
+                boolean preferHevc = !Boolean.FALSE.equals(call.argument("hevc"));
+                hevcFailed = false;
+                live = new HostTransport(context, Build.MODEL, signal, preferHevc,
                         event -> { if (ticket == current) update(event); },
                         () -> { if (ticket == current) stop("被控连接不可用，请检查网络后重试"); });
                 main.postDelayed(timeout, 10 * 60_000);
@@ -265,6 +270,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         if (event.has("peer")) {
             if (!phase.equals("waiting") || !local()) { stop(""); return; }
             peer = event.optString("peer");
+            hevc = event.optBoolean("hevc");
             phase = "prompt";
             main.removeCallbacks(timeout);
             main.postDelayed(timeout, 60_000);
@@ -274,7 +280,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
             main.removeCallbacks(timeout);
             if (!event.optBoolean("control")) suspending = false;
             control = control && !watchRequested && event.optBoolean("control");
-            if (control && !HostInputService.begin(ticket, foreground)) {
+            if (control && !HostInputService.begin(ticket, foreground, live)) {
                 control = false;
                 interrupted = suspending = true;
                 error = "远程输入未就绪，本次仅共享画面";
@@ -298,9 +304,15 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
             inputChanged();
             return;
         }
+        HostProjectionService.noteInput(ticket);
         for (int i = 0; i < inputs.length(); i++) {
             JSONArray e = inputs.optJSONArray(i);
-            if (e == null || e.length() != 4) continue;
+            if (e == null) continue;
+            if (e.length() == 3 && e.optInt(0) == -3) {
+                HostInputService.text(ticket, e.optString(1, ""), e.optInt(2, -1));
+                continue;
+            }
+            if (e.length() != 4) continue;
             int flag = e.optInt(0), value = e.optInt(3);
             if (flag < 0) HostInputService.key(ticket, value, flag == -1);
             else HostInputService.mouse(ticket, flag, (float)e.optDouble(1),
@@ -313,6 +325,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         boolean canControl = !watch && HostInputService.available();
         prompt.show(binding.getActivity(), mapOf(
                 "peer", peer, "enhanced", enhanced, "watch", watch,
+                "canAudio", Build.VERSION.SDK_INT >= 29,
                 "canControl", canControl, "inputLabel", inputLabel), choice -> {
             if (ticket != current || !phase.equals("prompt")) return;
             if (!local()) { stop(""); return; }
@@ -320,13 +333,15 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 openInputSettings();
                 return;
             }
-            if ("control".equals(choice) && canControl && !watchRequested) {
+            shareAudio = Build.VERSION.SDK_INT >= 29 &&
+                    ("control_audio".equals(choice) || "view_audio".equals(choice));
+            if (("control".equals(choice) || "control_audio".equals(choice)) && canControl && !watchRequested) {
                 if (!HostInputService.available()) {
                     stop("远程输入服务已中断，请检查辅助功能后重新连接");
                     return;
                 }
                 control = true;
-            } else if ("view".equals(choice)) {
+            } else if ("view".equals(choice) || "view_audio".equals(choice)) {
                 control = false;
             } else {
                 stop("");
@@ -349,7 +364,14 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, request);
                 return;
             }
-            if (enhanced) {
+            if (shareAudio && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                audioPermissionPending = true;
+                permissionRequest = request;
+                activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, request);
+                return;
+            }
+            if (enhanced && !mirrorAuthorized) {
                 long current = ticket;
                 HostEnhancement.request(request, granted -> main.post(() -> {
                     if (current != ticket || !phase.equals("authorizing")) return;
@@ -357,8 +379,13 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                         stop("未获 Shizuku 授权，可使用普通模式");
                         return;
                     }
-                    startCapture(null);
+                    mirrorAuthorized = true;
+                    authorize();
                 }));
+                return;
+            }
+            if (enhanced && !shareAudio) {
+                startCapture(null);
                 return;
             }
             MediaProjectionManager manager = activity.getSystemService(MediaProjectionManager.class);
@@ -373,7 +400,15 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     @Override public boolean onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         if (request == 0 || request != permissionRequest) return false;
         permissionRequest = 0;
-        if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED && unlocked()) authorize();
+        boolean granted = results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (audioPermissionPending) {
+            audioPermissionPending = false;
+            if (!granted) {
+                shareAudio = false;
+                error = "未授权录音权限，本次仅共享画面";
+            }
+            if (unlocked()) authorize(); else stop("");
+        } else if (granted && unlocked()) authorize();
         else stop("需要通知权限以显示停止共享按钮");
         return true;
     }
@@ -397,6 +432,15 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                     boolean enhanced, long pts, int kind, long generation) {
                 return owner.encoded(bytes, plan, enhanced, pts, kind, generation);
             }
+            @Override public void onAudio(byte[] frame) { owner.audio(frame); }
+            @Override public void onAudioFailed() {
+                main.post(() -> {
+                    if (live != owner || !shareAudio) return;
+                    shareAudio = false;
+                    error = "无法采集设备播放声音，画面共享仍在继续";
+                    changed();
+                });
+            }
             @Override public void onConfigured(long target, long requestId, int fps) {
                 owner.configured(requestId, fps);
             }
@@ -408,14 +452,17 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
                 switch (reason) {
                     case "notification_stop", "stopped", "screen_locked", "projection_stopped" ->
                             stop("", true);
+                    case "hevc_failed" -> {
+                        hevcFailed = true;
+                        stop("H.265 硬编不可用，已关闭优先 H.265，请重新开启被控");
+                    }
                     case "enhancement_unavailable" -> stop("Shizuku 增强模式不可用，请重新授权或改用普通模式");
                     case "notifications_disabled" -> stop("请允许 Farlink 显示共享屏幕通知");
                     default -> stop("屏幕共享已停止，请确认共享整个屏幕后重试");
                 }
             }
         };
-        if (enhanced) HostProjectionService.startEnhanced(context, ticket, listener);
-        else HostProjectionService.start(context, Activity.RESULT_OK, data, ticket, listener);
+        HostProjectionService.start(context, data, ticket, listener, enhanced, hevc, shareAudio);
     }
 
     void stop(String reason) {
@@ -432,6 +479,7 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         watchRequested = false;
         interrupted = suspending = false;
         captureRequest = permissionRequest = 0;
+        hevc = shareAudio = audioPermissionPending = mirrorAuthorized = false;
         phase = "off";
         peer = lan = "";
         error = reason;

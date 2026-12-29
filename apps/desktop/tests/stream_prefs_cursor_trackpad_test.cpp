@@ -19,6 +19,7 @@
 #include <remote_action.h>
 
 #include "config_center/config_center.h"
+#include "runtime/live_video_settings.h"
 #include "features/input/scroll_accumulator.h"
 #include "features/input/trackpad_scroll_policy.h"
 #ifdef _WIN32
@@ -28,6 +29,38 @@
 namespace {
 
 using namespace crossdesk;
+
+void TestLiveVideoSettings() {
+  LiveVideoSettings live;
+  auto first = live.Next(2, 60, true, 120, 0);
+  assert(first && first->frame_rate == 60 && first->request_id);
+  assert(!live.Next(2, 60, true, 120, 10));
+  auto high = live.Next(2, 120, true, 120, 20);
+  assert(high && high->frame_rate == 120 && ValidVideoSettings(*high));
+  assert(high->adaptive_resolution == static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled));
+  assert(!live.Acknowledge(*first));  // out-of-order response
+  VideoSettings limited = *high;
+  limited.accepted = true;
+  limited.frame_rate = 60;
+  assert(live.Acknowledge(limited));
+  assert(!live.Acknowledge(limited));
+  assert(!live.Next(2, 120, true, 120, 5000));  // accepted at a lower rate
+  auto resized = live.Next(1, 120, true, 120, 5001);
+  assert(resized && resized->quality == 1 && resized->frame_rate == 120);
+  auto lower = live.Next(1, 120, false, 120, 5002);
+  assert(lower && lower->frame_rate == 60);
+  assert(!live.Next(1, 120, false, 120, 8001));
+  auto retry = live.Next(1, 120, false, 120, 8002);
+  assert(retry && retry->request_id != lower->request_id);
+  assert(!live.Next(1, 120, false, 120, 11002));
+  assert(!live.Next(1, 120, false, 120, 15000));
+  live.Reset();
+  auto fresh = live.Next(1, 144, true, 119.88, 15001);
+  assert(fresh && fresh->frame_rate == 120 && !live.Acknowledge(*retry));
+  assert(live.Acknowledge(*fresh));
+  assert(live.Next(1, 60, true, 120, 15002)->frame_rate == 60);
+  assert(live.Next(1, 120, true, 120, 15003)->frame_rate == 120);
+}
 
 void TestConfigCenterStreamOptionPersistence() {
   const auto temp_dir =
@@ -388,6 +421,7 @@ void TestWindowsCursorBitmapExtraction() {
 }  // namespace
 
 int main() {
+  TestLiveVideoSettings();
   TestConfigCenterStreamOptionPersistence();
   TestCursorImageCodecAndWireRoundtrip();
   TestTrackpadScrollPolicyAndPinchState();

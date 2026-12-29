@@ -1209,6 +1209,10 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     clearRemoteCursor()
     unlockPointer()
     hideNotchBar()
+    removeWindowObservers()
+  }
+
+  private func removeWindowObservers() {
     if let obs = spaceObserver {
       NSWorkspace.shared.notificationCenter.removeObserver(obs)
       spaceObserver = nil
@@ -1217,6 +1221,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     for observer in mainWindowObservers {
       center.removeObserver(observer)
     }
+    mainWindowObservers.removeAll()
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -2279,18 +2284,21 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     ]
   }
 
+  // dispose() waits for the engine's RemoveView callback. Flutter stops
+  // the engine on willTerminate, so that notification is already too late.
+  func prepareForTermination() {
+    removeWindowObservers()
+    closeSessionWindow()
+    closeFileTransferWindow()
+    if let win = aboutWindow {
+      aboutWindow = nil
+      detachViewController(from: win)
+      win.close()
+    }
+  }
+
   private func installMainWindowObservers() {
     let center = NotificationCenter.default
-    mainWindowObservers.append(
-      center.addObserver(
-        forName: NSApplication.willTerminateNotification,
-        object: NSApplication.shared,
-        queue: .main
-      ) { [weak self] _ in
-        self?.closeSessionWindow()
-        self?.closeFileTransferWindow()
-      }
-    )
     mainWindowObservers.append(
       center.addObserver(
         forName: NSApplication.didBecomeActiveNotification,

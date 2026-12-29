@@ -31,6 +31,7 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
   Map<String, dynamic>? _status;
   String? _pending, _failure;
   bool _enhanced = false;
+  bool _preferHevc = true;
   int _request = 0;
   int _reveal = 0;
   ({bool lan, String password})? _credential;
@@ -88,6 +89,9 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
     setState(() {
       final previous = _status;
       _status = status;
+      if (status['hevcFailed'] == true && previous?['hevcFailed'] != true) {
+        _preferHevc = false;
+      }
       if (_enabled ||
           previous?['enabled'] == true ||
           status['canEnhance'] != true) {
@@ -115,6 +119,9 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
     try {
       final status = await _hostChannel.invokeMapMethod<String, dynamic>(
         method,
+        (method == 'enable' || method == 'enableEnhanced')
+            ? {'hevc': _preferHevc}
+            : null,
       );
       if (!mounted || request != _request) return;
       if (status != null) {
@@ -309,7 +316,31 @@ class _AndroidHostCardState extends ConsumerState<_AndroidHostCard>
               style: hint,
             ),
           ],
+          if (!_enabled) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: Text('优先 H.265 硬编', style: s.text(15))),
+                ShadSwitch(
+                  key: const ValueKey('host-hevc'),
+                  enabled: _pending == null,
+                  value: _preferHevc,
+                  onChanged: (value) => setState(() => _preferHevc = value),
+                ),
+              ],
+            ),
+            Text('两端支持时使用 H.265，否则使用 H.264。', style: hint),
+          ],
           if (_enabled && _enhanced) Text('已选择 Shizuku 增强模式', style: hint),
+          if (_status?['phase'] == 'controlling' ||
+              _status?['phase'] == 'viewing')
+            Text(
+              [
+                _status?['hevc'] == true ? 'H.265 硬编' : 'H.264',
+                if (_status?['audio'] == true) '正在共享设备声音',
+              ].join(' · '),
+              style: hint,
+            ),
           if (_waiting)
             Text('等待期间请保持 Farlink 在前台', style: s.text(13, color: s.blue)),
           if (_enabled && !_waiting && peer.isNotEmpty)

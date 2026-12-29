@@ -244,6 +244,28 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   early_data_.emplace_back(data, size);
   return true;
 }
+
+// Caller holds video_settings_mutex_. Use the same wire tier for initial
+// negotiation and live changes. The stored preference remains unconstrained.
+void GuiRuntime::SyncLiveVideoSettingsLocked(RemoteSession& props, MiniRtcPeerPtr* peer) {
+  if (!peer || !props.video_settings_supported_ || props.media_paused_for_file_only_) return;
+  const bool throttled = RelayQuality::Throttled(props);
+  const auto preset = throttled ? RelayQuality::kPreset
+      : ClampVideoQualityPreset(props.video_quality_preset_.load());
+  const int fps = throttled ? std::min(props.requested_video_frame_rate_, RelayQuality::kFrameRate)
+                            : props.requested_video_frame_rate_;
+  const auto next = props.live_video_settings_.Next(
+      VideoQualityPresetWireQuality(preset), fps, props.high_fps_supported_.load(),
+      props.display_refresh_hz_.load(), SDL_GetTicks());
+  if (!next) return;
+  RemoteAction settings{};
+  settings.type = ControlType::video_settings;
+  props.video_settings_ = settings.vs = *next;
+  const auto message = settings.to_json();
+  MiniRtcSendReliableDataFrame(peer, message.data(), message.size(),
+                               props.control_data_label_.c_str());
+}
+
 void PeerEventHandler::FlushEarlyData() {
   std::vector<std::string> queued;
   {
@@ -425,6 +447,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
   MiniRtcPeerPtr* bound_peer =
       handler->IsDirect() ? handler->DirectPeer() : runtime->peer_;
   std::string json_str(data, size);
+  if (viewer && source_id == viewer->control_data_label_ &&
+      json_str.size() <= 96 && json_str.find("\"android_editor\"") != std::string::npos &&
+      viewer->remote_platform_atomic_.load() == HostPlatform::Android &&
+      !viewer->closing_ && viewer->connection_status_ == MiniRtcConnectionConnected) {
+    const auto msg = nlohmann::json::parse(json_str, nullptr, false);
+    if (msg.is_object() && msg.value("type", nlohmann::json{}) == "android_editor") {
+      auto editor = msg.find("editor");
+      if (editor != msg.end() && editor->is_number_unsigned() && *editor <= INT32_MAX)
+        viewer->android_editor_ = editor->get<int>();
+      return;
+    }
+  }
   if (json_str.find("\"host_disconnect\"") != std::string::npos) {
     if (viewer && source_id == viewer->control_data_label_) {
       const auto msg = nlohmann::json::parse(json_str, nullptr, false);
@@ -966,25 +1000,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
       {
         std::lock_guard lock(props->video_settings_mutex_);
         if (!props->video_settings_supported_) return;
-        if (remote_action.vs.accepted &&
-            static_cast<int32_t>(remote_action.vs.request_id -
-                                 props->applied_video_settings_.request_id) >= 0) {
+        if (!props->live_video_settings_.Acknowledge(remote_action.vs)) return;
+        LOG_INFO("Live video settings: request={} accepted={} fps={} quality={}",
+                 remote_action.vs.request_id, remote_action.vs.accepted,
+                 remote_action.vs.frame_rate, remote_action.vs.quality);
+        if (remote_action.vs.accepted) {
           props->applied_video_settings_ = remote_action.vs;
           applied = remote_action.vs;
           sync_local_peer = applied.frame_rate > 0;
         }
-        if (remote_action.vs.request_id == props->video_settings_.request_id) {
-          props->video_settings_pending_ = false;
-          props->video_settings_failed_ = !remote_action.vs.accepted;
-          if (remote_action.vs.accepted) {
-            props->video_settings_ = remote_action.vs;
-            props->applied_video_settings_ = remote_action.vs;
-          } else {
-            const auto request_id = props->video_settings_.request_id;
-            props->video_settings_ = props->applied_video_settings_;
-            props->video_settings_.request_id = request_id;
-          }
-        }
+        props->video_settings_ = props->applied_video_settings_;
       }
       if (sync_local_peer) {
         target_peer = handler->IsDirect() ? handler->DirectPeer() : props->peer_;
@@ -1330,47 +1355,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_id, remote_action.i.supports_port_forward);
         props->video_settings_supported_ =
             remote_action.i.supports_video_settings;
-        if (first_advertisement && props->video_settings_supported_ && !props->media_paused_for_file_only_) {
-          RemoteAction settings{};
-          settings.type = ControlType::video_settings;
-          // The first request must already be a tier this display can present:
-          // asking for 144 on a 120 Hz panel and then re-requesting 120 would
-          // rebuild the host encoder for a tier that can never be shown. The
-          // requested tier itself stays untouched (it is the user's intent and
-          // lets a later display/capability change raise the wire tier), so
-          // only the wire value is clamped. With no known display, preserve
-          // the legacy capability-only clamp and converge on the UI tick.
-          const double display_refresh_hz =
-              props->display_refresh_hz_.load(std::memory_order_relaxed);
-          props->video_settings_.frame_rate =
-              display_refresh_hz > 0.0
-                  ? EffectiveVideoFrameRate(
-                        props->requested_video_frame_rate_,
-                        remote_action.i.supports_high_fps, display_refresh_hz)
-                  : NegotiatedVideoFrameRate(
-                        props->requested_video_frame_rate_,
-                        remote_action.i.supports_high_fps);
-          constexpr auto adaptive_wire = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
-          props->video_settings_.adaptive_resolution = adaptive_wire;
-          props->video_settings_.preference = EffectiveDegradationPreference(
-              props->video_settings_.frame_rate, adaptive_wire);
-          ++props->video_settings_.request_id;
-          props->video_settings_pending_ = true;
-          props->video_settings_request_tick_ = SDL_GetTicks();
-          settings.vs = props->video_settings_;
-          if (RelayQuality::Throttled(*props)) {
-            // Only this request is economical. The saved choice stays intact
-            // for the subscription that follows a direct path.
-            settings.vs.quality = VideoQualityPresetWireQuality(RelayQuality::kPreset);
-            settings.vs.frame_rate = std::min(settings.vs.frame_rate, RelayQuality::kFrameRate);
-            settings.vs.preference =
-                EffectiveDegradationPreference(settings.vs.frame_rate, adaptive_wire);
-          }
-          const std::string message = settings.to_json();
-          MiniRtcSendReliableDataFrame(
-              handler->IsDirect() ? handler->DirectPeer() : props->peer_,
-              message.data(), message.size(),
-              props->control_data_label_.c_str());
+        if (first_advertisement && props->video_settings_supported_) {
+          props->live_video_settings_.Reset();
+          GuiRuntime::SyncLiveVideoSettingsLocked(
+              *props, handler->IsDirect() ? handler->DirectPeer() : props->peer_);
         }
       }
       // client mode

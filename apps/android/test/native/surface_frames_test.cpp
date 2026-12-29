@@ -1,4 +1,5 @@
 #include "android_surface_frames.h"
+#include "encoded_frame_admission.h"
 
 #include <cassert>
 #include <initializer_list>
@@ -6,6 +7,14 @@
 int main() {
   using crossdesk::android_host::SurfaceFrames;
   using namespace std::chrono_literals;
+  minirtc::EncodedFrameAdmission pacer;
+  assert(!pacer.Congested(0, true, false, 30));
+  assert(!pacer.Congested(8, true, false, 30));
+  assert(!pacer.Congested(24, false, false, 30));
+  assert(!pacer.Congested(32, true, false, 30));
+  assert(pacer.Congested(62, true, false, 30));
+  assert(!pacer.Congested(70, false, false, 30));
+  assert(pacer.Congested(75, false, true, 30));
   SurfaceFrames frames;
   auto now = SurfaceFrames::Time{} + 1s;
   int fps = 120;
@@ -65,7 +74,20 @@ int main() {
   assert(!sync());
   assert(frames.TakeDue(now)->idr);
   assert(!delta() && frames.NextDelayUs(now) > 0);
-  frames.Feedback(1, 9000000, true);
+  assert(frames.TakeOverflows() == 1 && frames.TakeOverflows() == 0);
+  // A receiver FIR must not stall a healthy stream while the hardware
+  // prepares an IDR. Pictures already queued retain their references.
+  frames.Feedback(1, 0, true, true);
+  assert(delta() == SurfaceFrames::kRequestIdr);
+  now += 20ms;
+  assert(!frames.TakeDue(now)->idr);
+  assert(!sync());
+  assert(!delta());
+  // If a genuine rejection races an already queued IDR, keep that IDR.
+  frames.Feedback(1, 0, true, false);
+  now += 20ms;
+  assert(frames.TakeDue(now)->idr);
+  frames.Feedback(1, 9000000, true, false);
   assert(delta() == (9000000 | SurfaceFrames::kRequestIdr));
   assert(!frames.TakeDue(now));
   assert(sync() == 9000000);
@@ -74,9 +96,31 @@ int main() {
   assert(!frames.TakeDue(now));
   assert(send({0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0x80, 0, 0, 1, 0x65, 0x80},
               1, 2) == 9000000);
-  frames.Feedback(1, 500000, true);
+  frames.Feedback(1, 500000, true, false);
   assert(frames.TakeDue(now)->idr && !frames.TakeDue(now));
   frames.Clear();
   assert(!frames.TakeDue(now));
   assert(frames.Push(nullptr, 0, 1440, 3200, 120, true, 1, 1, 1) == -1);
+
+  SurfaceFrames hevc;
+  hevc.SetHevc(true);
+  auto push = [&](std::initializer_list<uint8_t> bytes, int kind, int gen = 1) {
+    return hevc.Push(bytes.begin(), bytes.size(), 2136, 3200, 120, false, 10, kind, gen, now);
+  };
+  assert(push({0, 0, 1, 0x26, 1, 0x80}, 1) == -1);  // no parameter sets
+  assert(push({0, 0, 1, 0x40, 1, 2, 0, 0, 1, 0x42, 1, 3, 0, 0, 1, 0x44, 1, 4}, 2) == 0);
+  assert(push({0, 0, 0, 3, 0x26, 1, 9}, 1) == 0);  // length-prefixed IDR
+  auto intra = hevc.TakeDue(now);
+  assert(intra && intra->idr && intra->bytes.size() == 25 && intra->bytes[3] == 0x40 &&
+         intra->bytes[9] == 0x42 && intra->bytes[15] == 0x44 && intra->bytes[22] == 0x26);
+  assert(push({0, 0, 1, 0x02, 1, 5}, 0) == 0);
+  hevc.Feedback(1, 0, true, false);
+  assert(push({0, 0, 1, 0x02, 1, 5}, 0) == SurfaceFrames::kRequestIdr);
+  assert(!hevc.TakeDue(now));
+  assert(push({0, 0, 1, 0x42, 1, 3, 0, 0, 1, 0x2a, 1, 9}, 0) == 0); // CRA
+  auto cra = hevc.TakeDue(now);
+  assert(cra && cra->idr && cra->bytes.size() == 24 && cra->bytes[15] == 0x44);
+  assert(push({0, 0, 1, 0x26, 1, 0x80}, 1, 2) == -1);
+  assert(push({0, 0, 1, 0x40, 0, 0x80}, 2, 2) == -1);
+  assert(!hevc.TakeDue(now));
 }

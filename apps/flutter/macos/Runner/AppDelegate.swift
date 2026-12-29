@@ -18,6 +18,16 @@ class AppDelegate: FlutterAppDelegate {
     installStatusItem()
   }
 
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    // Flutter can veto the first request and call back once Dart approves
+    // quitting. Only tear down the auxiliary views on that final request.
+    let reply = super.applicationShouldTerminate(sender)
+    if reply == .terminateNow {
+      (mainFlutterWindow as? MainFlutterWindow)?.nativePlugin?.prepareForTermination()
+    }
+    return reply
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     (mainFlutterWindow as? MainFlutterWindow)?.closeToTrayEnabled == false
   }

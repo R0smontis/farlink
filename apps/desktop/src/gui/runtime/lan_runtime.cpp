@@ -128,12 +128,17 @@ void GuiRuntime::InitializeLan() {
       it->second->peer_ = session->peer;
   };
   hooks.connected = [this](const std::shared_ptr<lan::Session>& session) {
+    // Serialize handshakes, not entire sessions. The manager and the remote
+    // session own this connection after authorization. A late close from
+    // another peer must never clear a newer pending connection.
+    if (lan_connecting_ == session) lan_connecting_.reset();
     auto events =
         std::static_pointer_cast<PeerEventHandler>(session->callback_owner);
     events->ApplyConnectionStatus(MiniRtcConnectionStatus::MiniRtcConnectionConnected, session->key);
     events->FlushEarlyData();
   };
   hooks.closed = [this](const std::shared_ptr<lan::Session>& session) {
+    if (lan_connecting_ == session) lan_connecting_.reset();
     if (!session->incoming && session->error == "InvalidCredentials") {
       if (auto props = FindRemoteSession(session->key))
         props->credential_rejected_.store(true, std::memory_order_release);

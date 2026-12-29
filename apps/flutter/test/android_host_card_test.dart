@@ -143,6 +143,39 @@ void main() {
     expect(calls, ['status']);
   });
 
+  testWidgets(
+    'AVC override is scoped to the next invitation and status shows negotiated codec',
+    (tester) async {
+      final calls = <MethodCall>[];
+      await _open(
+        tester,
+        handler: (call) async {
+          calls.add(call);
+          return _state(call.method == 'enable' ? 'waiting' : 'off');
+        },
+      );
+      final codec = find.byKey(const ValueKey('host-hevc'));
+      expect(tester.widget<ShadSwitch>(codec).value, isTrue);
+      await tester.ensureVisible(codec);
+      await tester.pumpAndSettle();
+      await tester.tap(codec);
+      await tester.pumpAndSettle();
+      await _tap(tester, '开启本次被控');
+      expect(calls.last.arguments, {'hevc': false});
+      expect(codec, findsNothing);
+      await _changed(tester, {..._state('viewing'), 'hevc': false});
+      expect(find.text('H.264'), findsOneWidget);
+      await _changed(tester, {
+        ..._state('controlling'),
+        'hevc': true,
+        'audio': true,
+      });
+      expect(find.text('H.265 硬编 · 正在共享设备声音'), findsOneWidget);
+      await _changed(tester, {..._state('off'), 'hevcFailed': true});
+      expect(tester.widget<ShadSwitch>(codec).value, isFalse);
+    },
+  );
+
   testWidgets('Shizuku is opt-in and locked for the current invitation', (
     tester,
   ) async {
@@ -223,7 +256,11 @@ void main() {
           if (call.method == 'credential') {
             return call.arguments['lan'] ? 'lan-secret' : 'id-secret';
           }
-          expect(call.arguments, isNull);
+          if (call.method == 'enable') {
+            expect(call.arguments, {'hevc': true});
+          } else {
+            expect(call.arguments, isNull);
+          }
           return _state(call.method == 'enable' ? 'waiting' : 'off');
         },
       );

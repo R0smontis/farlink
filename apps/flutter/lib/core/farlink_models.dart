@@ -715,6 +715,7 @@ class RemoteSessionState {
     this.superScreen = SessionSuperScreenState.unsupported,
     this.targetFps = 60,
     this.supportsHighFps = false,
+    this.androidEditor = 0,
     this.maxFps = 60,
     this.supportsVideoSettings = true,
     this.maxCustomBitrateMbps = 0,
@@ -778,6 +779,7 @@ class RemoteSessionState {
   final SessionSuperScreenState superScreen;
   final int targetFps;
   final bool supportsHighFps;
+  final int androidEditor;
   final int maxFps;
   final bool supportsVideoSettings;
   final int maxCustomBitrateMbps;
@@ -805,6 +807,12 @@ class RemoteSessionState {
   final bool relayQualityThrottled;
   final int? effectiveQualityPreset;
   final int? effectiveTargetFps;
+
+  String? get negotiatedFrameRateLabel {
+    if (platform != 'android' || effectiveTargetFps == null) return null;
+    return '请求 $targetFps / 已确认 $effectiveTargetFps fps';
+  }
+
   final String clipboardFileState;
   final int clipboardFileCount;
   final String clipboardFileError;
@@ -851,6 +859,7 @@ class RemoteSessionState {
     SessionSuperScreenState? superScreen,
     int? targetFps,
     bool? supportsHighFps,
+    int? androidEditor,
     int? maxFps,
     bool? supportsVideoSettings,
     int? maxCustomBitrateMbps,
@@ -918,6 +927,7 @@ class RemoteSessionState {
               : this.superScreen),
       targetFps: targetFps ?? this.targetFps,
       supportsHighFps: supportsHighFps ?? this.supportsHighFps,
+      androidEditor: androidEditor ?? this.androidEditor,
       maxFps: maxFps ?? this.maxFps,
       supportsVideoSettings: supportsVideoSettings ?? this.supportsVideoSettings,
       maxCustomBitrateMbps: maxCustomBitrateMbps ?? this.maxCustomBitrateMbps,
@@ -1003,6 +1013,7 @@ class RemoteSessionState {
       superScreen: SessionSuperScreenState.fromJson(j['super_screen']),
       targetFps: (j['target_fps'] as num?)?.toInt() ?? 60,
       supportsHighFps: j['supports_high_fps'] as bool? ?? false,
+      androidEditor: j['android_editor'] as int? ?? 0,
       maxFps: (j['max_fps'] as num?)?.toInt() ??
           ((j['supports_high_fps'] as bool? ?? false) ? 144 : 60),
       supportsVideoSettings: j['supports_video_settings'] as bool? ?? true,

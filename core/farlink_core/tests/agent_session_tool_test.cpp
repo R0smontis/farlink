@@ -223,4 +223,19 @@ int main() {
   CheckAccess();
   CheckRequests();
   CheckWorkspace();
+  Session s;
+  auto ime = commit;
+  ime["editor"] = 23;
+  ime["text"] = "平板中文";
+  Reject(s, ime);
+  s.remote_platform_atomic_ = HostPlatform::Android;
+  Reject(s, ime);
+  s.android_editor_ = 23;
+  assert(s.Run(ime).at("ok"));
+  const auto packet = Json::parse(s.transport.wire);
+  assert(packet.at("editor") == 23 && packet.at("text") == ime.at("text"));
+  s.android_editor_ = 24;
+  Reject(s, ime);
+  ime["editor"] = 0;
+  Reject(s, ime);
 }

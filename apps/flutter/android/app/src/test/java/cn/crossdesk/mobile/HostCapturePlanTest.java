@@ -4,6 +4,57 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class HostCapturePlanTest {
+    @Test public void syncOutputCancelsStaleRequestsButAllowsAnotherLoss() {
+        var sync = new HostCapturePlan.SyncRequests();
+        assertTrue(sync.take(0, true, false));
+        assertFalse(sync.take(8, true, false));
+        assertFalse(sync.take(16, false, true));
+        assertFalse(sync.take(105, false, false));
+        assertTrue(sync.take(108, true, false));
+        assertFalse(sync.take(110, true, false));
+        assertTrue(sync.take(208, false, false));
+        assertFalse(sync.take(211, false, true));
+    }
+
+    @Test public void ignoredSyncRequestsTriggerFallbackEvenWhileNewRequestsArrive() {
+        var sync = new HostCapturePlan.SyncRequests();
+        assertFalse(sync.timedOut(5000));
+        assertTrue(sync.take(5000, true, false));
+        assertTrue(sync.take(5900, true, false));
+        assertFalse(sync.timedOut(5999));
+        assertTrue(sync.timedOut(6000));
+        assertFalse(sync.take(6001, false, true));
+        assertFalse(sync.timedOut(9000));
+    }
+
+    @Test public void staticScreenIsNotAStallAndRecoveryIsBounded() {
+        var throttle = new HostCapturePlan.Recovery();
+        var none = HostCapturePlan.Recovery.Action.NONE;
+        assertEquals(none, throttle.check(3000, true));
+        throttle.output(4000);
+        assertEquals(none, throttle.check(9000, false));
+        assertEquals(HostCapturePlan.Recovery.Action.SYNC, throttle.check(11000, true));
+        throttle.output(11200);
+        assertEquals(none, throttle.check(13000, true));
+        assertEquals(HostCapturePlan.Recovery.Action.SYNC, throttle.check(16000, true));
+        assertEquals(HostCapturePlan.Recovery.Action.RESTART, throttle.check(18000, false));
+        throttle.output(19000);
+        assertEquals(none, throttle.check(25000, true));
+    }
+
+    @Test public void pressureDoesNotThrashOrReduceHealthySessions() {
+        var pressure = new HostCapturePlan.Pressure();
+        assertFalse(pressure.sample(false, 10));
+        assertFalse(pressure.limited());
+        assertTrue(pressure.sample(true, 1000));
+        assertTrue(pressure.limited());
+        assertFalse(pressure.sample(true, 12000));
+        assertFalse(pressure.sample(false, 41999));
+        assertTrue(pressure.sample(false, 42000));
+        assertFalse(pressure.limited());
+        assertFalse(pressure.sample(false, 43000));
+    }
+
     private static final HostCapturePlan.Encoder AVC = (w, h, fps) -> true;
 
     private static void expect(HostCapturePlan plan, int width, int height, int fps) {

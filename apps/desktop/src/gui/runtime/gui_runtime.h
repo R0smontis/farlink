@@ -160,6 +160,7 @@ class GuiRuntime : protected gui_detail::GuiState {
                 bool background = false,
                 const MediaReconnect& media = {});
   void SeedSessionDevicePreferences(RemoteSession& props, bool background);
+  static void SyncLiveVideoSettingsLocked(RemoteSession& props, MiniRtcPeerPtr* peer);
   void ApplyTrueColorToSession(RemoteSession& props, bool enabled);
   bool HostTrueColorReady() const;
   bool LocalTrueColorPlaybackAvailable() const;

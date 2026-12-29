@@ -23,6 +23,7 @@ import '../dialogs/connect_dialogs.dart';
 import '../dialogs/device_confirmation.dart';
 import '../widgets/farlink_toast.dart';
 import '../widgets/desktop_control_cursor.dart';
+import 'android_remote_ime.dart';
 import 'control_center_menu.dart';
 import 'floating_ball.dart';
 import 'mcp_access.dart';
@@ -54,6 +55,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   final _transformCtrl = TransformationController();
   late final bool _externalFrame;
   final _focusNode = FocusNode();
+  AndroidRemoteIme? _androidEditor;
+  Offset _imeCaret = const Offset(48, 60);
   double _zoomScale = 1.0;
   final _zoomPercent = ValueNotifier(100);
   double _mobileZoomScale = 1.0;
@@ -437,6 +440,10 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       return KeyEventResult.ignored;
     }
     if (event is KeyDownEvent) _agentAccess.currentState?.pause();
+    if (!event.synthesized && !_remoteKeys.containsKey(key) &&
+        _androidEditor?.handles(event) == true) {
+      return KeyEventResult.skipRemainingHandlers;
+    }
     if ((_pointerLocked || _pointerLockRequested || _altPointer || _autoLockEscaped) &&
         event is KeyDownEvent) {
       final pressed = HardwareKeyboard.instance.physicalKeysPressed;
@@ -642,7 +649,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     _setViewportFocus(next);
   }
 
+  void _syncAndroidEditor(String? focusedRemote) {
+    final state = focusedRemote == null ? null : ref.read(farlinkControllerProvider);
+    final session = state?.activeKeyboardSession;
+    final binding = session?.media.binding;
+    final target = state != null && !state.mobileViewer && !state.appLocked &&
+            !_externalFrame && session != null && session.isConnected &&
+            !session.hostDisconnected && !session.watchOnly && !session.viewOnlyLocked &&
+            session.platform == 'android' && session.remoteId == focusedRemote &&
+            binding != null && session.androidEditor > 0
+        ? (session.remoteId, binding, session.androidEditor)
+        : null;
+    if (_androidEditor?.target == target && (_androidEditor?.attached ?? true)) return;
+    _androidEditor?.close();
+    _androidEditor = null;
+    if (target == null) return;
+    _androidEditor = AndroidRemoteIme(
+      viewId: View.of(context).viewId,
+      target: target,
+      caret: _imeCaret,
+      commit: (text) {
+        if (!mounted || !_focusNode.hasPrimaryFocus || !_canFocusViewport ||
+            _focusedViewportId != target.$1 || _androidEditor?.target != target) {
+          return false;
+        }
+        _agentAccess.currentState?.pause();
+        return _controller.commitAndroidText(target.$1, target.$2, target.$3, text);
+      },
+    );
+  }
+
   void _setViewportFocus(String? next) {
+    _syncAndroidEditor(next);
     final previous = _focusedViewportId;
     if (next == previous) return;
     _focusedViewportId = next;
@@ -1667,6 +1705,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final tokens = FarlinkTokens.of(context);
     ref.listen(
       farlinkControllerProvider.select((value) {
+        final current = value.activeKeyboardSession;
+        return (current?.androidEditor, current?.hostDisconnected, value.appLocked);
+      }),
+      (_, _) => _syncAndroidEditor(_focusedViewportId),
+    );
+    ref.listen(
+      farlinkControllerProvider.select((value) {
         final current = value.activeSession;
         return (
           selectedId: value.activeSessionId,
@@ -2481,7 +2526,13 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       ),
     );
     if (!state.mobileViewer) {
-      return focusRoot;
+      return Listener(
+        onPointerDown: (event) {
+          _imeCaret = event.position;
+          _androidEditor?.setCaret(_imeCaret);
+        },
+        child: focusRoot,
+      );
     }
     return PopScope(
       canPop: false,

@@ -60,6 +60,63 @@ final class HostCapturePlan {
         return fit(w, h, 1920, quality == 0 ? 720 : 1080, 30);
     }
 
+    // Hold the reduced budget for a sustained healthy interval so the
+    // allocation cost of restarting a large encoder cannot cause oscillation.
+    static final class Pressure {
+        private long lastPressure = -1;
+        boolean limited() { return lastPressure >= 0; }
+        boolean sample(boolean stressed, long now) {
+            boolean wasLimited = limited();
+            if (stressed) lastPressure = now;
+            else if (wasLimited && now - lastPressure >= 30000) lastPressure = -1;
+            return limited() != wasLimited;
+        }
+    }
+
+    // Coalesce FIRs only until the codec actually outputs a sync frame.
+    // A request repeated during codec latency must not schedule another IDR
+    // after the first one has already satisfied it.
+    static final class SyncRequests {
+        private long next, outstandingSince = -1;
+        private boolean pending;
+        boolean take(long now, boolean request, boolean received) {
+            if (received) {
+                pending = false;
+                outstandingSince = -1;
+            }
+            pending |= request;
+            if (!pending || now < next) return false;
+            pending = false;
+            next = now + 100;
+            if (outstandingSince < 0) outstandingSince = now;
+            return true;
+        }
+
+        boolean timedOut(long now) {
+            return outstandingSince >= 0 && now - outstandingSince >= 1000;
+        }
+    }
+
+    // An idle screen may have no new frames. Only attempt to recover a
+    // post-start stall after local input activity or a pressure incident.
+    static final class Recovery {
+        enum Action { NONE, SYNC, RESTART }
+        private long lastOutput = -1, requested = -1, retryAfter;
+        void output(long now) { lastOutput = now; requested = -1; }
+        Action check(long now, boolean demand) {
+            if (lastOutput < 0 || now < retryAfter || now - lastOutput < 2500) return Action.NONE;
+            if (requested < 0) {
+                if (!demand) return Action.NONE;
+                requested = now;
+                return Action.SYNC;
+            }
+            if (now - requested < 2000) return Action.NONE;
+            requested = lastOutput = -1;
+            retryAfter = now + 30000;
+            return Action.RESTART;
+        }
+    }
+
     // An exact divisor of the active scan rate can be paced by the
     // display itself, e.g. 60 on a 120 Hz tablet. 90 on 120 still needs
     // the encoder cap. Avoid two independent droppers at the same rate.

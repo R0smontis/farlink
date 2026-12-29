@@ -634,6 +634,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         props->preview_bandwidth_supported_ = false;
         props->high_bitrate_supported_ = false;
         props->high_fps_supported_ = false;
+        props->android_editor_ = 0;
         // supports_relative_mouse_ is a per-connection capability exactly like
         // high_fps_supported_ above: it is advertised in BuildHostInformation
         // and parsed into props on the control stream. It must be cleared here
@@ -665,8 +666,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard lock(props->video_settings_mutex_);
           props->video_settings_supported_ = false;
-          props->video_settings_pending_ = false;
-          props->video_settings_failed_ = false;
+          props->live_video_settings_.Reset();
+          props->applied_video_settings_.accepted = false;
         }
         {
           std::lock_guard lock(props->display_resolution_mutex_);
@@ -956,14 +957,15 @@ void PeerEventHandler::OnNetStatusReport(
       LOG_INFO(
           "Net sample: remote={} rtt_ms={:.1f} video_in_bps={} "
           "video_in_loss={:.4f} playout_target_ms={} audio_in_bps={} "
-          "local_ep={} remote_ep={}",
+          "local_ep={} remote_ep={} receive_fps={}",
           remote_id, net_traffic_stats->rtt_ms,
           net_traffic_stats->video_inbound_stats.bitrate,
           net_traffic_stats->video_inbound_stats.loss_rate,
           net_traffic_stats->video_target_delay_ms,
           net_traffic_stats->audio_inbound_stats.bitrate,
           net_traffic_stats->local_endpoint,
-          net_traffic_stats->remote_endpoint);
+          net_traffic_stats->remote_endpoint,
+          net_traffic_stats->video_received_fps);
     }
     // Mirror the negotiated decoder into the session observability context.
     // The render path cannot reach this cache after session teardown.

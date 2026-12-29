@@ -6092,6 +6092,26 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     })?['ok'] == true;
   }
 
+  bool commitAndroidText(String remote, int binding, int editor, String text) {
+    if (!mounted || state.mobileViewer || state.appLocked || editor <= 0 ||
+        text.isEmpty || utf8.encode(text).length > 4000) {
+      return false;
+    }
+    final session = state.activeKeyboardSession;
+    if (session == null || !session.isConnected || session.watchOnly ||
+        session.viewOnlyLocked || session.hostDisconnected ||
+        session.platform != 'android' || session.remoteId != remote ||
+        session.media.binding != binding || session.androidEditor != editor) {
+      return false;
+    }
+    return sendSessionMediaRequest(remote, {
+      'op': 'session_text',
+      'media_binding': binding,
+      'editor': editor,
+      'text': text,
+    })?['ok'] == true;
+  }
+
   void sendText(String text) {
     final session = state.activeSession;
     if (session == null || session.watchOnly || session.viewOnlyLocked) return;
@@ -6213,6 +6233,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       '实际路由: $channel | 加密: ${sessionEncryptionLabel(s.network.encrypted, audioDataEncrypted)} | 连接时间: ${durationText ?? '—'}',
       if (s.media.turnDetail case final turn?) '单次中转: $turn',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax | 帧延时: ${s.network.frameLatencyMs != null ? '${s.network.frameLatencyMs!.toStringAsFixed(1)} ms' : '未知'}',
+      if (s.negotiatedFrameRateLabel case final rate?) '帧率协商: $rate',
       '帧率: $frames | 丢包率: $loss | 带宽占用: $bw',
       if (state.videoPullStats case final stats?) formatVideoPullStats(stats),
       '画质: $format · $qualityLabel | 编码模式: $encMode | 编解码器: $codec ($encKind/$decKind) | 采集方式: ${s.network.captureMethod ?? '未知'}',

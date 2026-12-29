@@ -25,7 +25,8 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
     private static final String TAG = "HostSurface";
     final HostCapturePlan plan;
     final long generation;
-    final boolean mirrorPaced;
+    final boolean mirrorPaced, onDemand;
+    final String name;
     final HostCapturePlan.MirrorRate mirrorRate = new HostCapturePlan.MirrorRate();
     final Surface input;
     private final Handler worker;
@@ -34,34 +35,52 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
     private final Runnable timeout = this::fail;
     private boolean closed, failed;
     private int bitrate;
-    private long nextBitrate, nextSync;
-    private boolean syncPending;
+    private long nextBitrate;
+    private final HostCapturePlan.SyncRequests syncRequests = new HostCapturePlan.SyncRequests();
 
     static HostSurfaceEncoder open(Handler worker, HostCapturePlan plan, String name,
-            long generation, boolean pacedMirror, Sink sink) throws IOException {
-        try {
-            return new HostSurfaceEncoder(worker, plan, name, generation, pacedMirror, sink, true);
-        } catch (IllegalArgumentException | MediaCodec.CodecException unsupported) {
-            // A codec can reject an optional latency request at configure/start.
-            return new HostSurfaceEncoder(worker, plan, name, generation, pacedMirror, sink, false);
+            long generation, boolean pacedMirror, boolean hevc, boolean onDemand, Sink sink) throws IOException {
+        // Some codecs reject an infinite GOP, low latency, or explicit color
+        // aspects. Retry each option once without changing the pixel tier.
+        for (int options = onDemand ? 3 : 2; ; --options) {
+            try {
+                return new HostSurfaceEncoder(worker, plan, name, generation, pacedMirror, hevc, sink, options);
+            } catch (IllegalArgumentException | MediaCodec.CodecException unsupported) {
+                if (options == 0) throw unsupported;
+            }
         }
     }
 
     private HostSurfaceEncoder(Handler worker, HostCapturePlan plan, String name, long generation,
-            boolean pacedMirror, Sink sink, boolean requestLowDelay) throws IOException {
+            boolean pacedMirror, boolean hevc, Sink sink, int options) throws IOException {
+        this.name = name;
         this.plan = plan;
         this.generation = generation;
         this.mirrorPaced = pacedMirror;
+        this.onDemand = options >= 3;
         this.worker = worker;
         this.sink = sink;
-        MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, plan.width, plan.height);
+        MediaFormat format = MediaFormat.createVideoFormat(hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC
+                : MediaFormat.MIMETYPE_VIDEO_AVC, plan.width, plan.height);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+        format.setInteger(MediaFormat.KEY_PROFILE, hevc ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+                : MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+        // FlutterExternalTexture on macOS samples NV12 as BT.601. Request
+        // the same RGB conversion and VUI as the libyuv ABGRToNV12 fallback;
+        // leaving this unspecified defaults to 709 on high-resolution XRING.
+        if (options >= 1) {
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC);
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+        }
         format.setInteger(MediaFormat.KEY_FRAME_RATE, plan.fps);
         format.setInteger(MediaFormat.KEY_OPERATING_RATE, plan.fps);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        if (requestLowDelay) format.setInteger(MediaFormat.KEY_LATENCY, 1);
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+        if (options >= 2) format.setInteger(MediaFormat.KEY_LATENCY, 1);
+        // This is a single live viewer. A large periodic IDR can block its
+        // own dependants and force a series of recovery IDRs. Send one on
+        // startup, then refresh on receiver demand or a broken local chain.
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, onDemand ? -1 : 10);
         // Repeat only for a static desktop so a new FIR or rate update has an output callback.
         format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -91,10 +110,19 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
 
     @Override public void onInputBufferAvailable(MediaCodec codec, int index) {}
 
+    private static int aspect(MediaFormat format, String key) {
+        return format.containsKey(key) ? format.getInteger(key) : 0;
+    }
+
     @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
         if (closed || failed) return;
         try {
-            for (String key : new String[]{"csd-0", "csd-1"}) {
+            Log.i(TAG, "Encoder " + name + " " + plan.width + "x" + plan.height + "@" + plan.fps
+                    + " onDemand=" + onDemand + " mirrorPaced=" + mirrorPaced
+                    + " standard/range/transfer=" + aspect(format, MediaFormat.KEY_COLOR_STANDARD)
+                    + "/" + aspect(format, MediaFormat.KEY_COLOR_RANGE)
+                    + "/" + aspect(format, MediaFormat.KEY_COLOR_TRANSFER));
+            for (String key : new String[]{"csd-0", "csd-1", "csd-2"}) {
                 ByteBuffer data = format.getByteBuffer(key);
                 if (data == null || !data.hasRemaining()) continue;
                 if (!data.isDirect()) {
@@ -128,7 +156,7 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
             if (feedback < 0) { fail(); return; }
             if (kind != CONFIG) {
                 worker.removeCallbacks(timeout);
-                apply(feedback);
+                apply(feedback, kind == SYNC);
             }
         } catch (RuntimeException failure) {
             Log.w(TAG, "Surface encoder output failed", failure);
@@ -139,13 +167,17 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
         }
     }
 
-    void requestSync() { syncPending = true; apply(0); }
+    void requestSync() { apply(REQUEST_IDR, false); }
 
-    private void apply(int feedback) {
+    private void apply(int feedback, boolean receivedSync) {
         long now = SystemClock.uptimeMillis();
         int target = feedback & ~REQUEST_IDR;
-        syncPending |= (feedback & REQUEST_IDR) != 0;
-        boolean sync = syncPending && now >= nextSync;
+        boolean sync = syncRequests.take(now, (feedback & REQUEST_IDR) != 0, receivedSync);
+        if (onDemand && syncRequests.timedOut(now)) {
+            Log.w(TAG, "Codec ignored refresh request, retrying with periodic keyframes");
+            fail();
+            return;
+        }
         boolean rate = target > 0 && now >= nextBitrate && Math.abs(target - bitrate) >= bitrate / 20;
         if (!sync && !rate) return;
         Bundle params = new Bundle();
@@ -153,7 +185,6 @@ final class HostSurfaceEncoder extends MediaCodec.Callback implements AutoClosea
         if (rate) params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target);
         try {
             codec.setParameters(params);
-            if (sync) { nextSync = now + 250; syncPending = false; }
             if (rate) { nextBitrate = now + 150; bitrate = target; }
         } catch (RuntimeException unsupported) { fail(); }
     }

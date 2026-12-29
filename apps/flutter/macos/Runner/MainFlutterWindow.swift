@@ -30,6 +30,7 @@ enum SurfaceCacheGuard {
 
 class MainFlutterWindow: NSWindow {
   var closeToTrayEnabled = true
+  private(set) weak var nativePlugin: FarlinkNativePlugin?
 
   #if FARLINK_PREVIEW
   // The multi-view debug engine can redispatch a Command-grave keyDown
@@ -105,6 +106,7 @@ class MainFlutterWindow: NSWindow {
       mainWindow: self,
       engine: engine
     )
+    nativePlugin = plugin
     if !engine.run(withEntrypoint: nil) {
       NSLog("MainFlutterWindow: failed to start FlutterEngine")
     }

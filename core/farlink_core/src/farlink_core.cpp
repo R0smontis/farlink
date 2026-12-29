@@ -334,7 +334,16 @@ std::string AgentSessionTool(const nlohmann::json& command, auto& session) {
     RemoteAction action{};
     action.type = ControlType::text_input;
     action.text = text->get_ref<const std::string&>();
-    message = action.to_json();
+    const auto editor = command.find("editor");
+    if (editor != command.end()) {
+      if (!editor->is_number_unsigned() || *editor == 0 || *editor > INT32_MAX ||
+          session.remote_platform_atomic_.load() != HostPlatform::Android ||
+          session.android_editor_.load() != editor->get<int>()) return fail("editor_changed");
+      message = Json{{"type", static_cast<int>(action.type)}, {"text", action.text},
+                     {"editor", *editor}}.dump();
+    } else {
+      message = action.to_json();
+    }
     if (message.empty()) return fail("invalid_request");
   } else if (command["op"] != "check_agent_access" && command["op"] != "agent_automation" &&
              command["op"] != "agent_result" && command["op"] != "agent_files") {
@@ -3612,9 +3621,16 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["custom_bitrate_mbps"] = s->custom_bitrate_mbps_.load();
         sj["selected_display"] = s->selected_display_;
         int target_fps;
+        int applied_fps = 0;
         {
           std::lock_guard vlock(s->video_settings_mutex_);
           target_fps = s->requested_video_frame_rate_;
+          const bool high = s->high_fps_supported_.load();
+          sj["supports_high_fps"] = high;
+          sj["supports_video_settings"] = s->video_settings_supported_ || s->preview_subscription_supported_;
+          sj["max_fps"] = high ? (s->remote_platform_atomic_ == HostPlatform::Android ? 120 : 144) : 60;
+          if (!s->preview_subscription_supported_ && s->applied_video_settings_.accepted)
+            applied_fps = s->applied_video_settings_.frame_rate;
         }
         sj["target_fps"] = target_fps;
         // Smart mode on a relay demands less than the saved choice above.
@@ -3623,8 +3639,12 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["effective_quality_preset"] = relay_throttled
             ? static_cast<int>(RelayQuality::kPreset)
             : static_cast<int>(ClampVideoQualityPreset(quality_preset));
-        sj["effective_target_fps"] =
-            relay_throttled ? std::min(target_fps, RelayQuality::kFrameRate) : target_fps;
+        if (applied_fps > 0) {
+          sj["effective_target_fps"] = applied_fps;
+        } else if (s->remote_platform_atomic_ != HostPlatform::Android) {
+          sj["effective_target_fps"] =
+              relay_throttled ? std::min(target_fps, RelayQuality::kFrameRate) : target_fps;
+        }
         MiniRtcConnectionStatus connection_status;
         core_snapshot::PrivacyReportSnapshot privacy_report;
         {
@@ -3670,6 +3690,8 @@ class FarlinkCoreEngine : public GuiRuntime {
         sj["credential_rejected"] = rejected;
         const auto remote_platform = s->remote_platform_atomic_.load();
         sj["platform"] = PlatformName(remote_platform);
+        if (remote_platform == HostPlatform::Android && connection_status == MiniRtcConnectionConnected)
+          sj["android_editor"] = s->android_editor_.load();
         if (connection_status == MiniRtcConnectionConnected && s->session_observability_) {
           const auto since = s->session_observability_->connected_since_epoch_ns.load(
               std::memory_order_relaxed);
@@ -4600,6 +4622,9 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void AttachVideoBridge(RemoteSession& session) {
     if (!session.GetVideoRenderer()) {
+#ifdef __APPLE__
+      if (session.true_color_444_) core_detail::PrepareSdr444Metal();
+#endif
       auto bridge = std::make_shared<core_detail::CoreVideoBridge>(
           session.remote_id_, video_cb_mutex_, video_cb_fn_,
           video_cb_user_data_);
@@ -4882,8 +4907,13 @@ class FarlinkCoreEngine : public GuiRuntime {
     const auto now = std::chrono::steady_clock::now();
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [_, s] : remote_sessions_) {
-      if (!s->peer_ || s->closing_ || !s->connection_established_ || !s->preview_subscription_supported_ ||
+      if (!s->peer_ || s->closing_ || !s->connection_established_ ||
           s->connection_status_ != MiniRtcConnectionConnected) continue;
+      if (!s->preview_subscription_supported_) {
+        std::lock_guard settings_lock(s->video_settings_mutex_);
+        if (!s->preview_subscription_supported_) SyncLiveVideoSettingsLocked(*s, s->peer_);
+        continue;
+      }
       if (s->hdr_enabled_ && s->hdr_request_id_ && !s->media_paused_for_file_only_) {
         const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(s->GetVideoRenderer());
         const auto video = renderer ? renderer->MediaOutput() : core_detail::CoreVideoBridge::Output{};

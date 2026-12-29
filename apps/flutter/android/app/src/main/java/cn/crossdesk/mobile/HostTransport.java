@@ -20,12 +20,14 @@ final class HostTransport implements AutoCloseable {
     private final Consumer<JSONObject> listener;
     private final Runnable failed;
     private volatile boolean closed, control;
+    private volatile int editor;
+    void editor(int id) { editor = id; }
     private long handle, interfacesAt;
     private final AtomicBoolean wakeQueued = new AtomicBoolean();
     private ScheduledFuture<?> poll; // Only touched on NativeSession.RTC.
     private boolean awaitingUi, ended;
 
-    HostTransport(Context context, String name, NativeSession signal,
+    HostTransport(Context context, String name, NativeSession signal, boolean preferHevc,
                   Consumer<JSONObject> listener, Runnable failed) {
         this.context = context;
         this.signal = signal;
@@ -37,7 +39,8 @@ final class HostTransport implements AutoCloseable {
                 NativeSession.refreshLocalInterfaces(context);
                 String path = context.getNoBackupFilesDir().getAbsolutePath();
                 synchronized (this) {
-                    handle = nStart(identity(), path, name, BuildConfig.RELEASE_VERSION);
+                    handle = nStart(identity(), path, name, BuildConfig.RELEASE_VERSION,
+                            preferHevc && HostHevc.available(), android.os.Build.VERSION.SDK_INT >= 33);
                 }
                 if (handle == 0) { fail(); return; }
                 interfacesAt = SystemClock.uptimeMillis() + 5000;
@@ -76,7 +79,7 @@ final class HostTransport implements AutoCloseable {
                 NativeSession.refreshLocalInterfaces(context);
                 interfacesAt = SystemClock.uptimeMillis() + 5000;
             }
-            String json = nTick(handle, identity(), control, awaitingUi);
+            String json = nTick(handle, identity(), control, awaitingUi, editor);
             if (json != null) {
                 JSONObject event = new JSONObject(json);
                 ended = event.has("end");
@@ -118,6 +121,24 @@ final class HostTransport implements AutoCloseable {
         return feedback;
     }
 
+    // No unbounded PCM backlog on the shared signaling/video executor. Never
+    // replay old game sounds in a burst after a network stall.
+    private final java.util.concurrent.atomic.AtomicInteger audioPending =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    void audio(byte[] data) {
+        if (closed || audioPending.get() >= 4) return;
+        final long captured = SystemClock.elapsedRealtime();
+        final byte[] pcm = data.clone();
+        audioPending.incrementAndGet();
+        NativeSession.RTC.execute(() -> {
+            try {
+                if (!closed && !ended && handle != 0 && SystemClock.elapsedRealtime() - captured < 50)
+                    nAudio(handle, identity(), pcm);
+            } finally { audioPending.decrementAndGet(); }
+        });
+    }
+
     private void wake() {
         // A new callback can shorten the pending deadline. The native queue
         // checks it again so early wakes cannot submit two frames together.
@@ -149,8 +170,9 @@ final class HostTransport implements AutoCloseable {
         });
     }
 
-    private static native long nStart(long identity, String directory, String name, String version);
-    private static native String nTick(long host, long identity, boolean control, boolean videoOnly);
+    private static native long nStart(long identity, String directory, String name, String version, boolean hevc, boolean text);
+    private static native void nAudio(long host, long identity, byte[] pcm);
+    private static native String nTick(long host, long identity, boolean control, boolean videoOnly, int editor);
     private static native int nNextTickUs(long host);
     private static native String nPassword(long host);
     private static native boolean nFrame(long host, ByteBuffer rgba, int w, int h, int stride);

@@ -51,6 +51,15 @@ final class HostInputSession {
         return w > 1 && h > 1 && now >= readyAt;
     }
 
+    boolean held(int vk) { return vk >= 0 && vk < keys.length && keys[vk]; }
+
+    boolean shift() { return keys[0x10] || keys[0xa0] || keys[0xa1]; }
+
+    boolean shortcut() {
+        return keys[0x11] || keys[0x12] || keys[0x5b] || keys[0x5c]
+                || keys[0xa2] || keys[0xa3] || keys[0xa4] || keys[0xa5];
+    }
+
     Navigation key(int vk, boolean down) {
         if (vk < 0 || vk >= keys.length || keys[vk] == down) return null;
         keys[vk] = down;

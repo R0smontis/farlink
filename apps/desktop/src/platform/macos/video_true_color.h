@@ -113,11 +113,15 @@ class MacTrueColorTexture {
     return output;
   }
 
+  bool Transfer(CVPixelBufferRef source, CVPixelBufferRef output) {
+    if (!transfer_ && VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return false;
+    return VTPixelTransferSessionTransferImage(transfer_, source, output) == noErr;
+  }
+
   CVPixelBufferRef Convert(CVPixelBufferRef source) {
-    if (!transfer_ && VTPixelTransferSessionCreate(nullptr, &transfer_) != noErr) return nullptr;
     auto output = Allocate(CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source));
     if (!output) return nullptr;
-    if (VTPixelTransferSessionTransferImage(transfer_, source, output) == noErr) return output;
+    if (Transfer(source, output)) return output;
     CFRelease(output);
     return nullptr;
   }

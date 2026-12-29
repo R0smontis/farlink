@@ -9,6 +9,23 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 void main() {
+  test('Android FPS reports the acknowledgement separately from intent', () {
+    final session = RemoteSessionState.fromJson({
+      'platform': 'android',
+      'target_fps': 120,
+      'supports_high_fps': true,
+      'max_fps': 120,
+    });
+    expect(session.negotiatedFrameRateLabel, isNull);
+    expect(session.maxFps, 120);
+    final limited = session.copyWith(effectiveTargetFps: 60);
+    expect(limited.negotiatedFrameRateLabel, '请求 120 / 已确认 60 fps');
+    expect(limited.targetFps, 120);
+    expect(limited.copyWith(platform: 'windows').negotiatedFrameRateLabel, isNull);
+    expect(limited.copyWith(effectiveTargetFps: 120).negotiatedFrameRateLabel,
+        '请求 120 / 已确认 120 fps');
+  });
+
   test('local snapshots keep the release suffix without inventing a version', () {
     expect(LocalDeviceState.fromJson({}).version, isEmpty);
     expect(const LocalDeviceState().versionLabel, '未知');

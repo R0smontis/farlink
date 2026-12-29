@@ -48,6 +48,7 @@ public final class HostInputService extends AccessibilityService {
     private StrokeDescription stroke;
     private IHostMirror direct;
     private boolean targeted, localPage;
+    private final boolean[] physical = new boolean[256];
     private long lastRouteAt;
     private String route;
     // Local, per-session diagnostic totals only. No screen contents,
@@ -68,17 +69,38 @@ public final class HostInputService extends AccessibilityService {
         return connected != null;
     }
 
-    static boolean begin(long ticket, boolean hostVisible) {
+    // Only an opaque number goes back to the controller. Never send editor
+    // contents, hint text, package names or even the selection.
+    private HostTransport editorPeer;
+    private static int nextEditor;
+    private int editor;
+
+    @Override public android.accessibilityservice.InputMethod onCreateInputMethod() {
+        return HostEditor.create(this);
+    }
+
+    void editorChanged(boolean focused) {
+        editor = 0;
+        if (editorPeer == null) return;
+        if (focused && !localPage && session != null) {
+            nextEditor = nextEditor == Integer.MAX_VALUE ? 1 : nextEditor + 1;
+            editor = nextEditor;
+        }
+        editorPeer.editor(editor);
+    }
+
+    static boolean begin(long ticket, boolean hostVisible, HostTransport peer) {
         HostInputService service = connected;
         if (service == null || ticket == 0 || service.session != null || !service.unlocked()) return false;
         service.session = new HostInputSession(ticket, SystemClock.uptimeMillis());
         service.lastRouteAt = service.session.startedAt;
         service.localPage = hostVisible;
+        service.editorPeer = peer;
         service.route = null;
         // Only optional physical keys need an app target. Failure to receive
         // package hints must never disable the approved gesture connection.
         service.direct = HostProjectionService.input(ticket);
-        if (service.direct != null && !service.listen(true)) service.direct = null;
+        if (!service.listen(true)) service.direct = null;
         service.received = service.completed = service.rejected = service.interrupted = 0;
         service.localDrops = service.displayDrops = 0;
         return service.session != null;
@@ -91,6 +113,7 @@ public final class HostInputService extends AccessibilityService {
         if (service == null || !service.owns(ticket) || service.localPage == visible) return;
         service.localPage = visible;
         if (visible) {
+            service.editorChanged(false);
             service.resetInput();
             service.route = null;
             service.setTarget(null);
@@ -129,19 +152,44 @@ public final class HostInputService extends AccessibilityService {
     static void key(long ticket, int vk, boolean down) {
         HostInputService service = connected;
         if (service == null || !service.owns(ticket) || !service.ready()) return;
+        if (vk < 0 || vk >= service.physical.length) return;
+        if (service.session.held(vk) == down) {
+            // Repeats are distinct down events on the reliable keyboard
+            // stream. Only repeat in an open editor, never repeat navigation.
+            if (down && service.editor != 0 && !service.session.shortcut()
+                    && HostTargetInput.keyCode(vk) != 0 && Build.VERSION.SDK_INT >= 33)
+                HostEditor.deliver(service, service.session, vk, null);
+            return;
+        }
         HostInputSession.Navigation action = service.session.key(vk, down);
         if (action != null) {
             service.navigate(action);
-        } else if (service.targeted && HostTargetInput.keyCode(vk) != 0) {
-            try { service.direct.key(vk, down); }
+            return;
+        }
+        if (HostTargetInput.keyCode(vk) == 0) return;
+        if (down && Build.VERSION.SDK_INT >= 33
+                && HostEditor.deliver(service, service.session, vk, null)) return;
+        // Games and non-editor surfaces may use the UID-scoped physical path.
+        // Release only keys that were actually delivered through this path.
+        if (service.targeted && (down ? !service.session.shortcut() : service.physical[vk])) {
+            try { service.physical[vk] = service.direct.key(vk, down) && down; }
             catch (RemoteException | RuntimeException unavailable) { service.setTarget(null); }
         }
+    }
+
+    static void text(long ticket, String text, int editor) {
+        HostInputService service = connected;
+        if (Build.VERSION.SDK_INT < 33 || service == null || !service.owns(ticket)
+                || (editor != 0 && editor != service.editor)
+                || text == null || text.isEmpty() || !service.ready()) return;
+        HostEditor.deliver(service, service.session, 0, text);
     }
 
     // The target comes exclusively from the local accessibility event, never
     // from the remote peer. Only a locally approved control ticket gets a binder.
     private void setTarget(String name) {
         targeted = false;
+        java.util.Arrays.fill(physical, false);
         if (direct == null) return;
         try { targeted = direct.target(name); }
         catch (RemoteException | RuntimeException unavailable) { direct = null; }
@@ -186,6 +234,8 @@ public final class HostInputService extends AccessibilityService {
         release();
         setTarget(null);
         direct = null;
+        editorChanged(false);
+        editorPeer = null;
         session = null;
         route = null;
         localPage = false;
@@ -198,7 +248,11 @@ public final class HostInputService extends AccessibilityService {
         try {
             AccessibilityServiceInfo info = getServiceInfo();
             if (info == null) return false;
-            info.eventTypes = active ? AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED : 0;
+            info.eventTypes = active && direct != null ? AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED : 0;
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (active) info.flags |= AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR;
+                else info.flags &= ~AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR;
+            }
             setServiceInfo(info);
             return true;
         } catch (RuntimeException disconnected) {

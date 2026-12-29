@@ -26,11 +26,16 @@ class _KeyboardController extends FarlinkController {
 
   final ForegroundShortcuts shortcuts;
   final wire = <(String, int, bool)>[];
+  final commits = <Map<String, dynamic>>[];
   final viewportFocus = <(String, bool)>[];
   final capture = <bool>[];
   final captureBindings = <int>[];
   @override
   Map<String, dynamic>? sendSessionMediaRequest(String remoteId, Map<String, dynamic> request) {
+    if (request['op'] == 'session_text') {
+      commits.add(request);
+      return {'ok': true};
+    }
     if (request['op'] != 'pointer_capture') return null;
     capture.add(request['enabled'] as bool);
     captureBindings.add(request['media_binding'] as int);
@@ -39,12 +44,13 @@ class _KeyboardController extends FarlinkController {
   final pointer = <(int, int)>[];
   bool get fullscreen => state.fullscreen;
 
-  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1, bool auto = false, bool menu = false}) {
+  void show({bool swap = false, bool watch = false, String id = _peer, int binding = 1, bool auto = false, bool menu = false, int? editor}) {
     final peer = RemoteSessionState(
       remoteId: id,
       displayName: 'Windows test fixture',
       status: 'connected',
-      platform: 'windows',
+      platform: editor == null ? 'windows' : 'android',
+      androidEditor: editor ?? 0,
       width: 1280,
       height: 720,
       ctrlCommandSwap: swap,
@@ -121,6 +127,58 @@ Future<void> _chord(WidgetTester tester, LogicalKeyboardKey modifier, LogicalKey
 
 void main() {
   const mac = TargetPlatformVariant({TargetPlatform.macOS});
+
+  testWidgets('desktop IME commits only the selected candidate into the same Android editor',
+      variant: const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}),
+      (tester) async {
+    final ctrl = _KeyboardController();
+    await _mount(tester, ctrl);
+    expect(tester.testTextInput.hasAnyClients, isFalse);
+    ctrl.show(editor: 7);
+    await tester.pump();
+    expect(tester.testTextInput.hasAnyClients, isTrue);
+    void edit(String text, [int? mark]) {
+      tester.testTextInput.updateEditingValue(TextEditingValue(
+        text: text, selection: TextSelection.collapsed(offset: text.length),
+        composing: mark == null ? TextRange.empty : TextRange(start: mark, end: text.length),
+      ));
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    edit('zhong', 0);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+    expect(ctrl.commits, isEmpty);
+    expect(ctrl.wire, isEmpty);
+    edit('中wen', 1);
+    edit('中文');
+    edit('中文');
+    await tester.pump();
+    expect(ctrl.commits.map((c) => c['text']), ['中', '文']);
+    expect(ctrl.commits.first, {
+      'op': 'session_text', 'media_binding': 1, 'editor': 7, 'text': '中',
+    });
+    await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+    expect(ctrl.wire, [(_peer, 8, true), (_peer, 8, false)]);
+    edit('中文pin', 2);
+    await tester.pump();
+    ctrl.show(editor: 8);
+    await tester.pump();
+    expect(ctrl.commitAndroidText(_peer, 1, 7, '旧'), isFalse);
+    edit('新');
+    await tester.pump();
+    expect(ctrl.commits.map((c) => c['text']), ['中', '文', '新']);
+    expect(ctrl.commits.last['editor'], 8);
+    ctrl.show(editor: 8, watch: true);
+    await tester.pump();
+    expect(tester.testTextInput.hasAnyClients, isFalse);
+    expect(ctrl.commitAndroidText(_peer, 1, 8, '拒绝'), isFalse);
+    ctrl.show(editor: 0, binding: 2);
+    await tester.pump();
+    ctrl.wire.clear();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyW);
+    expect(ctrl.wire, [(_peer, 0x57, true), (_peer, 0x57, false)]);
+  });
 
   test('function keys and consumer HID codes keep their own usage page', () {
     for (var n = 0; n < 12; n++) {

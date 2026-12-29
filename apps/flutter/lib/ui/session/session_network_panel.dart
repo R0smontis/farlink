@@ -28,6 +28,7 @@ typedef _NetworkReadout = ({
   double? playoutWaitMs,
   double? decodeTimeMs,
   int targetFps,
+  String? negotiatedFrameRateLabel,
   int qualityPreset,
   int bitrateCapBps,
   String videoFormat,
@@ -71,7 +72,8 @@ _NetworkReadout? _networkReadout(FarlinkAppState state) {
     pullStats: state.videoPullStats,
     playoutWaitMs: session.network.playoutWaitMs,
     decodeTimeMs: session.network.decodeTimeMs,
-    targetFps: session.targetFps,
+    targetFps: session.effectiveTargetFps ?? session.targetFps,
+    negotiatedFrameRateLabel: session.negotiatedFrameRateLabel,
     qualityPreset: session.qualityPreset,
     bitrateCapBps: session.bitrateCapBps,
     videoFormat: session.media.videoFormatLabel,
@@ -226,6 +228,7 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
       '实际路由: ${_channelLabel(s)} | 加密: ${sessionEncryptionLabel(s.encrypted, s.audioDataEncrypted)} | 连接时间: $durText',
       if (s.turnDetail case final turn?) '单次中转: $turn',
       '输出格式: ${s.videoFormat}',
+      if (s.negotiatedFrameRateLabel case final rate?) '帧率协商: $rate',
       '网络延时: 当前 $rttNow / 平均 $rttAvg / 最高 $rttMax',
       '帧率: ${formatVideoRates(s.receiveFps, s.fps, s.rasterFps, s.playoutWaitMs)} | 丢包率: ${s.videoLoss != null ? '${(s.videoLoss! * 100).toStringAsFixed(1)}%' : '0.0%'} | 带宽占用: ${formatBitrateBps(s.videoBitrateBps, empty: '未知')}',
       if (s.pullStats case final stats?) formatVideoPullStats(stats),
@@ -671,6 +674,8 @@ class _SessionNetworkPanelState extends ConsumerState<SessionNetworkPanel> {
                             ),
                           ),
                           divider(),
+                          if (s.negotiatedFrameRateLabel case final rate?)
+                            metricRow('帧率协商', rate),
                           if (s.receiveFps case final fps?)
                             metricRow('接收帧率', '$fps fps'),
                           metricRow('解码输出', s.fps > 0 || s.receiveFps != null

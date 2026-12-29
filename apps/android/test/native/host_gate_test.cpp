@@ -78,10 +78,30 @@ int main() {
       assert(stopped.Stop().token == 42);
     }
 
+    Gate media;
+    assert(media.Connect(lan, 1, "controller"));
+    media.Receive(lan, 1, kControlStream, handshake);
+    assert(!media.AudioPeer().token);
+    const auto mute = R"({"type":2,"audio_capture":false})";
+    media.Receive(lan, 1, kControlStream, mute);
+    assert(!media.OpenInput(false) && !media.AudioPeer().token);
+    auto unmute = R"({"type":2,"audio_capture":true})";
+    media.Receive(!lan, 1, kControlStream, unmute);
+    media.Receive(lan, 2, kControlStream, unmute);
+    media.Receive(lan, 1, kKeyboardStream, unmute);
+    assert(!media.AudioPeer().token);
+    media.Receive(lan, 1, kControlStream, unmute);
+    assert(media.AudioPeer().token == 1 && !media.OpenInput(true));
+    media.BeginLocalStop();
+    assert(!media.AudioPeer().token);
     Gate viewer;
     assert(viewer.Connect(lan, 1, "controller"));
     viewer.Receive(lan, 1, kControlStream, handshake);
     assert(!viewer.OpenInput(false) && !viewer.OpenInput(true));
+    RemoteAction text{};
+    text.type = text_input;
+    text.text = "游戏 🎮\n测试";
+    viewer.Receive(lan, 1, kKeyboardStream, text.to_json());
     viewer.Receive(lan, 1, kMouseStream, down);
     assert(viewer.Take().events.empty());
 
@@ -107,6 +127,30 @@ int main() {
     assert(host.Take().events.empty());
     assert(host.OpenInput(true));
     assert(host.Take().events.empty());
+    host.Receive(lan, 1, kControlStream, text.to_json());
+    host.Receive(lan, 1, kDataStream, text.to_json());
+    host.Receive(lan, 2, kKeyboardStream, text.to_json());
+    host.Receive(lan, 1, kKeyboardStream, R"({"type":13,"text":"A\u0000B"})");
+    host.Receive(lan, 1, kKeyboardStream, R"({"type":13,"text":true})");
+    host.Receive(lan, 1, kKeyboardStream, R"({"type":13,"text":")" +
+                 std::string(kMaxTextInputBytes + 1, 'a') + R"("})");
+    assert(host.Take().events.empty());
+    host.Receive(lan, 1, kKeyboardStream, text.to_json());
+    const auto typed = host.Take().events;
+    assert(typed.size() == 1 && typed[0].flag == -3 && typed[0].text == text.text);
+    auto composed = nlohmann::json::parse(text.to_json());
+    for (auto bad : nlohmann::json::array({0, -1, 1.5, "7", 2147483648LL, nullptr})) {
+      composed["editor"] = bad;
+      host.Receive(lan, 1, kKeyboardStream, composed.dump());
+    }
+    assert(host.Take().events.empty());
+    composed["editor"] = 19;
+    host.Receive(lan, 1, kKeyboardStream, composed.dump());
+    const auto commit = host.Take().events;
+    assert(commit.size() == 1 && commit.front().value == 19 && commit.front().text == text.text);
+    text.text.assign(kMaxTextInputBytes, 's');
+    host.Receive(lan, 1, kKeyboardStream, text.to_json());
+    assert(host.Take().events[0].text == text.text);
     host.Receive(lan, 1, kFileStream, home);
     host.Receive(lan, 1, kDataStream, down);
     host.Receive(lan, 2, kMouseStream, down);

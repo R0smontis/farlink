@@ -177,6 +177,20 @@ jobs:
           xmake r remote_preview_test
           xmake r shell_drag_test
 
+      - name: Check capture cadence after encoder backpressure
+        working-directory: deps/submodules/minirtc
+        run: |
+          xcrun clang++ -std=c++20 -Isrc -Isrc/api -Isrc/media/resolution_adapter -Isrc/transport \
+            tests/mfr_fps_priority_test.cpp -o "$RUNNER_TEMP/frame-cadence"
+          "$RUNNER_TEMP/frame-cadence"
+
+      - name: Verify macOS 4:4:4 texture conversion and buffer lifetime
+        run: |
+          xcrun clang++ -std=c++20 -fobjc-arc -Icore/farlink_core/src \
+            core/farlink_core/src/macos_sdr_444.mm core/farlink_core/tests/macos_sdr_444_test.mm \
+            -framework Foundation -framework CoreVideo -framework Metal -o "$RUNNER_TEMP/metal-444"
+          "$RUNNER_TEMP/metal-444"
+
       - name: Verify macOS video notifications during menu tracking
         working-directory: apps/flutter/macos
         run: |

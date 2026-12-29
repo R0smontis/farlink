@@ -71,6 +71,7 @@ final class HostTargetInput {
     static int keyCode(int vk) {
         if (vk >= 0x41 && vk <= 0x5a) return KeyEvent.KEYCODE_A + vk - 0x41;
         if (vk >= 0x30 && vk <= 0x39) return KeyEvent.KEYCODE_0 + vk - 0x30;
+        if (vk >= 0x60 && vk <= 0x69) return KeyEvent.KEYCODE_NUMPAD_0 + vk - 0x60;
         return switch (vk) {
             case 0x08 -> KeyEvent.KEYCODE_DEL;
             case 0x0d -> KeyEvent.KEYCODE_ENTER;
@@ -80,6 +81,22 @@ final class HostTargetInput {
             case 0x27 -> KeyEvent.KEYCODE_DPAD_RIGHT;
             case 0x28 -> KeyEvent.KEYCODE_DPAD_DOWN;
             case 0x2e -> KeyEvent.KEYCODE_FORWARD_DEL;
+            case 0xba -> KeyEvent.KEYCODE_SEMICOLON;
+            case 0xbb -> KeyEvent.KEYCODE_EQUALS;
+            case 0xbc -> KeyEvent.KEYCODE_COMMA;
+            case 0xbd -> KeyEvent.KEYCODE_MINUS;
+            case 0xbe -> KeyEvent.KEYCODE_PERIOD;
+            case 0xbf -> KeyEvent.KEYCODE_SLASH;
+            case 0xc0 -> KeyEvent.KEYCODE_GRAVE;
+            case 0xdb -> KeyEvent.KEYCODE_LEFT_BRACKET;
+            case 0xdc -> KeyEvent.KEYCODE_BACKSLASH;
+            case 0xdd -> KeyEvent.KEYCODE_RIGHT_BRACKET;
+            case 0xde -> KeyEvent.KEYCODE_APOSTROPHE;
+            case 0x6a -> KeyEvent.KEYCODE_NUMPAD_MULTIPLY;
+            case 0x6b -> KeyEvent.KEYCODE_NUMPAD_ADD;
+            case 0x6d -> KeyEvent.KEYCODE_NUMPAD_SUBTRACT;
+            case 0x6e -> KeyEvent.KEYCODE_NUMPAD_DOT;
+            case 0x6f -> KeyEvent.KEYCODE_NUMPAD_DIVIDE;
             case 0x10, 0xa0 -> KeyEvent.KEYCODE_SHIFT_LEFT;
             case 0xa1 -> KeyEvent.KEYCODE_SHIFT_RIGHT;
             default -> KeyEvent.KEYCODE_UNKNOWN;

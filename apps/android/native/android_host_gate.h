@@ -35,6 +35,7 @@ class Gate {
     int flag;
     float x, y;
     int value;
+    std::string text{};
   };
   struct State {
     Peer peer;
@@ -84,6 +85,12 @@ class Gate {
     std::lock_guard lock(mutex_);
     return streaming_ && state_.ready && !state_.closed ? state_.peer : Peer{};
   }
+  // Audio may be shared in view-only mode, but only during a live
+  // stream. The controller may mute a locally granted stream, never start capture.
+  Peer AudioPeer() {
+    std::lock_guard lock(mutex_);
+    return streaming_ && state_.ready && !state_.closed && audio_ ? state_.peer : Peer{};
+  }
   bool OpenInput(bool allowed) {
     std::lock_guard lock(mutex_);
     // The first frame fixes the maximum permission for this invitation.
@@ -101,7 +108,8 @@ class Gate {
   void Receive(bool lan, uint64_t token, std::string_view stream, std::string_view data) {
     if (data.empty() || data.size() > 128 * 1024) return;
     const bool control = stream == kControlStream;
-    if (!control && (data.size() > 2048 ||
+    const bool keys = stream == kKeyboardStream;
+    if (!control && (data.size() > (keys ? kMaxTextInputBytes * 6 + 128 : 2048) ||
         (stream != kDataStream && stream != kKeyboardStream && stream != kMouseStream))) return;
     std::lock_guard lock(mutex_);
     if (!Match(lan, token) || state_.closed || (!control && !input_)) return;
@@ -117,6 +125,10 @@ class Gate {
         state_.watch = true;
         input_ = false;
         state_.events.clear();
+      } else if (data.size() <= 128 && type->is_number_integer() &&
+                 *type == static_cast<int>(audio_capture) && msg.contains("audio_capture") &&
+                 msg["audio_capture"].is_boolean()) {
+        audio_ = msg["audio_capture"].get<bool>();
       } else if (streaming_ && data.size() <= 1024 && type->is_number_integer() &&
                  *type == static_cast<int>(video_settings)) {
         RemoteAction request{};
@@ -134,14 +146,24 @@ class Gate {
       }
       return;
     }
-    // Restrict input decoding to two bounded packets. Do not construct arbitrary
+    // Restrict input decoding to bounded input packets. Do not construct arbitrary
     // RemoteAction variants (file operations, launch commands, etc.) here.
     using nlohmann::json;
     const auto packet = json::parse(data.begin(), data.end(), nullptr, false);
     if (!packet.is_object()) return;
     const auto type = packet.find("type");
     if (type == packet.end() || !type->is_number_integer()) return;
-    if (*type == static_cast<int>(mouse) && stream != kKeyboardStream) {
+    if (keys && *type == static_cast<int>(text_input)) {
+      const auto value = packet.find("text");
+      if (value == packet.end() || !value->is_string()) return;
+      const auto& text = value->get_ref<const std::string&>();
+      if (text.empty() || text.size() > kMaxTextInputBytes ||
+          text.find('\0') != std::string::npos) return;
+      if (packet.contains("editor") && !Integer(packet, "editor", 1, INT32_MAX)) return;
+      Push({-3, 0, 0, packet.value("editor", 0), text});
+    } else if (data.size() > 2048) {
+      return;
+    } else if (*type == static_cast<int>(mouse) && stream != kKeyboardStream) {
       const auto m = packet.find("mouse");
       if (m == packet.end() || !m->is_object() || !Integer(*m, "flag", 0, wheel_horizontal) ||
           !Integer(*m, "s", -12000, 12000)) return;
@@ -186,7 +208,7 @@ class Gate {
   }
   std::mutex mutex_;
   State state_;
-  bool input_ = false;
+  bool input_ = false, audio_ = true;
   bool control_permitted_ = false;
   bool streaming_ = false;
 };

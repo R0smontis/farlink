@@ -6,6 +6,9 @@
 #include <mutex>
 #include <optional>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <libyuv.h>
 #include "android_host_gate.h"
 #include "android_lan_host.h"
@@ -24,9 +27,9 @@ class Host {
   };
 
  public:
-  Host(const std::string& directory, std::string name, std::string version)
-      : name_(std::move(name)), version_(std::move(version)),
-        lan_(directory, name_,
+  Host(const std::string& directory, std::string name, std::string version, bool hevc, bool text)
+      : name_(std::move(name)), version_(std::move(version)), supports_text_(text),
+        lan_(directory, name_, hevc,
              [this](uint64_t token, const std::string& label) {
                if (!gate->Connect(true, token, label)) lan_.Disconnect(token);
              },
@@ -75,6 +78,20 @@ class Host {
     return true;
   }
 
+  // Called only on NativeSession.RTC. Never submit to a newly connected peer
+  // with the same public ID, nor before the first approved picture.
+  void Audio(MiniRtcPeerPtr* identity, const char* pcm, size_t size) {
+    if (!streaming_ || !pcm || (size != 960 && size != 1920)) return;
+    const auto peer = gate->AudioPeer();
+    if (!peer.token || !Connected(peer, identity)) return;
+    auto send = [&](MiniRtcPeerPtr* rtc, const std::string& id) {
+      MiniRtcAudioFrame audio{pcm, size, static_cast<uint64_t>(MiniRtcGetSystemTimeMicros(rtc))};
+      MiniRtcSendAudioFrameToPeer(rtc, &audio, kAudioStream, id.data(), id.size());
+    };
+    if (peer.lan) lan_.WithPeer(peer.token, send);
+    else send(identity, peer.label);
+  }
+
   SurfaceFrames surface;
 
   std::string Password() const { return lan_.Password(); }
@@ -86,7 +103,7 @@ class Host {
     configured_ = true;
   }
 
-  json Tick(MiniRtcPeerPtr* identity, bool allow_control, bool video_only = false) {
+  json Tick(MiniRtcPeerPtr* identity, bool allow_control, bool video_only, int editor) {
     if (video_only) {
       if (!surface_active_ || !streaming_) return {};
       const auto peer = gate->StreamingPeer();
@@ -118,6 +135,16 @@ class Host {
       return update;
     }
     if (!prompted_) {
+      auto codec = [&](MiniRtcPeerPtr* rtc, const std::string& id) {
+        hevc_ = MiniRtcIsHevc420Enabled(rtc, id.c_str());
+      };
+      if (peer.lan) {
+        if (!lan_.WithPeer(peer.token, codec)) return {{"end", "closed"}};
+      } else {
+        codec(identity, peer.label);
+      }
+      surface.SetHevc(hevc_);
+      update["hevc"] = hevc_;
       prompted_ = true;
       update["peer"] = peer.label;
       update["watch"] = state.watch;
@@ -136,6 +163,20 @@ class Host {
       state.events.clear();
     }
 
+    // Do not expose any editor metadata. Re-send on failure, independently
+    // of whether the user is moving or the encoder is producing frames.
+    if (streaming_ && supports_text_) {
+      const int active = controlling_ && allow_control && editor > 0 ? editor : 0;
+      if (active != editor_) {
+        const auto message = json{{"type", "android_editor"}, {"editor", active}}.dump();
+        auto send = [&](MiniRtcPeerPtr* rtc, const std::string& id) {
+          if (MiniRtcSendReliableDataFrameToPeer(rtc, message.data(), message.size(),
+                  kControlStream, id.data(), id.size()) == 0) editor_ = active;
+        };
+        if (peer.lan) lan_.WithPeer(peer.token, send);
+        else send(identity, peer.label);
+      }
+    }
     // Only verified, locally approved captures reach these queues. Admit
     // exclusively this peer and open input after the first successful send.
     bool fresh = false;
@@ -205,8 +246,10 @@ class Host {
       repeat_ = now + std::chrono::milliseconds(result == 0 && now - *arrival_ > std::chrono::seconds(2) ? 250 : 40);
     }
     if (controlling_) {
-      for (const auto& e : state.events)
-        update["input"].push_back({e.flag, e.x, e.y, e.value});
+      for (const auto& e : state.events) {
+        if (e.flag == -3) update["input"].push_back({e.flag, e.text, e.value});
+        else update["input"].push_back({e.flag, e.x, e.y, e.value});
+      }
     }
     return update;
   }
@@ -240,21 +283,39 @@ class Host {
       const auto& frame = *encoded;
       if (!Information(rtc, id, frame.width, frame.height, frame.enhanced ? "Shizuku Surface" :
                        "MediaProjection Surface", frame.enhanced)) {
-        surface.Feedback(frame.generation, 0, true);
+        surface.Feedback(frame.generation, 0, true, false);
         return;
       }
       if (rtc_fps_ != frame.fps && MiniRtcUpdateVideoSettings(rtc, id.data(), id.size(),
               MiniRtcVideoQualityHigh, frame.fps,
               MiniRtcVideoDegradationPreference::MaintainResolution) == 0)
         rtc_fps_ = frame.fps;
-      MiniRtcEncodedH264 packet{frame.bytes.data(), frame.bytes.size(),
+      MiniRtcEncodedVideo packet{{frame.bytes.data(), frame.bytes.size(),
           static_cast<uint32_t>(frame.width), static_cast<uint32_t>(frame.height),
-          frame.captured_us, frame.idr};
+          frame.captured_us, frame.idr}, hevc_ ? MiniRtcVideoCodec::H265 : MiniRtcVideoCodec::H264};
       MiniRtcEncoderFeedback feedback{};
-      const int result = MiniRtcSendEncodedH264ToPeer(rtc, &packet, display_.c_str(),
+      const int result = MiniRtcSendEncodedVideoToPeer(rtc, &packet, display_.c_str(),
           id.data(), id.size(), &feedback);
       surface.Feedback(frame.generation, feedback.target_bitrate_bps,
-                       feedback.request_idr || result < 0);
+                       feedback.request_idr || result < 0, result == 0);
+#ifdef __ANDROID__
+      // Aggregate counters only. Distinguish codec output, local queue
+      // pressure and transport backpressure without tracing every frame.
+      if (result == 0) ++sent_;
+      else ++blocked_;
+      if (frame.idr) ++syncs_;
+      if (feedback.request_idr) ++requests_;
+      const auto now = Clock::now();
+      if (now - report_at_ >= std::chrono::seconds(5)) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - report_at_).count();
+        __android_log_print(ANDROID_LOG_INFO, "HostSurface",
+            "Send %lldms fps=%d sent=%d blocked=%d sync=%d requested=%d overflow=%d targetKbps=%d",
+            static_cast<long long>(ms), frame.fps, sent_, blocked_, syncs_, requests_,
+            surface.TakeOverflows(), feedback.target_bitrate_bps / 1000);
+        sent_ = blocked_ = syncs_ = requests_ = 0;
+        report_at_ = now;
+      }
+#endif
       status = result < 0 ? -1 : result;
     };
     if (peer.lan) {
@@ -273,12 +334,20 @@ class Host {
       auto info = MakeHostInformation(name_, {{"Android", 0, 0, w, h}}, false,
                                       version_, HostPlatform::Android);
       info.i.supports_video_settings = true;
+      info.i.supports_text_input = supports_text_;
       info.i.supports_high_fps = high_fps;
       std::snprintf(info.i.capture_method, sizeof(info.i.capture_method), "%s", method);
       auto message = info.to_json();
       FreeRemoteAction(info);
       if (MiniRtcSendReliableDataFrameToPeer(rtc, message.data(), message.size(),
             kControlStream, id.data(), id.size()) != 0) return false;
+      RemoteAction codec{};
+      codec.type = video_codec_status;
+      std::snprintf(codec.vcs.encoder, sizeof(codec.vcs.encoder), "%s",
+          hevc_ ? "MediaCodec (H.265)" : "Android (H.264)");
+      const auto status = codec.to_json();
+      MiniRtcSendReliableDataFrameToPeer(rtc, status.data(), status.size(),
+                                        kControlStream, id.data(), id.size());
       width_ = w;
       height_ = h;
       method_ = method;
@@ -298,6 +367,10 @@ class Host {
     return MiniRtcSendVideoFrameToPeer(rtc, &frame, display_.c_str(), id.data(), id.size()) == 0;
   }
 
+#ifdef __ANDROID__
+  Clock::time_point report_at_ = Clock::now();
+  int sent_ = 0, blocked_ = 0, syncs_ = 0, requests_ = 0;
+#endif
   std::string name_, version_, address_;
   const std::string display_ = MakeDisplayStreamId(0);
   Clock::time_point check_address_{}, repeat_{}, next_change_{}, settings_deadline_{};
@@ -308,7 +381,9 @@ class Host {
   Picture writing_, pending_, current_;
   std::string method_;
   int width_ = 0, height_ = 0, failures_ = 0, rtc_fps_ = 60;
-  bool surface_active_ = false;
+  const bool supports_text_;
+  int editor_ = 0;
+  bool hevc_ = false, surface_active_ = false;
   bool queued_ = false, prompted_ = false, admitted_ = false;
   bool streaming_ = false, controlling_ = false, watch_reported_ = false;
   LanHost lan_;

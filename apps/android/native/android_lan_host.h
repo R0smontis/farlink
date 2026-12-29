@@ -34,10 +34,10 @@ class LanHost {
       std::function<void(uint64_t, std::string_view, std::string_view)>;
 
  public:
-  LanHost(std::string directory, std::string name,
+  LanHost(std::string directory, std::string name, bool hevc,
           std::function<void(uint64_t, const std::string&)> incoming,
           std::function<void(uint64_t)> closed, Receive receive)
-      : incoming_(std::move(incoming)),
+      : hevc_(hevc), incoming_(std::move(incoming)),
         closed_(std::move(closed)),
         receive_(std::move(receive)),
         manager_(PrivateDirectory(directory), MakeHooks()) {
@@ -220,7 +220,7 @@ class LanHost {
   };
 
   static Manager::Prepared PreparePeer(const SessionPtr& session,
-                                       Receive receive) {
+                                       Receive receive, bool hevc) {
     auto callbacks = std::make_shared<Callbacks>(session, std::move(receive));
     MiniRtcParams params{};
     params.user_id = session->local_id.c_str();
@@ -245,7 +245,7 @@ class LanHost {
     auto destroy = [](MiniRtcPeerPtr* peer) { MiniRtcDestroyPeer(&peer); };
     std::unique_ptr<MiniRtcPeerPtr, decltype(destroy)> peer(
         MiniRtcCreatePeerWithVideoCodec(&params, nullptr,
-                                        MiniRtcVideoCodec::H264),
+                                        hevc ? MiniRtcVideoCodec::H265 : MiniRtcVideoCodec::H264),
         destroy);
     const auto display = MakeDisplayStreamId(0);
     if (!peer || MiniRtcAddVideoStream(peer.get(), display.c_str()) != 0 ||
@@ -270,8 +270,8 @@ class LanHost {
       if (!ready_ || !session->incoming || active_)
         throw std::runtime_error("Android LAN host unavailable");
       active_ = session;
-      return [session, receive = receive_]() mutable {
-        return PreparePeer(session, std::move(receive));
+      return [session, receive = receive_, hevc = hevc_]() mutable {
+        return PreparePeer(session, std::move(receive), hevc);
       };
     };
     hooks.attached = [](const SessionPtr&) {};
@@ -312,6 +312,7 @@ class LanHost {
     return hooks;
   }
 
+  const bool hevc_;
   std::function<void(uint64_t, const std::string&)> incoming_;
   std::function<void(uint64_t)> closed_;
   Receive receive_;

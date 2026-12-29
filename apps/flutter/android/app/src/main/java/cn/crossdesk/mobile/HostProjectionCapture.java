@@ -1,6 +1,7 @@
 package cn.crossdesk.mobile;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -34,6 +35,13 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     private static final String TAG = "HostProjection";
 
     private final Context context;
+    private final boolean hevc;
+    private final HostCapturePlan.Recovery recovery = new HostCapturePlan.Recovery();
+    private volatile long inputAt = -10000;
+    void noteInput() { inputAt = SystemClock.elapsedRealtime(); }
+
+    private final HostCapturePlan.Pressure pressure = new HostCapturePlan.Pressure();
+    private final java.util.Set<String> failedEncoders = new java.util.HashSet<>();
     private final Handler worker;
     private final long ticket;
     private final HostProjectionService.Listener listener;
@@ -46,12 +54,14 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     private Display display;
     private Context window;
     private MediaProjection projection;
+    private HostPlaybackAudio playback;
+    private boolean audioRequested;
     private VirtualDisplay mirror;
     private ImageReader reader;
     private volatile HostEnhancement enhancement;
     private HostSurfaceEncoder encoder;
     private long generation;
-    private boolean compatibility, needsSync;
+    private boolean compatibility, needsSync, periodicKeyframes;
     private int maximumFps = 60;
     private float panelHz;
     private final java.util.Set<Integer> cappedMirrorRates = new java.util.HashSet<>();
@@ -61,18 +71,19 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
             new java.util.LinkedHashMap<>();
     private int contentWidth, contentHeight;
     private int screenWidth, screenHeight, density, rotation;
-    private boolean verified;
+    private volatile boolean verified;
     private boolean framePending;
     private long nextFrameUs;
     private int quality = 2, requestedFps = 60, frameRate = 30;
     private boolean profileChanged;
     private final java.util.List<MediaCodecInfo.VideoCapabilities> encoders = new java.util.ArrayList<>();
 
-    HostProjectionCapture(Context context, Handler worker, long ticket,
+    HostProjectionCapture(Context context, Handler worker, long ticket, boolean hevc,
             HostProjectionService.Listener listener, BooleanSupplier stopping, Consumer<String> stop) {
         this.context = context;
         this.worker = worker;
         this.ticket = ticket;
+        this.hevc = hevc;
         this.listener = listener;
         this.stopping = stopping;
         this.stop = stop;
@@ -97,17 +108,28 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
 
     IHostMirror input() { return enhancement == null ? null : enhancement.input(); }
 
-    void open(Intent grant) {
+    void open(Intent grant, boolean enhanced, boolean audio) {
         if (stopping.getAsBoolean()) return;
         try {
             display = displays.getDisplay(Display.DEFAULT_DISPLAY);
             if (!unlocked()) return;
             findEncoders();
+            worker.postDelayed(checkPressure, 2000);
             if (Build.VERSION.SDK_INT >= 30) {
                 window = context.createDisplayContext(display)
                         .createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION, null);
             }
-            if (grant == null) {
+            if (grant != null) {
+                projection = context.getSystemService(MediaProjectionManager.class)
+                        .getMediaProjection(Activity.RESULT_OK, grant);
+                if (projection == null) {
+                    stop.accept("permission_denied");
+                    return;
+                }
+                projection.registerCallback(callback, worker);
+                audioRequested = audio && Build.VERSION.SDK_INT >= 29;
+            }
+            if (enhanced) {
                 enhancement = new HostEnhancement(context, worker, () -> {
                     if (stopping.getAsBoolean()) return;
                     try {
@@ -121,19 +143,46 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
                 enhancement.bind();
                 return;
             }
-            projection = context.getSystemService(MediaProjectionManager.class)
-                    .getMediaProjection(Activity.RESULT_OK, grant);
-            if (projection == null) {
-                stop.accept("permission_denied");
-                return;
-            }
-            projection.registerCallback(callback, worker);
             displays.registerDisplayListener(this, worker);
             configure();
         } catch (RuntimeException failure) {
             Log.w(TAG, "Cannot acquire projection", failure);
             stop.accept("projection_failed");
         }
+    }
+
+    // Poll on the capture thread. UI_HIDDEN is a normal part of every
+    // connection and must never reduce the selected quality.
+    private final Runnable checkPressure = this::checkPressure;
+
+    private void checkPressure() {
+        if (stopping.getAsBoolean()) return;
+        try {
+            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+            context.getSystemService(ActivityManager.class).getMemoryInfo(memory);
+            boolean hot = Build.VERSION.SDK_INT >= 29 &&
+                    power.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE;
+            long now = SystemClock.elapsedRealtime();
+            if (pressure.sample(memory.lowMemory || hot, now)) {
+                Log.w(TAG, "Capture pressure limit=" + pressure.limited()
+                        + " lowMemory=" + memory.lowMemory + " thermal=" + hot);
+                profileChanged = true;
+                configure();
+            } else if (verified && encoder != null) {
+                switch (recovery.check(now, pressure.limited() || now - inputAt < 5000)) {
+                    case SYNC -> encoder.requestSync();
+                    case RESTART -> {
+                        Log.w(TAG, "Reattaching stalled capture surface");
+                        closeSurface();
+                        configure();
+                    }
+                    default -> { }
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            Log.w(TAG, "Pressure sample unavailable");
+        }
+        worker.postDelayed(checkPressure, 2000);
     }
 
     private void selectRefreshRate() {
@@ -172,8 +221,8 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
 
     @SuppressWarnings("deprecation")
     void configure() {
-        if (stopping.getAsBoolean() || (projection == null &&
-                (enhancement == null || !enhancement.ready()))) return;
+        if (stopping.getAsBoolean() ||
+                (enhancement != null ? !enhancement.ready() : projection == null)) return;
         try {
             if (!unlocked()) return;
             int w, h, dpi;
@@ -216,6 +265,11 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
                 density = dpi;
                 rotation = turn;
             }
+            if (verified && audioRequested && !stopping.getAsBoolean()) {
+                audioRequested = false;
+                playback = new HostPlaybackAudio(projection, () -> verified && !stopping.getAsBoolean(),
+                        listener::onAudio, listener::onAudioFailed);
+            }
             if (resume && reader != null) scheduleFrame(reader);
             if (resume && encoder != null && needsSync) encoder.requestSync();
         } catch (RuntimeException failure) {
@@ -226,25 +280,38 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
 
     private void configureEncoder(int w, int h, int dpi, int turn) {
         int target = Math.min(maximumFps, requestedFps);
+        int tier = pressure.limited() ? Math.min(quality, 1) : quality;
+        if (pressure.limited()) target = Math.min(target, 60);
         HostCapturePlan plan = compatibility ? null :
-                HostCapturePlan.surface(w, h, quality, target, this::supportsSurface);
+                HostCapturePlan.surface(w, h, tier, target, this::supportsSurface);
         // Emulators and software-only devices can also use Surface
         // input, but keep their previous 1080p/30 compatibility budget.
         boolean useSoftware = !compatibility && plan == null && !software.isEmpty();
         if (useSoftware) plan = HostCapturePlan.compatibility(w, h, quality);
-        if (plan == null || !useSurface(plan, dpi, turn, useSoftware)) {
-            plan = HostCapturePlan.select(w, h, quality, target, this::canEncode);
+        if (plan == null || !useSurface(plan, dpi, turn, useSoftware, w, h, tier, target)) {
+            // The negotiated RTP payload cannot change without a fresh offer.
+            // Never feed AVC bytes into a running HEVC session.
+            if (hevc) {
+                stop.accept("hevc_failed");
+                frameRate = 30;
+                return;
+            }
+            plan = HostCapturePlan.select(w, h, tier, target, this::canEncode);
             if (reader == null || plan.width != reader.getWidth() || plan.height != reader.getHeight()
                     || dpi != density || turn != rotation || frameRate != plan.fps) {
                 useReader(plan, dpi);
             }
         }
-        frameRate = plan.fps;
+        frameRate = encoder == null ? plan.fps : encoder.plan.fps;
     }
 
     // Check each input format independently. A Surface-only codec cannot
     // establish the safe resolution for the CPU fallback.
     private void findEncoders() {
+        if (hevc) {
+            surfaces.putAll(HostHevc.encoders());
+            return;
+        }
         try {
             for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
                 if (!codec.isEncoder()) continue;
@@ -274,9 +341,10 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     }
 
     private boolean supportsSurface(int w, int h, int fps) {
-        for (MediaCodecInfo.VideoCapabilities caps : surfaces.values()) {
+        for (var codec : surfaces.entrySet()) {
             try {
-                if (caps.areSizeAndRateSupported(w, h, fps)) return true;
+                if (!failedEncoders.contains(candidate(codec.getKey(), w, h, fps))
+                        && codec.getValue().areSizeAndRateSupported(w, h, fps)) return true;
             } catch (RuntimeException ignored) { }
         }
         return false;
@@ -322,7 +390,24 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
         }
     }
 
-    private boolean useSurface(HostCapturePlan plan, int dpi, int turn, boolean useSoftware) {
+    private static String candidate(String name, int w, int h, int fps) {
+        return name + ":" + w + "x" + h + "@" + fps;
+    }
+
+    private boolean useSurface(HostCapturePlan plan, int dpi, int turn, boolean useSoftware,
+                               int w, int h, int tier, int target) {
+        // Never retry the same encoder and geometry in a loop if the vendor
+        // reports changing capabilities during a reconfiguration.
+        for (int attempt = 0; plan != null && attempt < 12; attempt++) {
+            if (trySurface(plan, dpi, turn, useSoftware)) return true;
+            if (!hevc) break;
+            plan = HostCapturePlan.surface(w, h, tier, target, this::supportsSurface);
+        }
+        compatibility = true;
+        return false;
+    }
+
+    private boolean trySurface(HostCapturePlan plan, int dpi, int turn, boolean useSoftware) {
         boolean mirrorPaced = enhancement != null
                 && !cappedMirrorRates.contains(plan.fps)
                 && plan.mirrorPaces(panelHz, display.getMode().getRefreshRate());
@@ -333,12 +418,15 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
         closeSurface();
         for (var codec : (useSoftware ? software : surfaces).entrySet()) {
             HostSurfaceEncoder next;
+            String key = candidate(codec.getKey(), plan.width, plan.height, plan.fps);
+            if (failedEncoders.contains(key)) continue;
             try {
                 if (!codec.getValue().areSizeAndRateSupported(plan.width, plan.height, plan.fps)) continue;
                 next = HostSurfaceEncoder.open(worker, plan, codec.getKey(), ++generation,
-                        mirrorPaced, this);
+                        mirrorPaced, hevc, !periodicKeyframes && !useSoftware, this);
             } catch (IOException | RuntimeException unavailable) {
-                Log.w(TAG, "Surface encoder unavailable: " + codec.getKey(), unavailable);
+                failedEncoders.add(key);
+                Log.w(TAG, "Surface encoder unavailable: " + key, unavailable);
                 continue;
             }
             try {
@@ -351,7 +439,6 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
             needsSync = true;
             return true;
         }
-        compatibility = true;
         return false;
     }
 
@@ -362,6 +449,7 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
                 needsSync = true;
                 return 0;
             }
+            recovery.output(SystemClock.elapsedRealtime());
             if (needsSync && kind != HostSurfaceEncoder.SYNC) {
                 source.requestSync();
                 return 0;
@@ -385,7 +473,14 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
 
     @Override public void failed(HostSurfaceEncoder source) {
         if (stopping.getAsBoolean() || encoder != source) return;
-        compatibility = true;
+        if (source.onDemand) {
+            // Retry the same hardware and size once with a finite GOP.
+            periodicKeyframes = true;
+        } else {
+            failedEncoders.add(candidate(source.name, source.plan.width, source.plan.height, source.plan.fps));
+            compatibility = !hevc;
+        }
+        closeSurface();
         profileChanged = true;
         configure();
     }
@@ -457,6 +552,8 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     }
 
     void close() {
+        verified = false;
+        if (playback != null) release(playback::close);
         worker.removeCallbacksAndMessages(null);
         release(() -> displays.unregisterDisplayListener(this));
         if (projection != null) release(() -> projection.unregisterCallback(callback));

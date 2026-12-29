@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory(prefix='crossdesk-android-protocol-') as tempor
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-pthread',
                     '-I' + str(ANDROID / 'native'),
                     '-I' + str(ROOT / 'deps/submodules/minirtc/src/media/mediacodec'),
+                    '-I' + str(ROOT / 'deps/submodules/minirtc/src/transport'),
                     str(ANDROID / 'test/native/surface_frames_test.cpp'),
                     '-o', str(surface_test)], check=True)
     subprocess.run([str(surface_test)], check=True, timeout=10)
@@ -37,5 +38,5 @@ with tempfile.TemporaryDirectory(prefix='crossdesk-android-protocol-') as tempor
     subprocess.run([str(video_test)], check=True, timeout=10)
 print('PASS: Android host admission, session isolation and absolute input')
 print('PASS: Android video settings / desktop wire round-trip and native network fields')
-print('PASS: Surface AVC headers, overflow recovery and codec generation isolation')
+print('PASS: Surface AVC/HEVC headers, overflow recovery and codec generation isolation')
 print('PASS: long video latency, invalid clocks, latest-frame rendering and shutdown')
