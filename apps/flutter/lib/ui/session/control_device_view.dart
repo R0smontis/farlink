@@ -122,7 +122,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   int _lockGeneration = 0;
   bool _altPointer = false;
   bool _invertGameY = false;
-  Timer? _resumeGamePointer;
+  bool _altClicked = false;
+  Timer? _altHoverGuard;
   Timer? _menuCursorTimer;
   final _altButtons = <int>{};
   (String, int?, bool)? _sentCapture;
@@ -141,25 +142,26 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         return;
       }
     }
-    _cancelGameResume();
-    if (!active && !_autoLockEscaped && _canFocusViewport &&
+    _cancelAltHoverGuard();
+    if (active) {
+      _altClicked = false;
+    } else if (!_altClicked && !_autoLockEscaped && _canFocusViewport &&
         defaultTargetPlatform == TargetPlatform.macOS &&
         session?.platform == 'windows' && session?.cursorMode != 1) {
-      // The host may still be showing the last Alt-menu sample. Keep the
-      // pointer relative for the two 60 ms polls plus one frame of slack,
-      // instead of sending the old absolute menu point into the camera.
-      _resumeGamePointer = Timer(const Duration(milliseconds: 180), () {
-        _resumeGamePointer = null;
-        if (mounted) _syncPointerLockAndCursor();
+      // A bare Alt release can precede the game's warp by two cursor polls.
+      // Ignore only stray hover coordinates during that handoff. A native
+      // lock would itself warp the pointer even if the menu stayed open.
+      _altHoverGuard = Timer(const Duration(milliseconds: 180), () {
+        _altHoverGuard = null;
       });
     }
     setState(() => _altPointer = active);
     _syncPointerLockAndCursor();
   }
 
-  void _cancelGameResume() {
-    _resumeGamePointer?.cancel();
-    _resumeGamePointer = null;
+  void _cancelAltHoverGuard() {
+    _altHoverGuard?.cancel();
+    _altHoverGuard = null;
   }
 
   // Windows reports plain hiding (software menus and idle video players)
@@ -261,8 +263,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     final mode = session?.cursorMode ?? 0;
     final menu = _mayShowMenuCursor(session);
     final manual = mode == 1;
-    if (manual || !interactive || !_canFocusViewport || _annotating || _autoLockEscaped) {
-      _cancelGameResume();
+    if (manual || !interactive || !_canFocusViewport || _annotating ||
+        _autoLockEscaped || hostCursor.hiddenByHost) {
+      _cancelAltHoverGuard();
     }
     if (!menu) {
       _menuCursorTimer?.cancel();
@@ -318,7 +321,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         !_altHeld &&
         session.supportsRelativeMouse &&
         !_autoLockEscaped &&
-        (hostCursor.hiddenByHost || _resumeGamePointer != null) &&
+        hostCursor.hiddenByHost &&
         (_pointerInsideSurface || _pointerLocked) &&
         !_idleAutoHideSuppressed;
 
@@ -630,7 +633,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _togglePinnedToolbar() => setState(() => _pinToolbar = !_pinToolbar);
 
   void _releaseInput() {
-    _cancelGameResume();
+    _cancelAltHoverGuard();
     _suspendedModifiers.clear();
     _commandStrokes.clear();
     _remoteKeys.clear();
@@ -1393,7 +1396,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_controller.mounted) {
       _controller.setSessionClosePromptHandler(null);
     }
-    _cancelGameResume();
+    _cancelAltHoverGuard();
     _menuCursorTimer?.cancel();
     FarlinkNativeBridge.setPointerLockHandlers();
     FarlinkNativeBridge.setSystemKeyCaptureHandler(null);
@@ -2081,7 +2084,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                       _syncPointerLockAndCursor();
                     }
                   }
+                  if (isHover && _altHoverGuard != null) return;
                   if (!isHover) {
+                    _cancelAltHoverGuard();
                     _resumeSuspendedModifiers();
                   }
                   // While native pointer lock is active, relative deltas arrive
@@ -2093,6 +2098,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                     if (session.menuCursor) _showMenuCursor();
                   }
                   if (_altPointer && isRemoteButtonDown(flag)) {
+                    _altClicked = true;
                     _altButtons.add(flag);
                   }
                   ctrl.sendMouse(

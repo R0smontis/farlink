@@ -85,6 +85,13 @@ int main() {
     moves.Sent(7500 + i * 80, 600 + i * 10, 540);
     ok &= !hidden(7510 + i * 80, 601 + i * 10, 4);
   }
+  // Alt frees a captured pointer. A menu click may hide the OS cursor
+  // again without moving it. The click location must stay absolute.
+  ok &= hidden(8000, 960, 4, true);
+  moves.Sent(8010, 1500, 540);
+  evidence.Shown(4, 1500, 540, 8020);
+  ok &= !moves.Recentered(4, 1500, 540, 960, 540, 8030);
+  ok &= !hidden(8040, 1500, 4) && !hidden(8100, 1500, 4);
   // Endfield / ZZZ: a single warp, then the engine holds within one pixel.
   evidence.Shown(4, 342, 130, 8200);
   ok &= evidence.Observe(4, false, 959, 539, 960, 540, 8260, {});

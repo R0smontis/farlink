@@ -309,8 +309,70 @@ void main() {
     },
   );
 
+  for (final menu in [RemoteCursorState.initial, _hidden]) {
+    testWidgets(
+      'Alt click keeps a ${menu.renderMode} Windows menu free until the game captures again',
+      variant: const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.windows}),
+      (tester) async {
+        final view = _Viewer(tester);
+        await view.mount(_game);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+        view.ctrl.publish(RemoteCursorState.initial);
+        await tester.pump();
+        const item = Offset(780, 450);
+        await view.move(item);
+        await tester.sendEventToBinding(view.mouse.down(item));
+        await tester.sendEventToBinding(view.mouse.up());
+        view.ctrl.publish(menu);
+        await tester.pump();
+        expect(view.ctrl.absolute, containsAllInOrder([1, 2]));
+        view.ctrl.absolute.clear();
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+        await tester.pump();
+        // Even a single native lock warps the pointer, regardless of what
+        // the final state is after the next Windows cursor sample.
+        expect(view.locks, [true, false]);
+        expect(view.ctrl.captures, [false, true, false]);
+        expect(view.ctrl.absolute, isEmpty);
+        await view.move(item + const Offset(3, 1));
+        expect(view.ctrl.absolute, [0]);
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(view.locks, [true, false]);
+        view.expectCursor(SystemMouseCursors.basic, 'default');
+        view.ctrl.publish(_game);
+        await tester.pump();
+        expect(view.locks, [true, false, true]);
+        expect(view.ctrl.captures, [false, true, false, true]);
+        await view.delta();
+        expect(view.ctrl.relative, [(5.0, -7.0)]);
+      },
+    );
+  }
+
   testWidgets(
-    'manual selection cancels Alt recapture even if smart is restored',
+    'a click after bare Alt release immediately resumes absolute menu input',
+    variant: mac,
+    (tester) async {
+      final view = _Viewer(tester);
+      await view.mount(_game);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altRight);
+      view.ctrl.publish(RemoteCursorState.initial);
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altRight);
+      await tester.pump();
+      view.ctrl.absolute.clear();
+      await view.move(_point + const Offset(1, 0));
+      expect(view.ctrl.absolute, isEmpty);
+      await tester.sendEventToBinding(view.mouse.down(_point));
+      await tester.sendEventToBinding(view.mouse.up());
+      await view.move(_point + const Offset(2, 0));
+      expect(view.ctrl.absolute, [1, 2, 0]);
+      expect(view.locks, [true, false]);
+    },
+  );
+
+  testWidgets(
+    'manual selection cancels Alt hover protection even if smart is restored',
     variant: mac,
     (tester) async {
       final view = _Viewer(tester);
@@ -321,15 +383,17 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       view.expectCursor(SystemMouseCursors.basic, 'default');
       await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
-      expect(view.ctrl.captures.last, isTrue);
+      expect(view.ctrl.captures.last, isFalse);
       view.ctrl.setCursorMode(1);
       expect(view.ctrl.captures.last, isFalse);
       await tester.pump();
       view.ctrl.setCursorMode(0);
       await tester.pump();
+      view.ctrl.absolute.clear();
       await view.move(const Offset(450, 350));
+      expect(view.ctrl.absolute, [0]);
       await tester.pump(const Duration(milliseconds: 200));
-      expect(view.locks, [true, false, true, false]);
+      expect(view.locks, [true, false]);
       view.expectCursor(SystemMouseCursors.basic, 'default');
     },
   );

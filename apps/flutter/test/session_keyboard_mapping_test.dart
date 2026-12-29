@@ -350,11 +350,11 @@ void main() {
     expect(ctrl.capture.last, isFalse);
     await tester.sendKeyUpEvent(_option);
     await tester.pump();
-    expect(ctrl.capture.last, isTrue);
+    expect(ctrl.capture.last, isFalse);
     ctrl.pointer.clear();
     await tester.sendEventToBinding(mouse.hover(const Offset(840, 520)));
     expect(ctrl.pointer, isEmpty);
-    // A genuine menu that remains visible must regain absolute control.
+    // No speculative lock while waiting for a host capture report.
     await tester.pump(const Duration(milliseconds: 200));
     expect(ctrl.capture.last, isFalse);
     await tester.sendEventToBinding(mouse.hover(const Offset(880, 520)));
