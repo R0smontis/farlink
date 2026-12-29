@@ -308,7 +308,7 @@ void main() {
   );
 
   testWidgets(
-    'Windows device list keeps offline artwork and independent detail and preference actions',
+    'Windows device list keeps offline artwork and detail action without a preferences shortcut',
     (tester) async {
       final taps = <String>[];
       await _mount(
@@ -316,7 +316,6 @@ void main() {
         AllDevicesPage(
           onShowDeviceInfo: (device, _) => taps.add('info ${device.id}'),
           onOpenDevice: (device) => taps.add('open ${device.id}'),
-          onEditPreferences: (device) => taps.add('edit ${device.id}'),
         ),
       );
       final row = find.widgetWithText(AllDevicesCardRow, 'Laptop');
@@ -336,9 +335,9 @@ void main() {
       expect(_art('dev_info_clicked'), findsOneWidget);
       await mouse.up();
       await tester.pumpAndSettle();
-      await tester.tap(find.descendant(of: row, matching: _art('setting')));
+      expect(find.descendant(of: row, matching: _art('setting')), findsNothing);
       await tester.tap(row);
-      expect(taps, ['info mac', 'edit mac', 'open mac']);
+      expect(taps, ['info mac', 'open mac']);
       await mouse.removePointer();
     },
     variant: _windows,

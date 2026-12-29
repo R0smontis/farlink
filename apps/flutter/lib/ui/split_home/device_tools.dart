@@ -19,7 +19,10 @@ enum DeviceTool {
 
   static const visible = 4;
   static const offline = [wake, files, watch, ports, copy, shutdown, reboot];
-  static List<DeviceTool> defaults(bool online) => online ? values : offline;
+  static const wakeable = [shutdown, wake, reboot, files, watch, ports, copy];
+
+  static List<DeviceTool> defaults(bool online, {bool showPowerTools = false}) =>
+      online ? values : showPowerTools ? wakeable : offline;
 
   static List<DeviceTool> restore(bool online, String? stored) {
     final byName = values.asNameMap();

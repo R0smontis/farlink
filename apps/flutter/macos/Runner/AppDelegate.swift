@@ -36,6 +36,10 @@ class AppDelegate: FlutterAppDelegate {
     _ sender: NSApplication,
     hasVisibleWindows flag: Bool
   ) -> Bool {
+    if let main = mainFlutterWindow as? MainFlutterWindow,
+       main.nativePlugin?.reopenSharedSession(above: main) == true {
+      return false
+    }
     showMainWindow()
     return false
   }

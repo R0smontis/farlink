@@ -918,12 +918,13 @@ class FarlinkNativeBridge {
 
   static Future<int?> openSessionWindow({
     required String title,
+    bool independentIcon = false,
     double width = 1120,
     double height = 700,
     double? x,
     double? y,
   }) async {
-    if (!_supportsSecondaryViews) return null;
+    if (!_supportsSecondaryViews && defaultTargetPlatform != TargetPlatform.linux) return null;
     final engineId = PlatformDispatcher.instance.engineId;
     if (defaultTargetPlatform == TargetPlatform.windows && engineId == null) {
       return null;
@@ -932,6 +933,7 @@ class FarlinkNativeBridge {
       return await _channel.invokeMethod<int>('openSessionWindow', {
         if (engineId != null) 'engineId': engineId,
         'title': title,
+        'independentIcon': independentIcon,
         'width': width,
         'height': height,
         if (x != null) 'x': x,
@@ -943,7 +945,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> setSessionWindowTitle(String title) async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    if (!(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) return;
     try {
       await _channel.invokeMethod<void>('setSessionWindowTitle', {
         'title': title,
@@ -970,7 +972,7 @@ class FarlinkNativeBridge {
 
 
   static Future<void> closeSessionWindow() async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    if (!(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) return;
     try {
       await _channel.invokeMethod<void>('closeSessionWindow');
     } on MissingPluginException {
@@ -979,7 +981,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> focusSessionWindow() async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    if (!(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) return;
     try {
       await _channel.invokeMethod<void>('focusSessionWindow');
     } on MissingPluginException {
@@ -988,7 +990,7 @@ class FarlinkNativeBridge {
   }
 
   static Future<void> setSessionFullscreen(bool enabled) async {
-    if (!(Platform.isMacOS || Platform.isWindows)) return;
+    if (!(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) return;
     try {
       await _channel.invokeMethod<void>('setSessionFullscreen', {
         'enabled': enabled,

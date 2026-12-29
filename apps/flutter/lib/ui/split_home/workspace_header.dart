@@ -477,9 +477,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
             '远程开机',
             HomeGlyph.wakeMenu,
             'power',
-            windows
-                ? () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id)
-                : () => ctrl.wakeDevice(device.wakeMac),
+            () => ctrl.wakeDevice(device.wakeMac, deviceId: device.id),
           ),
         if (!windows) rename,
         if (widget.onEditPreferences case final edit?)
@@ -507,12 +505,14 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
                   : windows
                   ? 24
                   : 22,
-              constraints: isMac ? const BoxConstraints(minHeight: 20) : null,
-              padding: isMac
+              constraints: isMac ? const BoxConstraints(minHeight: 20, minWidth: 50) : null,
+              padding: isMac && isOnline
                   ? const EdgeInsets.only(left: 6, right: 10)
                   : const EdgeInsets.symmetric(horizontal: 8),
               decoration: BoxDecoration(
-                color: isOnline ? tokens.badgeDarkBg : tokens.softButtonBg,
+                color: isOnline ? tokens.badgeDarkBg
+                    : isMac && ShadTheme.of(context).brightness == Brightness.light
+                    ? const Color(0xffe5e5e5) : tokens.softButtonBg,
                 borderRadius: BorderRadius.circular(
                   windows
                       ? 12
@@ -523,6 +523,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   if ((!isMac && !windows) || isOnline)
                     Container(
@@ -537,7 +538,7 @@ class _WorkspaceHeaderState extends ConsumerState<WorkspaceHeader>
                     width: windows
                         ? (isOnline ? 4 : 0)
                         : isMac
-                        ? (isOnline ? 3 : 4)
+                        ? (isOnline ? 3 : 0)
                         : 5,
                   ),
                   Text(

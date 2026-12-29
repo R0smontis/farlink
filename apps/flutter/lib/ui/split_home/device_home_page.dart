@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../../core/desktop_wake.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
@@ -17,6 +18,7 @@ import '../widgets/home_icon.dart';
 import '../widgets/windows_home_svg.dart';
 import 'device_sessions.dart';
 import 'device_tools.dart';
+import 'device_wake.dart';
 import 'macos_quick_launch.dart';
 import 'windows_home_layout.dart';
 
@@ -27,7 +29,7 @@ bool get _compactPreview => _macPreview || WindowsHome.enabled;
 /// 1. Large rounded dark desktop preview card (`进入桌面 →` or offline Wake button)
 /// 2. The desktop toolbar has independent orders for online and offline devices:
 ///    - Online: `关机 | 重启 | 观看模式 | 文件传输 | ⊞`
-///    - Offline: `远程开机 | 文件传输(禁用) | 观看模式(禁用) | 端口映射(禁用) | ⊞`
+///    - Wakeable Mac preview: 关机 | 远程开机 | 重启 | 文件传输 | ⊞
 /// 3. `快速启动` section: a grid of application icons ending in the `添加` tile
 class DeviceHomePage extends ConsumerWidget {
   const DeviceHomePage({
@@ -82,12 +84,18 @@ class DeviceHomePage extends ConsumerWidget {
         device.connected ||
         (device.lan && !device.presenceKnown);
     final preferred = isOnline ? onlineTools : offlineTools;
-    final order = preferred ?? DeviceTool.defaults(isOnline);
+    final canWake = ref.watch(
+      farlinkControllerProvider.select((s) => s.canWake(device)),
+    );
+    final inactiveQuickLaunch = !isOnline && (canWake || _macPreview);
+    final order = preferred ?? DeviceTool.defaults(
+      isOnline, showPowerTools: _macPreview && canWake,
+    );
     final actions = DeviceTool.actions(
       device: device,
       online: isOnline,
       powerSupported: powerSupported,
-      canWake: ctrl.canWakeDevice(device),
+      canWake: canWake,
       onShutdown: onShutdown,
       onReboot: onReboot,
       onWatch: onWatchMode,
@@ -131,6 +139,21 @@ class DeviceHomePage extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               DeviceSessions(device: device, key: ValueKey(device.id)),
+              if (!isOnline)
+                ListenableBuilder(
+                  listenable: ctrl.desktopWake,
+                  builder: (context, _) {
+                    final wake = ctrl.desktopWake[device.id];
+                    if (wake == null || wake.seconds > 0) return const SizedBox.shrink();
+                    return WakeTroubleshooting(
+                      progress: wake,
+                      onDismiss: () => ctrl.desktopWake.dismiss(device.id),
+                      onError: () {
+                        if (context.mounted) ctrl.emitToast('无法打开问题反馈页面', isError: true);
+                      },
+                    );
+                  },
+                ),
               // 1 + 2. Unified Preview Card + Seamless Bottom Toolbar
               DecoratedBox(
                 position: _compactPreview
@@ -163,15 +186,8 @@ class DeviceHomePage extends ConsumerWidget {
                         onEnterDesktop: connected
                             ? () => ctrl.showSessionWindow(device)
                             : onEnterDesktop,
-                        onWake:
-                            device.presenceKnown &&
-                                !isOnline &&
-                                ctrl.canWakeDevice(device)
-                            ? () => ctrl.wakeDevice(
-                                device.wakeMac,
-                                deviceId: device.id,
-                              )
-                            : null,
+                        wake: ctrl.desktopWake,
+                        onWake: !isOnline ? actions[DeviceTool.wake] : null,
                       ),
                       // Seamless integrated horizontal toolbar
                       Container(
@@ -227,16 +243,24 @@ class DeviceHomePage extends ConsumerWidget {
                 ),
               ),
 
-              SizedBox(height: WindowsHome.enabled ? 16 : 30),
+              SizedBox(height: WindowsHome.enabled ? 16 : _macPreview && !isOnline ? 28 : 30),
 
               // 3. 快速启动 section
-              _QuickLaunchSection(
-                items: quickItems,
-                onLaunch: (item) => onLaunchQuickItem != null
-                    ? onLaunchQuickItem!(item)
-                    : onEnterDesktop(),
-                onRemove: (item) => ctrl.removeQuickLaunch(device.id, item.id),
-                onAdd: onAddQuickLaunch,
+              IgnorePointer(
+                ignoring: inactiveQuickLaunch,
+                child: Opacity(
+                  opacity: inactiveQuickLaunch ? .5 : 1,
+                  child: _QuickLaunchSection(
+                    key: ValueKey((device.id, isOnline)),
+                    compactIcons: _macPreview && inactiveQuickLaunch,
+                    items: quickItems,
+                    onLaunch: (item) => onLaunchQuickItem != null
+                        ? onLaunchQuickItem!(item)
+                        : onEnterDesktop(),
+                    onRemove: (item) => ctrl.removeQuickLaunch(device.id, item.id),
+                    onAdd: onAddQuickLaunch,
+                  ),
+                ),
               ),
             ],
           ),
@@ -252,6 +276,7 @@ class _DesktopPreviewArea extends StatefulWidget {
     required this.device,
     required this.isOnline,
     required this.onEnterDesktop,
+    required this.wake,
     required this.onWake,
   });
 
@@ -259,6 +284,7 @@ class _DesktopPreviewArea extends StatefulWidget {
   final bool isOnline;
   final bool connected;
   final VoidCallback onEnterDesktop;
+  final DesktopWakeRequests wake;
   final VoidCallback? onWake;
 
   @override
@@ -358,12 +384,23 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               child: Opacity(
                 opacity: widget.isOnline
                     ? (hovered ? 0.92 : 0.98)
-                    : (_compactPreview ? 0.92 : 0.45),
+                    : (_macPreview ? 1 : _compactPreview ? 0.92 : 0.45),
                 child: wallpaper,
               ),
             ),
         if (widget.connected)
           const ColoredBox(color: Color(0x53000000))
+        else if (_macPreview && !widget.isOnline && hasThumb)
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0x6bffffff), Color(0x62ffffff), Color(0x37949494)],
+                stops: [0, .55, 1],
+              ),
+            ),
+          )
         else if (windows && widget.isOnline)
           const Positioned(
             left: 0,
@@ -496,80 +533,27 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
               ),
             ),
           )
-        else if (windows && widget.onWake != null)
-          Center(
-            child: AnimatedScale(
-              scale: pressed
-                  ? .96
-                  : hovered
-                  ? 1.04
-                  : 1,
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 100),
-              child: Image.asset(
-                'assets/windows_icons/win_home_remote_boot_normal.png',
-                width: 90,
-                height: 90,
-                semanticLabel: '远程开机',
-                errorBuilder: (_, _, _) => const DecoratedBox(
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: Color(0xFFF5F6FF),
-                  ),
-                  child: SizedBox.square(
-                    dimension: 88,
-                    child: Center(
-                      child: HomeIcon(
-                        HomeGlyph.restartPreview,
-                        size: 28,
-                        width: 27,
-                        semanticLabel: '远程开机',
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          )
-        else if (!_compactPreview || widget.onWake != null)
-          Center(
-            child: AnimatedContainer(
-              duration: feedback,
-              curve: Curves.easeOutCubic,
-              width: 54,
-              height: 54,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: hovered && widget.onWake != null
-                    ? const Color(0xFFFFFFFF)
-                    : const Color(0xF2FFFFFF),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x28000000),
-                    blurRadius: 12,
-                    offset: Offset(0, 3),
-                  ),
-                ],
-              ),
-              child: const HomeIcon(
-                HomeGlyph.restartPreview,
-                size: 28,
-                width: 27,
-                semanticLabel: '远程开机',
-              ),
-            ),
+        else
+          ListenableBuilder(
+            listenable: widget.wake,
+            builder: (_, _) {
+              final seconds = widget.wake[widget.device.id]?.seconds ?? 0;
+              if (widget.onWake == null && seconds == 0) {
+                return const SizedBox.shrink();
+              }
+              return DeviceWakeButton(
+                key: ValueKey(widget.device.id),
+                seconds: seconds,
+                windows: windows,
+                onWake: () => widget.onWake?.call(),
+              );
+            },
           ),
       ],
     );
 
     return GestureDetector(
-      onTap: widget.connected
-          ? null
-          : widget.isOnline
-          ? widget.onEnterDesktop
-          : (widget.onWake ?? widget.onEnterDesktop),
+      onTap: !widget.connected && widget.isOnline ? widget.onEnterDesktop : null,
       child: Container(
         key: WindowsHome.enabled
             ? const ValueKey('windows-desktop-preview')
@@ -893,13 +877,16 @@ const _quickLaunchIconSize = 64.0;
 /// adds one, and 应用管理 turns each icon into a remove button.
 class _QuickLaunchSection extends StatefulWidget {
   const _QuickLaunchSection({
+    super.key,
     required this.items,
+    required this.compactIcons,
     required this.onLaunch,
     required this.onRemove,
     required this.onAdd,
   });
 
   final List<QuickLaunchItem> items;
+  final bool compactIcons;
   final ValueChanged<QuickLaunchItem> onLaunch;
   final ValueChanged<QuickLaunchItem> onRemove;
   final VoidCallback onAdd;
@@ -922,11 +909,12 @@ class _QuickLaunchSectionState extends State<_QuickLaunchSection> {
         _QuickLaunchTile(
           key: ValueKey(item.id),
           item: item,
+          compact: widget.compactIcons,
           managing: managing,
           onTap: () => managing ? widget.onRemove(item) : widget.onLaunch(item),
         ),
       if (!managing)
-        _QuickLaunchTile(onTap: widget.onAdd, empty: widget.items.isEmpty),
+        _QuickLaunchTile(onTap: widget.onAdd, empty: widget.items.isEmpty, compact: widget.compactIcons),
     ];
 
     Widget manageButton(WidgetState? state) {
@@ -1030,12 +1018,14 @@ class _QuickLaunchTile extends StatefulWidget {
   const _QuickLaunchTile({
     super.key,
     this.item,
+    required this.compact,
     this.managing = false,
     this.empty = false,
     required this.onTap,
   });
 
   final QuickLaunchItem? item;
+  final bool compact;
   final bool managing;
   final bool empty;
   final VoidCallback onTap;
@@ -1076,7 +1066,7 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
       children: [
         if (item == null)
           SizedBox.square(
-            dimension: empty ? 48 : _quickLaunchIconSize,
+            dimension: empty || widget.compact ? 48 : _quickLaunchIconSize,
             child: Center(
               child: HomeIcon(
                 HomeGlyph.addApp,
@@ -1094,6 +1084,11 @@ class _QuickLaunchTileState extends State<_QuickLaunchTile> {
                     : tokens.textPrimary,
               ),
             ),
+          )
+        else if (widget.compact)
+          SizedBox.square(
+            dimension: 48,
+            child: FittedBox(child: _QuickLaunchIcon(iconBase64: item.iconBase64)),
           )
         else if (_compactPreview)
           _QuickLaunchIcon(iconBase64: item.iconBase64)

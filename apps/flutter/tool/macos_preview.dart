@@ -12,5 +12,12 @@ void main() {
     throw UnsupportedError('Use flutter run -d macos --debug.');
   }
   WidgetsFlutterBinding.ensureInitialized();
-  runWidget(PreviewApp(controller: PreviewController(toolbarDemo: true)));
+  runWidget(
+    PreviewApp(
+      controller: PreviewController(
+        toolbarDemo: true,
+        offlineDemo: const bool.fromEnvironment('PREVIEW_OFFLINE'),
+      ),
+    ),
+  );
 }

@@ -214,6 +214,8 @@ jobs:
           flags=(-swift-version 5 -F "$fw" -Xlinker -rpath -Xlinker "$fw")
           swiftc "${flags[@]}" macos/Runner/{HomeToolbar,HomeToolbarPanels,FarlinkTextureMailbox}.swift macos/RunnerTests/HomeToolbarCheck.swift -o "$RUNNER_TEMP/toolbar-test"
           "$RUNNER_TEMP/toolbar-test"
+          swiftc -swift-version 5 macos/Runner/SessionDock.swift macos/RunnerTests/SessionDockCheck.swift -o "$RUNNER_TEMP/session-dock-test"
+          "$RUNNER_TEMP/session-dock-test"
           swiftc "${flags[@]}" macos/Runner/{FarlinkTextureMailbox,FarlinkVideoTexture}.swift macos/RunnerTests/FarlinkVideoTextureCheck.swift -o "$RUNNER_TEMP/surface-test"
           "$RUNNER_TEMP/surface-test"
           swiftc "${flags[@]}" macos/Runner/ConnectionHistoryWindow.swift test/connection_history_store_test.swift -o "$RUNNER_TEMP/history-test"

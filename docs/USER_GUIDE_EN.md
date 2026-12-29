@@ -180,11 +180,14 @@ If a manually deployed environment lacks FUSE, or container/system permissions p
 
 On macOS, paste into a local folder in Finder; existing files are preserved by adding a numbered suffix to conflicting names.
 
-On Windows, the main window and remote control windows use separate taskbar groups, so you can switch to or minimize either window independently. Closing the main window leaves the remote control window and its connections running; reopen the main window from the system tray. The remote control button appears only while the session window is present; use the main window's button to pin the application.
+### Session windows and remote wake
 
-On Linux, the main and remote control windows use different application grouping IDs on X11, XWayland, and native Wayland. Taskbar presentation depends on the desktop environment and its grouping settings. Closing the main window keeps remote connections running; reopen it from the system tray. Use the main application's launcher for pinning.
+The main window and remote control share an icon by default. To separate them, enable the independent Dock or taskbar icon in **Settings → General**. This preference is local and takes effect the next time a control window opens.
 
-On macOS, CrossDesk keeps one application icon in the Dock. The main and remote control windows can be switched and minimized independently and do not automatically merge into native window tabs. Closing the main window keeps the Dock icon while another window is visible or minimized, and remote connections continue running. Once all windows are closed, the application remains in the menu bar, where you can reopen the main window.
+- On macOS, clicking the shared Farlink icon brings the control window in front of the main window. A separate control icon returns you to the active session and exits when it closes. The menu bar icon still opens the main window.
+- Windows can assign the control window its own taskbar group. Linux opens a separate window in independent mode. Grouping depends on the desktop environment.
+
+For an offline computer with a saved wake address or an online account router, click the power button on the wallpaper or **Remote Wake**. The 40-second countdown continues across pages and ends when the computer comes online. If it stays offline, check standby power, Wake on LAN settings for the BIOS and wired adapter, and the router binding. Device preferences remain accessible from the menu next to the device name.
 
 Network statistics show the host encoder and controller decoder actually in use, including software fallback. These details can help diagnose video performance. “—” means the information is unavailable or the host version does not support reporting it.
 

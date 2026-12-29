@@ -870,6 +870,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 value: state.closeToTray,
                 onChanged: ctrl.setCloseToTray,
               ),
+            _WinSwitchRow(
+              icon: windows ? HomeGlyph.menuWindow : null,
+              indentWithoutIcon: true,
+              title: local.platform == 'macos'
+                  ? '控制窗口使用独立程序坞图标'
+                  : '控制窗口使用独立任务栏图标',
+              subtitle: '关闭时与主界面共用图标。下次打开控制窗口时生效。',
+              value: state.independentSessionIcon,
+              onChanged: ctrl.setIndependentSessionIcon,
+            ),
             if (!windows) confirmClose,
             _WinSwitchRow(
               indentWithoutIcon: true,

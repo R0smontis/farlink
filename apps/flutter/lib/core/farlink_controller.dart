@@ -11,6 +11,7 @@ import 'package:window_manager/window_manager.dart';
 import '../theme/farlink_theme.dart';
 import 'app_access_lock.dart';
 import 'control_activity.dart';
+import 'desktop_wake.dart';
 import 'farlink_ffi.dart';
 import 'farlink_models.dart';
 import 'foreground_shortcuts.dart';
@@ -233,6 +234,7 @@ class FarlinkAppState {
     this.statsOverlayShowLabels = false,
     this.skipCloseSessionConfirm = false,
     this.closeToTray = true,
+    this.independentSessionIcon = false,
     this.activeTextureId,
     this.videoPullStats,
     this.pendingError,
@@ -300,6 +302,7 @@ class FarlinkAppState {
   final bool statsOverlayShowLabels;
   final bool skipCloseSessionConfirm;
   final bool closeToTray;
+  final bool independentSessionIcon;
   final int? activeTextureId;
   final VideoPullStats? videoPullStats;
   final ConnectErrorReport? pendingError;
@@ -334,6 +337,16 @@ class FarlinkAppState {
       }
     }
     return devices.first;
+  }
+
+  bool canWake(DeviceEntry device) {
+    if (const {'android', 'ios', 'ipados'}.contains(device.platform.toLowerCase())) return false;
+    if (device.wakeMac.isNotEmpty) return true;
+    final acct = snapshot.account;
+    return device.fromAccount &&
+        acct.signedIn &&
+        acct.routerOnline &&
+        device.id.isNotEmpty;
   }
 
   RemoteSessionState? get activeSession => _resolveActiveSession();
@@ -554,6 +567,7 @@ class FarlinkAppState {
     bool? statsOverlayShowLabels,
     bool? skipCloseSessionConfirm,
     bool? closeToTray,
+    bool? independentSessionIcon,
     int? activeTextureId,
     bool clearTextureId = false,
     VideoPullStats? videoPullStats,
@@ -616,6 +630,7 @@ class FarlinkAppState {
       skipCloseSessionConfirm:
           skipCloseSessionConfirm ?? this.skipCloseSessionConfirm,
       closeToTray: closeToTray ?? this.closeToTray,
+      independentSessionIcon: independentSessionIcon ?? this.independentSessionIcon,
       activeTextureId: clearTextureId
           ? null
           : (activeTextureId ?? this.activeTextureId),
@@ -660,7 +675,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         if (Platform.isMacOS) {
           unawaited(FarlinkNativeBridge.setCloseToTray(state.closeToTray));
         }
-        if (Platform.isMacOS || Platform.isWindows) {
+        if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
           attachSessionWindowHandlers();
         }
         _initCore();
@@ -1005,6 +1020,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       state = state.copyWith(
         skipCloseSessionConfirm: skipClose,
         closeToTray: closeToTray,
+        independentSessionIcon: raw['independent_session_icon'] == true,
         statsOverlayShowLabels: showLabels,
         statsOverlayOpacity: opacity?.clamp(0.35, 1.0),
         quickLaunchByDevice: quickByDevice,
@@ -1043,6 +1059,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         jsonEncode({
           'skip_close_session_confirm': state.skipCloseSessionConfirm,
           'close_to_tray': state.closeToTray,
+          'independent_session_icon': state.independentSessionIcon,
           'hud_show_labels': state.statsOverlayShowLabels,
           'hud_opacity': state.statsOverlayOpacity,
           'lock_window_aspect': _lockWindowAspect,
@@ -1074,6 +1091,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     } else {
       _saveLocalUiPrefs();
     }
+  }
+
+  void setIndependentSessionIcon(bool enabled) {
+    state = state.copyWith(independentSessionIcon: enabled);
+    _saveLocalUiPrefs();
   }
 
   void setCloseToTray(bool enabled) {
@@ -1933,6 +1955,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       } else {
         state = updated;
       }
+      desktopWake.reconcile(before.snapshot, next);
       for (final event in next.controlEvents) {
         receiveControlActivity(event);
       }
@@ -2008,6 +2031,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             }, isError: true);
           }
         } else if (op == 'wake_device') {
+          final id = (res['device_id'] as String? ?? '').trim();
+          if (desktopWake[id] != null) {
+            if (!ok) desktopWake.fail(id);
+            continue;
+          }
           if (ok) {
             final title = route == 'router'
                 ? '已通过路由端发送远程开机包'
@@ -3793,7 +3821,10 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     // Unpause media if this peer was previously running in file-only mode.
     setSessionMediaPaused(sessionId, false);
     int? sessionViewId = state.sessionViewId;
-    if ((Platform.isMacOS || Platform.isWindows) && !state.mobileViewer) {
+    // Linux keeps the inline workspace in shared mode. Once created, retain
+    // the current window until it closes even if preferences change mid-call.
+    if (!state.mobileViewer && (Platform.isMacOS || Platform.isWindows ||
+        (Platform.isLinux && (state.independentSessionIcon || sessionViewId != null)))) {
       final savedFrame = _savedFrameForSession(
         sessionId,
         lanDeviceId: lanDeviceId,
@@ -3801,6 +3832,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       try {
         sessionViewId = await FarlinkNativeBridge.openSessionWindow(
           title: displayName,
+          independentIcon: state.independentSessionIcon,
           width: savedFrame?.width ?? 1120,
           height: savedFrame?.height ?? 700,
           x: savedFrame?.x,
@@ -4148,14 +4180,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
-  bool canWakeDevice(DeviceEntry device) {
-    if (device.wakeMac.isNotEmpty) return true;
-    final acct = state.snapshot.account;
-    return device.fromAccount &&
-        acct.signedIn &&
-        acct.routerOnline &&
-        device.id.isNotEmpty;
-  }
+  final desktopWake = DesktopWakeRequests();
+
+  bool canWakeDevice(DeviceEntry device) => state.canWake(device);
 
   void wakeDevice(String wakeMac, {String deviceId = ''}) {
     final mac = wakeMac.trim();
@@ -4172,6 +4199,32 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       unawaited(_mobileWakeDeviceViaRouter(mac: mac, deviceId: id));
       return;
     }
+    // Track an offline device by its stable id, not by the selected row.
+    // A second click (including from More Tools) must not send a second packet.
+    final track = id.isNotEmpty && !state.snapshot.unifiedDevices.any(
+      (d) => d.id == id && (d.online || d.connected),
+    );
+    if (track && !desktopWake.start(id)) return;
+
+    void failed([String? detail]) {
+      if (track) {
+        desktopWake.fail(id);
+      } else {
+        emitToast('远程开机发送失败', detail: detail, isError: true);
+      }
+    }
+
+    void sent({required bool pending, bool routed = false}) {
+      if (!track) {
+        emitToast(
+          pending ? '正在通过路由端发送远程开机包…'
+              : routed ? '已通过路由端发送远程开机包' : '已发送远程开机包',
+          detail: pending ? null : (mac.isNotEmpty ? mac : id),
+        );
+      }
+      _pullSnapshot(force: true);
+    }
+
     if (id.isNotEmpty && _ffi != null) {
       final result = _ffi!.sessionTool(id, {
         'op': 'wake_device',
@@ -4179,33 +4232,21 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       });
       if (result != null) {
         if (result['ok'] == true) {
-          if (result['pending'] == true) {
-            emitToast('正在通过路由端发送远程开机包…');
-          } else {
-            final route = (result['route'] as String? ?? '').trim();
-            emitToast(
-              route == 'router' ? '已通过路由端发送远程开机包' : '已发送远程开机包',
-              detail: mac.isNotEmpty ? mac : id,
-            );
-          }
-          _pullSnapshot(force: true);
+          sent(pending: result['pending'] == true, routed: result['route'] == 'router');
           return;
         }
         final err = (result['error'] as String? ?? '').trim();
         if (err.isNotEmpty) {
-          emitToast('远程开机发送失败', detail: err, isError: true);
+          failed(err);
           return;
         }
       }
     }
     final rc = _ffi?.wakeDevice(mac) ?? -1;
-    if (rc == 1) {
-      emitToast('正在通过路由端发送远程开机包…');
-      _pullSnapshot(force: true);
-    } else if (rc == 0) {
-      emitToast('已发送远程开机包', detail: mac);
+    if (rc == 0 || rc == 1) {
+      sent(pending: rc == 1);
     } else {
-      emitToast('远程开机发送失败', isError: true);
+      failed();
     }
   }
 
@@ -6065,7 +6106,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   Future<void> setFullscreen(bool enabled) async {
     state = state.copyWith(fullscreen: enabled);
-    if ((Platform.isMacOS || Platform.isWindows) &&
+    if ((Platform.isMacOS || Platform.isWindows || Platform.isLinux) &&
         state.sessionViewId != null) {
       await FarlinkNativeBridge.setSessionFullscreen(enabled);
     } else if (Platform.isMacOS) {
@@ -6080,7 +6121,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   Future<void> setSmallWindowMode(bool enabled) async {
     state = state.copyWith(smallWindowMode: enabled);
     if (Platform.isMacOS ||
-        (Platform.isWindows && state.sessionViewId != null)) {
+        ((Platform.isWindows || Platform.isLinux) && state.sessionViewId != null)) {
       await FarlinkNativeBridge.setSmallWindowMode(
         enabled: enabled,
         opacity: enabled ? state.smallWindowOpacity : 1.0,
@@ -6105,7 +6146,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     state = state.copyWith(smallWindowOpacity: clamped);
     if (state.smallWindowMode) {
       if (Platform.isMacOS ||
-          (Platform.isWindows && state.sessionViewId != null)) {
+          ((Platform.isWindows || Platform.isLinux) && state.sessionViewId != null)) {
         await FarlinkNativeBridge.setSmallWindowMode(
           enabled: true,
           opacity: clamped,
@@ -6590,6 +6631,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   @override
   void dispose() {
+    desktopWake.dispose();
     for (final timer in _controlExpiry.values) {
       timer.cancel();
     }

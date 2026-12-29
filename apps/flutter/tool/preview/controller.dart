@@ -47,10 +47,11 @@ List<QuickLaunchItem> _apps() => [
 ];
 
 class PreviewController extends FarlinkController {
-  PreviewController({this.windows = false, bool toolbarDemo = false})
+  PreviewController({this.windows = false, bool toolbarDemo = false, this.offlineDemo = false})
     : super(autoStartCore: false, persistLocalUiPrefs: false) {
     attachSessionWindowHandlers();
     _signedIn = windows || toolbarDemo;
+    if (offlineDemo) _devices['120010001']!['online'] = false;
     if (toolbarDemo) {
       _devices['120010005']!['display_name'] = 'Xiaomi 15S Pro';
       _devices.addAll({
@@ -76,6 +77,7 @@ class PreviewController extends FarlinkController {
   }
 
   final bool windows;
+  final bool offlineDemo;
   late bool _signedIn;
   Timer? _sync;
   Timer? _checking;
@@ -463,6 +465,7 @@ class PreviewController extends FarlinkController {
     final name = _name(remoteId);
     final id = await FarlinkNativeBridge.openSessionWindow(
       title: name,
+      independentIcon: state.independentSessionIcon,
       width: 1120,
       height: 663,
     );
@@ -733,6 +736,11 @@ class PreviewController extends FarlinkController {
         )
         .firstOrNull;
     if (target == null) return;
+    if (offlineDemo && target.id == '120010001') {
+      // Simulate an unplugged PC to exercise the real timeout and retry UI.
+      desktopWake.start(target.id);
+      return;
+    }
     _devices[target.id]?['online'] = true;
     _publish();
     emitToast('模拟设备已开机');

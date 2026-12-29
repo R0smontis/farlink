@@ -724,6 +724,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   private var textures: [String: FarlinkVideoTexture] = [:]
   private let captureQueue = DispatchQueue(label: "cn.farlink.video.capture", qos: .utility)
   private var sessionWindow: NSWindow?
+  private var sessionDock: SessionDock?
   private static let confirmationID = NSUserInterfaceItemIdentifier("Farlink.DeviceConfirmation")
   private var controlMenus: SessionControlMenus?
   private var resizeStart: NSSize?
@@ -1220,7 +1221,8 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         origin = NSPoint(x: x, y: y)
       }
       let viewId = openSessionWindow(
-        title: title, width: width, height: height, origin: origin
+        title: title, width: width, height: height, origin: origin,
+        independentIcon: args["independentIcon"] as? Bool ?? false
       )
       result(viewId.map { NSNumber(value: $0) })
 
@@ -2039,7 +2041,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   private func openSessionWindow(
-    title: String, width: Double, height: Double, origin: NSPoint?
+    title: String, width: Double, height: Double, origin: NSPoint?, independentIcon: Bool
   ) -> Int64? {
     if let win = sessionWindow, let vc = sessionViewController {
       win.title = title
@@ -2057,6 +2059,20 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     userFrameRestored = origin != nil
     sessionViewController = vc
     sessionWindow = win
+    if independentIcon {
+      sessionDock = SessionDock(
+        activate: { [weak self, weak win] in
+          guard let self, let win, self.sessionWindow === win else { return }
+          if NSApp.isHidden { NSApp.unhide(nil) }
+          self.focusWindow(win)
+        },
+        requestClose: { [weak self, weak win] in
+          guard let self, let win, self.sessionWindow === win else { return }
+          self.focusWindow(win)
+          if win.attachedSheet == nil { win.performClose(nil) }
+        }
+      )
+    }
     focusWindow(win)
     return vc.viewIdentifier
   }
@@ -2116,6 +2132,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   private func closeSessionWindow() {
+    sessionDock = nil
     controlMenus?.cancel()
     hideNotchBar()
     lastNotchBarArgs = nil
@@ -2168,6 +2185,13 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       }
     }
     win.contentViewController = nil
+  }
+
+  @MainActor
+  func reopenSharedSession(above main: NSWindow) -> Bool {
+    SessionDock.reopen(main: main, session: sessionWindow,
+                       separate: sessionDock?.isRunning == true,
+                       fullscreen: notchFullscreenActive, focus: focusWindow)
   }
 
   private func focusSessionWindow() {

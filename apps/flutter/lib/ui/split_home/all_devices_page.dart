@@ -28,13 +28,11 @@ class AllDevicesPage extends ConsumerStatefulWidget {
     required this.onShowDeviceInfo,
     required this.onOpenDevice,
     this.onConnectAndroid,
-    this.onEditPreferences,
   });
 
   final void Function(DeviceEntry device, bool isLocal) onShowDeviceInfo;
   final void Function(DeviceEntry device) onOpenDevice;
   final ValueChanged<DeviceEntry>? onConnectAndroid;
-  final void Function(DeviceEntry device)? onEditPreferences;
 
   @override
   ConsumerState<AllDevicesPage> createState() => _AllDevicesPageState();
@@ -285,9 +283,6 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
             device: device,
             isLocal: isLocal,
             onInfo: () => widget.onShowDeviceInfo(device, isLocal),
-            onEditPreferences: isLocal || widget.onEditPreferences == null
-                ? null
-                : () => widget.onEditPreferences!(device),
             onOpen: isLocal ? null : () => _openDevice(device),
           ),
         );
@@ -401,8 +396,7 @@ class AllDevicesCardRow extends StatefulWidget {
     required this.isLocal,
     required this.onInfo,
     required this.onOpen,
-    this.onEditPreferences,
-  }) : _macOS = macOS;
+  }) : _macOS = macOS, onEditPreferences = null;
 
   final bool _macOS;
   final DeviceEntry device;

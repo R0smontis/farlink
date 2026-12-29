@@ -33,6 +33,7 @@ class _Preview extends FarlinkController {
             id: 'mac',
             displayName: 'Laptop',
             platform: 'macos',
+            wakeMac: '02:00:00:00:00:02',
             presenceKnown: true,
           ),
         ],

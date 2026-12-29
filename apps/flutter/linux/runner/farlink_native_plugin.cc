@@ -1,5 +1,8 @@
 #include "farlink_native_plugin.h"
 #include <gtk/gtk.h>
+#if defined(GDK_WINDOWING_WAYLAND) && GTK_CHECK_VERSION(3, 24, 0)
+#include <gdk/gdkwayland.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -338,6 +341,7 @@ FarlinkNativePlugin::FarlinkNativePlugin(FlPluginRegistrar* registrar)
 }
 
 FarlinkNativePlugin::~FarlinkNativePlugin() {
+  CloseSessionWindow();
   if (history_channel_) {
     fl_method_channel_set_method_call_handler(history_channel_, nullptr, nullptr, nullptr);
     CloseHistoryWindow();
@@ -360,8 +364,9 @@ FarlinkNativePlugin::~FarlinkNativePlugin() {
 
 // GTK and Flutter platform messages share the main context. Only create a
 // secondary FlView, never a second engine or another set of plugins.
-int64_t FarlinkNativePlugin::OpenHistoryWindow(FlValue* args) {
-  if (history_window_) return history_view_id_;
+int64_t FarlinkNativePlugin::OpenSecondaryView(FlValue* args, bool session) {
+  if (session && session_window_) return session_view_id_;
+  if (!session && history_window_) return history_view_id_;
   g_autoptr(FlView) main_view = static_cast<FlView*>(g_weak_ref_get(&main_view_));
   if (!main_view || gtk_widget_in_destruction(GTK_WIDGET(main_view))) return -1;
   GtkWidget* parent = gtk_widget_get_toplevel(GTK_WIDGET(main_view));
@@ -382,10 +387,20 @@ int64_t FarlinkNativePlugin::OpenHistoryWindow(FlValue* args) {
   std::string title;
   ReadString(args, "title", &title);
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), title.empty() ? "连接记录" : title.c_str());
-  gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(parent));
-  gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
-  gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER_ON_PARENT);
+  gtk_window_set_title(GTK_WINDOW(window), title.empty()
+      ? (session ? "Farlink 远控" : "连接记录") : title.c_str());
+  if (session) {
+    // Unlike a transient dialog, a session needs its own task switcher entry.
+    // GTK 3 still uses WM_CLASS on X11. Set it before realizing the window.
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gtk_window_set_wmclass(GTK_WINDOW(window), "farlink-control", "FarlinkControl");
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
+  } else {
+    gtk_window_set_transient_for(GTK_WINDOW(window), GTK_WINDOW(parent));
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(window), TRUE);
+    gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER_ON_PARENT);
+  }
   gtk_window_set_default_size(GTK_WINDOW(window), width, height);
   gtk_widget_set_size_request(window, min_width, min_height);
   if (GdkPixbuf* icon = gtk_window_get_icon(GTK_WINDOW(parent))) {
@@ -399,12 +414,100 @@ int64_t FarlinkNativePlugin::OpenHistoryWindow(FlValue* args) {
     gtk_widget_destroy(window);
     return -1;
   }
-  history_window_ = window;
-  history_view_id_ = id;
-  g_signal_connect(window, "destroy", G_CALLBACK(HistoryDestroyed), this);
+  if (session) {
+    session_window_ = window;
+    session_view_id_ = id;
+    gtk_widget_realize(window);
+#if defined(GDK_WINDOWING_WAYLAND) && GTK_CHECK_VERSION(3, 24, 0)
+    GdkWindow* surface = gtk_widget_get_window(window);
+    if (surface && GDK_IS_WAYLAND_WINDOW(surface)) {
+      gdk_wayland_window_set_application_id(surface, "cn.farlink.farlink_app.Control");
+    }
+#endif
+    g_signal_connect(window, "delete-event", G_CALLBACK(RequestSessionClose), this);
+    g_signal_connect(window, "notify::is-active", G_CALLBACK(SessionFocus), this);
+    g_signal_connect(window, "window-state-event", G_CALLBACK(SessionState), this);
+    g_signal_connect(window, "destroy", G_CALLBACK(SessionDestroyed), this);
+  } else {
+    history_window_ = window;
+    history_view_id_ = id;
+    g_signal_connect(window, "destroy", G_CALLBACK(HistoryDestroyed), this);
+  }
   gtk_widget_show(GTK_WIDGET(view));
   gtk_widget_grab_focus(GTK_WIDGET(view));
   return id;
+}
+
+gboolean FarlinkNativePlugin::RequestSessionClose(GtkWidget* window, GdkEvent*, gpointer data) {
+  auto* self = static_cast<FarlinkNativePlugin*>(data);
+  if (self->session_window_ != window) return FALSE;
+  fl_method_channel_invoke_method(self->channel_, "onSessionWindowCloseRequested",
+                                  nullptr, nullptr, nullptr, nullptr);
+  return TRUE;  // Dart owns the disconnect confirmation and view teardown.
+}
+
+void FarlinkNativePlugin::SessionFocus(GObject* window, GParamSpec*, gpointer data) {
+  auto* self = static_cast<FarlinkNativePlugin*>(data);
+  if (self->session_window_ != GTK_WIDGET(window)) return;
+  g_autoptr(FlValue) args = fl_value_new_map();
+  fl_value_set_string_take(args, "focused",
+      fl_value_new_bool(gtk_window_is_active(GTK_WINDOW(window))));
+  fl_method_channel_invoke_method(self->channel_, "onSessionWindowFocusChanged",
+                                  args, nullptr, nullptr, nullptr);
+}
+
+gboolean FarlinkNativePlugin::SessionState(GtkWidget* window, GdkEventWindowState* event,
+                                           gpointer data) {
+  auto* self = static_cast<FarlinkNativePlugin*>(data);
+  if (self->session_window_ == window &&
+      (event->changed_mask & GDK_WINDOW_STATE_FULLSCREEN)) {
+    g_autoptr(FlValue) args = fl_value_new_map();
+    fl_value_set_string_take(args, "fullscreen",
+        fl_value_new_bool((event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0));
+    fl_method_channel_invoke_method(self->channel_, "onSessionFullscreenChanged",
+                                    args, nullptr, nullptr, nullptr);
+  }
+  return FALSE;
+}
+
+void FarlinkNativePlugin::SessionDestroyed(GtkWidget* window, gpointer data) {
+  auto* self = static_cast<FarlinkNativePlugin*>(data);
+  if (self->session_window_ != window) return;
+  self->session_window_ = nullptr;
+  self->session_view_id_ = -1;
+  self->restore_width_ = self->restore_height_ = 0;
+}
+
+void FarlinkNativePlugin::CloseSessionWindow() {
+  if (!session_window_) return;
+  GtkWidget* window = session_window_;
+  g_signal_handlers_disconnect_by_data(window, this);
+  SessionDestroyed(window, this);
+  gtk_widget_hide(window);
+  gtk_widget_destroy(window);
+}
+
+void FarlinkNativePlugin::SetSmallSession(FlValue* args) {
+  if (!session_window_) return;
+  FlValue* enabled = MapValue(args, "enabled");
+  if (!enabled || fl_value_get_type(enabled) != FL_VALUE_TYPE_BOOL) return;
+  const bool small = fl_value_get_bool(enabled);
+  FlValue* value = MapValue(args, "opacity");
+  const double opacity = value && fl_value_get_type(value) == FL_VALUE_TYPE_FLOAT
+      ? fl_value_get_float(value) : 1.0;
+  gtk_widget_set_opacity(session_window_, small && std::isfinite(opacity)
+      ? std::clamp(opacity, 0.3, 1.0) : 1.0);
+  auto* window = GTK_WINDOW(session_window_);
+  gtk_window_set_keep_above(window, small);
+  if (small && !restore_width_) {
+    gtk_window_get_size(window, &restore_width_, &restore_height_);
+    gtk_widget_set_size_request(session_window_, 320, 200);
+    gtk_window_resize(window, 440, 276);
+  } else if (!small && restore_width_) {
+    gtk_widget_set_size_request(session_window_, 480, 320);
+    gtk_window_resize(window, restore_width_, restore_height_);
+    restore_width_ = restore_height_ = 0;
+  }
 }
 
 void FarlinkNativePlugin::HistoryDestroyed(GtkWidget* widget, gpointer user_data) {
@@ -443,7 +546,7 @@ void FarlinkNativePlugin::HandleHistoryCall(FlMethodCall* call) {
   const char* method = fl_method_call_get_name(call);
   FlValue* args = fl_method_call_get_args(call);
   if (g_strcmp0(method, "open") == 0) {
-    const int64_t id = OpenHistoryWindow(args);
+    const int64_t id = OpenSecondaryView(args, false);
     g_autoptr(FlValue) value = id >= 0 ? fl_value_new_int(id) : fl_value_new_null();
     // Return the ID before mapping the window. A GTK allocation may wait
     // for a frame, and Dart needs the ID to attach its view first.
@@ -532,7 +635,40 @@ void FarlinkNativePlugin::HandleMethodCall(FlMethodChannel*, FlMethodCall* call)
   const char* method = fl_method_call_get_name(call);
   FlValue* args = fl_method_call_get_args(call);
   g_autoptr(FlValue) response = nullptr;
-  if (g_strcmp0(method, "openAboutWindow") == 0) {
+  if (g_strcmp0(method, "openSessionWindow") == 0) {
+    FlValue* separate = MapValue(args, "independentIcon");
+    if (session_window_ || (separate && fl_value_get_type(separate) == FL_VALUE_TYPE_BOOL &&
+                            fl_value_get_bool(separate))) {
+      const int64_t id = OpenSecondaryView(args, true);
+      if (id >= 0) {
+        std::string title;
+        if (ReadString(args, "title", &title) && !title.empty()) {
+          gtk_window_set_title(GTK_WINDOW(session_window_), title.c_str());
+        }
+        response = fl_value_new_int(id);
+        gtk_window_present(GTK_WINDOW(session_window_));
+      }
+    }
+  } else if (g_strcmp0(method, "closeSessionWindow") == 0) {
+    CloseSessionWindow();
+  } else if (g_strcmp0(method, "focusSessionWindow") == 0) {
+    if (session_window_) gtk_window_present(GTK_WINDOW(session_window_));
+  } else if (g_strcmp0(method, "setSessionWindowTitle") == 0) {
+    std::string title;
+    if (session_window_ && ReadString(args, "title", &title))
+      gtk_window_set_title(GTK_WINDOW(session_window_), title.c_str());
+  } else if (g_strcmp0(method, "setSessionFullscreen") == 0) {
+    FlValue* enabled = MapValue(args, "enabled");
+    if (session_window_ && enabled && fl_value_get_type(enabled) == FL_VALUE_TYPE_BOOL) {
+      if (fl_value_get_bool(enabled)) {
+        gtk_window_fullscreen(GTK_WINDOW(session_window_));
+      } else {
+        gtk_window_unfullscreen(GTK_WINDOW(session_window_));
+      }
+    }
+  } else if (g_strcmp0(method, "setSmallWindowMode") == 0) {
+    SetSmallSession(args);
+  } else if (g_strcmp0(method, "openAboutWindow") == 0) {
     static GtkWidget* about = nullptr;
     if (!about) {
       std::string version;
@@ -583,7 +719,7 @@ void FarlinkNativePlugin::HandleMethodCall(FlMethodChannel*, FlMethodCall* call)
   } else if (g_strcmp0(method, "windowDisplayPixels") == 0) {
     response = fl_value_new_null();
   } else {
-    // Desktop window controls are intentionally no-ops on the GTK runner.
+    // Optional platform-specific actions unsupported by this window manager.
     response = fl_value_new_null();
   }
   g_autoptr(GError) error = nullptr;

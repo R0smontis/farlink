@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../widgets/form_dialog.dart';
+import '../widgets/home_dialog.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
@@ -67,7 +68,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
 
   Future<void> _loadTools(bool online) async {
     final value = await macInterfacePreference(online ? 'onlineTools' : 'offlineTools');
-    if (mounted && value != null && !_toolOrders.containsKey(online)) {
+    if (mounted && value != null && value.isNotEmpty && !_toolOrders.containsKey(online)) {
       setState(() => _toolOrders[online] = DeviceTool.restore(online, value));
     }
   }
@@ -145,7 +146,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
   }
 
   Future<void> _openDevicePreferences(DeviceEntry device) async {
-    await showShadDialog<bool>(
+    await showHomeDialog<bool>(
       context: context,
       builder: (_) => DevicePreferencesDialog(device: device),
     );
@@ -235,7 +236,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         androidHost: androidHost,
       );
     }
-    return showShadDialog<({String password, bool remember, bool viewOnly})>(
+    return showHomeDialog<({String password, bool remember, bool viewOnly})>(
       context: context,
       barrierColor: formBackdrop,
       builder: (_) => ConnectPasswordDialog(
@@ -384,7 +385,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       }
       return (password: result.password, remember: result.remember);
     }
-    final res = await showShadDialog<
+    final res = await showHomeDialog<
       ({String password, bool remember, bool viewOnly})
     >(
       context: context,
@@ -746,7 +747,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       nameCtrl.dispose();
     } else {
-      next = await showShadDialog<String>(
+      next = await showHomeDialog<String>(
         context: context,
         barrierColor: _deviceDialogBarrier,
         builder: (_) => RenameDeviceDialog(initialName: device.displayName),
@@ -930,7 +931,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     final session = state.windowForDevice(device);
     final online = session?.isConnected == true || device.online ||
         device.connected || (device.lan && !device.presenceKnown);
-    showShadDialog<void>(
+    showHomeDialog<void>(
       context: context,
       barrierColor: _deviceDialogBarrier,
       builder: (_) => MoreToolsDialog(
@@ -989,7 +990,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
         ),
       );
     } else {
-      chosen = await showShadDialog<
+      chosen = await showHomeDialog<
         List<({String title, String command, String iconBase64})>
       >(
         context: context,
@@ -1169,7 +1170,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     if (MacDeviceInfoDialog.enabled) {
-      showShadDialog<void>(
+      showHomeDialog<void>(
         context: context,
         barrierColor: Color(isDark ? 0x66000000 : 0x33000000),
         builder: (ctx) => MacDeviceInfoDialog(
@@ -1197,7 +1198,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       return;
     }
-    showShadDialog<void>(
+    showHomeDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
         closeIcon: const HomeDialogClose(),
@@ -1335,7 +1336,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       return;
     }
     if (MacFavoritePicker.enabled) {
-      showShadDialog<void>(
+      showHomeDialog<void>(
         context: context,
         barrierColor: ShadTheme.of(context).brightness == Brightness.dark
             ? const Color(0x66000000)
@@ -1351,7 +1352,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       return;
     }
-    showShadDialog<void>(
+    showHomeDialog<void>(
       context: context,
       builder: (ctx) => ShadDialog(
         closeIcon: const HomeDialogClose(),
@@ -1432,7 +1433,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       );
       return;
     }
-    showShadDialog<void>(
+    showHomeDialog<void>(
       context: context,
       barrierColor: formBackdrop,
       builder: (_) => const AccountLoginDialog(),
@@ -1468,7 +1469,7 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
     _shownError = error;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
-      await showShadDialog<void>(
+      await showHomeDialog<void>(
         context: context,
         builder: (ctx) => ConnectErrorDialog(
           report: error,
@@ -1640,7 +1641,6 @@ class _SplitHomeShellState extends ConsumerState<SplitHomeShell>
       case HomeSection.allDevices:
         body = AllDevicesPage(
           onShowDeviceInfo: _showDeviceInfoDialog,
-          onEditPreferences: _openDevicePreferences,
           onOpenDevice: (d) => ctrl.selectDevice(d.id),
           onConnectAndroid: _connectDevice,
         );

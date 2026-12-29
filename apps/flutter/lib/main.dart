@@ -348,7 +348,7 @@ class _FarlinkMultiViewRootState extends ConsumerState<FarlinkMultiViewRoot>
           View(
             key: ValueKey('main-view-${mainView.viewId}'),
             view: mainView,
-            child: FarlinkApp(popOutSessions: !Platform.isLinux),
+            child: const FarlinkApp(popOutSessions: true),
           ),
         if (historyView != null)
           View(

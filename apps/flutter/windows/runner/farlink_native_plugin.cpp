@@ -9,6 +9,10 @@
 #include <flutter_windows.h>
 #include <windows.h>
 #include <imm.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <wrl/client.h>
@@ -819,6 +823,22 @@ HCURSOR BitmapCursor(const flutter::EncodableMap& args,
   return cursor;
 }
 
+// Set only the control HWND's grouping key. Leaving the shared case unset
+// preserves the identity of the installed shortcut and its pinned icon.
+bool SetSessionTaskbarGroup(HWND hwnd, bool separate) {
+  Microsoft::WRL::ComPtr<IPropertyStore> properties;
+  if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&properties)))) {
+    return false;
+  }
+  PROPVARIANT id{};
+  if (separate && FAILED(InitPropVariantFromString(L"Farlink.Desktop.Control", &id))) {
+    return false;
+  }
+  const HRESULT hr = properties->SetValue(PKEY_AppUserModel_ID, id);
+  PropVariantClear(&id);
+  return SUCCEEDED(hr);
+}
+
 constexpr wchar_t kSessionWindowClassName[] = L"FARLINK_SESSION_WINDOW";
 constexpr wchar_t kAboutWindowClassName[] = L"FARLINK_ABOUT_WINDOW";
 constexpr wchar_t kHistoryWindowClassName[] = L"FARLINK_HISTORY_WINDOW";
@@ -1260,7 +1280,8 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   AuxiliaryWindow& operator=(const AuxiliaryWindow&) = delete;
 
   bool Open(int64_t engine_id, HWND main_hwnd, const std::string& title,
-            double width_dips, double height_dips, std::optional<POINT> origin) {
+            double width_dips, double height_dips, std::optional<POINT> origin,
+            bool independent_icon) {
     if (hwnd_ && controller_) {
       UpdateTitle(title);
       Focus();
@@ -1374,6 +1395,9 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
+    if (kind_ == WindowKind::kSession && independent_icon) {
+      separate_icon_ = SetSessionTaskbarGroup(hwnd_, true);
+    }
     ShowWindow(hwnd_, SW_SHOWNORMAL);
     UpdateWindow(hwnd_);
     SetForegroundWindow(hwnd_);
@@ -1404,6 +1428,10 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     }
     if (hwnd_) {
       HWND window = hwnd_;
+      if (separate_icon_) {
+        SetSessionTaskbarGroup(window, false);
+        separate_icon_ = false;
+      }
       hwnd_ = nullptr;
       DestroyWindow(window);
     }
@@ -1794,6 +1822,10 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_DESTROY: {
+        if (separate_icon_) {
+          SetSessionTaskbarGroup(hwnd, false);
+          separate_icon_ = false;
+        }
         DetachShellDrag();
         if (controller_) {
           auto* controller = controller_;
@@ -1865,6 +1897,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   HWND child_hwnd_ = nullptr;
   FlutterDesktopViewControllerRef controller_ = nullptr;
   std::optional<int64_t> view_id_;
+  bool separate_icon_ = false;
   bool programmatic_close_ = false;
   bool fullscreen_ = false;
   bool small_window_mode_ = false;
@@ -1945,7 +1978,8 @@ HWND FarlinkNativePlugin::ActiveTargetWindow() const {
 
 std::optional<int64_t> FarlinkNativePlugin::OpenAuxiliaryWindow(
     WindowKind kind, int64_t engine_id, const std::string& title,
-    double width, double height, std::optional<POINT> origin) {
+    double width, double height, std::optional<POINT> origin,
+    bool independent_icon) {
   auto& window = kind == WindowKind::kSession ? session_window_ :
       kind == WindowKind::kAbout ? about_window_ :
       kind == WindowKind::kHistory ? history_window_ : file_transfer_window_;
@@ -1954,7 +1988,7 @@ std::optional<int64_t> FarlinkNativePlugin::OpenAuxiliaryWindow(
     window = std::make_unique<AuxiliaryWindow>(
         kind, kind == WindowKind::kHistory ? history_channel_.get() : channel_.get());
   }
-  if (!window->Open(engine_id, MainRootWindow(), title, width, height, origin)) {
+  if (!window->Open(engine_id, MainRootWindow(), title, width, height, origin, independent_icon)) {
     window.reset();
     return std::nullopt;
   }
@@ -2287,9 +2321,11 @@ void FarlinkNativePlugin::HandleMethodCall(
         y >= std::numeric_limits<LONG>::min() && y <= std::numeric_limits<LONG>::max()) {
       origin = POINT{std::lround(x), std::lround(y)};
     }
+    bool independent_icon = false;
+    if (session) ReadBool(*map, "independentIcon", &independent_icon);
     const auto view_id = OpenAuxiliaryWindow(
         session ? WindowKind::kSession : call.method_name() == "openAboutWindow" ? WindowKind::kAbout : WindowKind::kFileTransfer,
-        engine_id, title, width, height, origin);
+        engine_id, title, width, height, origin, independent_icon);
     if (view_id.has_value()) {
       result->Success(flutter::EncodableValue(*view_id));
     } else {

@@ -54,7 +54,7 @@ class MoreToolsDialog extends StatelessWidget {
 
     if (isMacOS || defaultTargetPlatform == TargetPlatform.windows) {
       final active = online ?? isOnline;
-      final tools = order ?? DeviceTool.defaults(active);
+      final tools = order ?? DeviceTool.defaults(active, showPowerTools: isMacOS && canWake);
       final actions = DeviceTool.actions(
         device: device,
         online: active,

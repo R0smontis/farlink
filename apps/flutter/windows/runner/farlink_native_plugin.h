@@ -46,7 +46,8 @@ class FarlinkNativePlugin final {
   HWND ActiveTargetWindow() const;
   std::optional<int64_t> OpenAuxiliaryWindow(
       WindowKind kind, int64_t engine_id, const std::string& title,
-      double width, double height, std::optional<POINT> origin);
+      double width, double height, std::optional<POINT> origin,
+      bool independent_icon = false);
   void CloseSessionWindow();
   void FitWindowToRemoteAspect(int video_width,
                                int video_height,
