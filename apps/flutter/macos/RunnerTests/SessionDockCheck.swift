@@ -31,8 +31,33 @@ enum SessionDockCheck {
                          fullscreen: fullscreen, focus: { focused.append($0) })
     }
     precondition(!reopen(nil))
-    precondition(!reopen(control, separate: true))
-    precondition(home.orders.isEmpty && focused.isEmpty)
+    control.minimized = true
+    precondition(reopen(control, separate: true))
+    precondition(home.orders.isEmpty && control.isMiniaturized)
+    precondition(focused.count == 1 && focused.first === home)
+    focused.removeAll()
+
+    // M = home, C = control, X/Y = windows from unrelated applications.
+    // AppKit first lifts C, then delivers reopen and the app focuses M.
+    let m = 10, c = 20, x = 30, y = 40
+    func anchor(_ other: Int, _ target: Int, _ before: [Int], _ after: [Int]) -> Int? {
+      SessionDock.anchor(for: other, selecting: target, before: before, after: after)
+    }
+    precondition(anchor(c, m, [x, c, m], [m, c, x]) == x)
+    precondition(anchor(m, c, [x, m, c], [c, m, x]) == x)
+    precondition(anchor(c, m, [x, y, m, c], [m, c, x, y]) == y)
+    precondition(anchor(c, m, [x, y, m, c], [m, c, x]) == x) // Y closed
+    precondition(anchor(c, m, [x, c, m], [m, x, c]) == nil)
+    precondition(anchor(m, c, [m, c, x], [c, m, x]) == nil)
+    precondition(anchor(c, m, [x, m], [m, c, x]) == nil)
+    precondition(anchor(c, m, [x, c, m], [m, x]) == nil)
+    precondition(anchor(c, m, [], []) == nil)
+    precondition(SessionDock.label("  983  ") == "983")
+    precondition(SessionDock.label("小米 Pad 7S Pro 12.5") == "小米 Pad 7S Pro 12.5")
+    precondition(SessionDock.label(" \n ") == "Farlink 远控")
+    precondition(SessionDock.label("../空:间/\0") == "．.／空：间／")
+    precondition(SessionDock.label(String(repeating: "雪", count: 500)).utf8.count <= 220)
+    precondition(SessionDock.label(".") != "." && SessionDock.label("..") != "..")
     home.minimized = true
     control.minimized = true
     precondition(reopen(control))

@@ -2081,8 +2081,9 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     userFrameRestored = origin != nil
     sessionViewController = vc
     sessionWindow = win
-    if independentIcon {
+    if independentIcon, let home = window {
       sessionDock = SessionDock(
+        home: home, control: win, title: title,
         activate: { [weak self, weak win] in
           guard let self, let win, self.sessionWindow === win else { return }
           if NSApp.isHidden { NSApp.unhide(nil) }
@@ -2094,7 +2095,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
           if win.attachedSheet == nil { win.performClose(nil) }
         }
       )
-      sessionDock?.update(title: title)
     }
     focusWindow(win)
     return vc.viewIdentifier
@@ -2211,7 +2211,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   @MainActor
-  func reopenSharedSession(above main: NSWindow) -> Bool {
+  func reopenSession(above main: NSWindow) -> Bool {
     SessionDock.reopen(main: main, session: sessionWindow,
                        separate: sessionDock?.isRunning == true,
                        fullscreen: notchFullscreenActive, focus: focusWindow)
@@ -2222,10 +2222,14 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   }
 
   private func focusWindow(_ win: NSWindow) {
-    if win.isMiniaturized { win.deminiaturize(nil) }
     win.acceptsMouseMovedEvents = true
-    win.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
+    if let dock = sessionDock, dock.isRunning, win === sessionWindow || win === window {
+      dock.focus(win)
+    } else {
+      if win.isMiniaturized { win.deminiaturize(nil) }
+      win.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+    }
     if let vc = win.contentViewController as? FlutterViewController {
       focusFlutterKeyboard(in: win, root: vc.view)
       refreshMouseTrackingRecursive(vc.view)

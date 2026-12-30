@@ -18,6 +18,9 @@ static void requestWindow(char action) {
 @implementation SessionDock
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  // Use the main application's logo until the platform-badged icon arrives.
+  NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
+  if (owner.icon) NSApp.applicationIconImage = owner.icon;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     char *line = NULL;
     size_t capacity = 0;
@@ -41,7 +44,7 @@ static void requestWindow(char action) {
           NSString *image = update[@"image"];
           if ([image isKindOfClass:NSString.class]) {
             NSData *png = [[NSData alloc] initWithBase64EncodedString:image options:0];
-            NSApp.applicationIconImage = png.length ? [[NSImage alloc] initWithData:png] : nil;
+            NSApp.applicationIconImage = png.length ? [[NSImage alloc] initWithData:png] : owner.icon;
             [NSApp.dockTile display];
           }
         });
