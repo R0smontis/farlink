@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import 'farlink_models.dart';
+import 'session_displays.dart';
 
 /// Verified at the identity socket. A matching roster and a fresh trust-mesh
 /// read are still required before the mobile viewer may connect to the host.
@@ -143,7 +144,11 @@ class DisplayStartup {
   int? _switchingTo;
   bool _done = false;
 
-  DisplayStep? advance(RemoteSessionState session, Map<String, dynamic> event) {
+  DisplayStep? advance(
+    RemoteSessionState session,
+    Map<String, dynamic> event, {
+    SessionDisplaySize? panel,
+  }) {
     if (_done ||
         session.remoteId != invite.from ||
         event['attempt'] != attempt) {
@@ -166,7 +171,18 @@ class DisplayStartup {
         return null;
       }
       _creating = true;
-      return const DisplayCommand('virtualDisplay', {'create': true});
+      final mode = panel == null
+          ? null
+          : displays.panelMode(
+              panel.width,
+              panel.height,
+              session.targetFps,
+              session.platform,
+            );
+      return DisplayCommand('virtualDisplay', {
+        'create': true,
+        if (mode != null) 'mode': mode.values,
+      });
     }
     if (displays.virtualError.isNotEmpty) {
       return const DisplayFailed('远端电脑未能创建虚拟屏幕，请检查显示设置和系统权限');
@@ -198,7 +214,10 @@ class DisplayStartup {
       });
     }
     if (source?.id != _switchingTo) return const DisplayFailed('显示器已变更，请重新连接');
+    // Selection is optimistic. The previous monitor can have the same
+    // dimensions, so wait for the native renderer to confirm this slot.
     if (session.selectedDisplay == _switchingTo &&
+        event['frame_display'] == _switchingTo &&
         session.width > 0 &&
         session.height > 0) {
       _done = true;

@@ -157,6 +157,7 @@ void ResetHostInfo(HostInfo& info) {
   info.bottom = nullptr;
   info.supports_privacy_screen = false;
   info.supports_session_virtual_display = false;
+  info.supports_native_virtual_mode = false;
   info.session_virtual_display_limit = 0;
   info.supports_display_mode_restore = false;
   info.supports_video_settings = false;
@@ -645,6 +646,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_cursor_modes", action.i.supports_cursor_modes},
           {"supports_cursor_image", action.i.supports_cursor_image}};
       if (action.i.supports_session_virtual_display) {
+        if (action.i.supports_native_virtual_mode)
+          object["host_info"]["supports_native_virtual_mode"] = true;
         if (action.i.session_virtual_display_limit)
           object["host_info"]["virtual_display_limit"] = action.i.session_virtual_display_limit;
         if (!action.session_virtual_modes.empty())
@@ -1163,6 +1166,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_session_virtual_display =
             host_info_object.contains("supports_session_virtual_display") && host_info_object["supports_session_virtual_display"] == true;
         if (output.i.supports_session_virtual_display) {
+          output.i.supports_native_virtual_mode =
+              host_info_object.value("supports_native_virtual_mode", json{}) == true;
           int64_t limit = 0;
           if (host_info_object.contains("virtual_display_limit") &&
               ReadInteger(host_info_object, "virtual_display_limit", 1, kSessionVirtualDisplayLimit, limit))

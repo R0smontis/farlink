@@ -327,7 +327,9 @@ void GuiRuntime::SetAccountErrorLocked(const AccountApiError& error) {
 AccountEndpoint GuiRuntime::CurrentAccountEndpoint() const {
   if (!config_center_) return {};
   auto [host, port, cert] = config_center_->GetActiveSignalEndpoint();
-  return {std::move(host), port, std::move(cert)};
+  AccountEndpoint endpoint{std::move(host), port, std::move(cert)};
+  endpoint.bypass_tunnels = config_center_->GetNetworkProxy().BypassTunnels();
+  return endpoint;
 }
 
 void GuiRuntime::PushAccountTask(std::future<void> task) {

@@ -21,7 +21,7 @@ Future<T?> showHomeDialog<T>({
   }
   final reduceMotion = MediaQuery.disableAnimationsOf(context);
   final dark = ShadTheme.of(context).brightness == Brightness.dark;
-  final distance = (MediaQuery.sizeOf(context).height * .09).clamp(24.0, 76.0);
+  final distance = (MediaQuery.sizeOf(context).height * .024).clamp(10.0, 20.0);
   return Navigator.of(context, rootNavigator: true).push(
     ShadDialogRoute<T>(
       pageBuilder: builder,
@@ -30,10 +30,10 @@ Future<T?> showHomeDialog<T>({
       barrierColor: barrierColor ?? Color(dark ? 0x66000000 : 0x33000000),
       transitionDuration: reduceMotion
           ? Duration.zero
-          : const Duration(milliseconds: 280),
+          : const Duration(milliseconds: 230),
       reverseTransitionDuration: reduceMotion
           ? Duration.zero
-          : const Duration(milliseconds: 220),
+          : const Duration(milliseconds: 190),
       transitionBuilder: (_, animation, _, child) => FadeTransition(
         opacity: animation,
         child: AnimatedBuilder(

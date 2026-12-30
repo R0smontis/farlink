@@ -27,7 +27,7 @@ typedef struct FarlinkCore FarlinkCore;
 //   duration of this callback (retain if held asynchronously).
 // - Fallback: nv12_data / nv12_size carries tightly packed NV12 planes
 //   (width * height * 3 / 2), or tightly packed BGRA8 (width * height * 4)
-//   for True Color 4:4:4 software/planar output.
+//   for 4:4:4 output or a Windows 4:2:0 BGRA surface without DXGI import.
 typedef void (*FarlinkVideoFrameCallback)(void* user_data,
                                           const char* remote_id,
                                           int32_t width,
@@ -81,6 +81,15 @@ FARLINK_CORE_API char* farlink_core_connect_lan(FarlinkCore* core,
                                                 int32_t remember_password,
                                                 const char* saved_device_id,
                                                 int32_t view_only);
+// Profile-aware variants preserve the C ABI for older clients. ip_family is
+// 0 (automatic), 4 or 6. true_color is -1 (default), 0 (420), or 1 (444).
+FARLINK_CORE_API int32_t farlink_core_connect_profile(
+    FarlinkCore* core, const char* remote_id, const char* password,
+    int32_t remember_password, int32_t view_only, int32_t ip_family, int32_t true_color);
+FARLINK_CORE_API char* farlink_core_connect_lan_profile(
+    FarlinkCore* core, const char* address, uint32_t port, const char* password,
+    int32_t remember_password, const char* saved_device_id, int32_t view_only,
+    int32_t ip_family, int32_t true_color);
 FARLINK_CORE_API void farlink_core_disconnect(FarlinkCore* core,
                                               const char* remote_id);
 FARLINK_CORE_API void farlink_core_cancel_connect(FarlinkCore* core,
@@ -211,6 +220,7 @@ FARLINK_CORE_API char* farlink_core_session_tool_json(
 FARLINK_CORE_API void farlink_core_set_video_callback(
     FarlinkCore* core, FarlinkVideoFrameCallback cb, void* user_data);
 #if defined(_WIN32)
+// BGRA surfaces may originate from either 4:2:0 or 4:4:4 video.
 // DXGI handles are borrowed (not CloseHandle-able). Hold the owner through
 // the last use of the surface, including while Flutter has it bound.
 typedef struct FarlinkD3D11Frame {

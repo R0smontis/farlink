@@ -145,8 +145,9 @@ std::string GuiRuntime::InspectServerCertificateJson(const std::string& host, in
       ParseTlsEndpoint(active.host, active.port, configured) &&
       LowerAscii(requested.host) == LowerAscii(configured.host) && requested.port == configured.port;
   std::unique_ptr<char, decltype(&MiniRtcFreeString)> inspected(
-      MiniRtcInspectServerCertificate(requested_host.c_str(), requested_port,
-          same_server ? active.ca_cert_path.c_str() : "", 10000), MiniRtcFreeString);
+      MiniRtcInspectServerCertificateWithRoute(requested_host.c_str(), requested_port,
+          same_server ? active.ca_cert_path.c_str() : "", 10000, active.bypass_tunnels),
+      MiniRtcFreeString);
   return inspected ? std::string(inspected.get())
                    : R"({"ok":false,"verify_error_code":"verify_failed","verify_error_detail":"out_of_memory"})";
 }
@@ -623,13 +624,14 @@ void GuiRuntime::SeedSessionDevicePreferences(RemoteSession& props,
     props.quality_preset_seeded_.store(true);
     const int quality = VideoQualityPresetWireQuality(ClampVideoQualityPreset(preset));
     constexpr auto adaptive_wire = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
-    const int preference = EffectiveDegradationPreference(preferred, adaptive_wire);
+    const int tier = NearestVideoFrameRateTier(preferred);
+    const int preference = EffectiveDegradationPreference(tier, adaptive_wire);
     props.video_settings_.quality = quality;
-    props.video_settings_.frame_rate = preferred;
+    props.video_settings_.frame_rate = tier;
     props.video_settings_.preference = preference;
     props.video_settings_.adaptive_resolution = adaptive_wire;
     props.applied_video_settings_.quality = quality;
-    props.applied_video_settings_.frame_rate = preferred;
+    props.applied_video_settings_.frame_rate = tier;
     props.applied_video_settings_.preference = preference;
     props.applied_video_settings_.adaptive_resolution = adaptive_wire;
     props.requested_video_frame_rate_ = preferred;
@@ -641,7 +643,8 @@ void GuiRuntime::SeedSessionDevicePreferences(RemoteSession& props,
         config_center_->GetCustomBitrateMbps(key));
     const int cap_bps = custom_enabled
                             ? custom_mbps * 1'000'000
-                            : config_center_->GetVideoBitrateCapBps(key);
+                            : VideoQualityPresetBitrate(ClampVideoQualityPreset(
+                                  props.video_quality_preset_.load()));
     props.custom_bitrate_enabled_.store(custom_enabled);
     props.custom_bitrate_mbps_.store(custom_mbps);
     props.video_bitrate_cap_bps_.store(cap_bps);

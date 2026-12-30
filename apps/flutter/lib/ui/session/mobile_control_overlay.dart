@@ -16,6 +16,7 @@ import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/android_icon.dart';
+import '../dialogs/video_size_dialog.dart';
 import 'mobile_uu_keyboard.dart';
 import 'mobile_virtual_mouse.dart';
 import 'network_warnings.dart';
@@ -1032,7 +1033,13 @@ class MobileRemoteControlOverlayState
     Color accent,
   ) {
     final displays = session.displays;
-    final modes = displays.virtualModes;
+    final panel = View.of(context).display.size;
+    final native = displays.panelMode(
+        panel.width.round(), panel.height.round(), session.targetFps, session.platform);
+    final modes = [
+      if (native != null) native,
+      ...displays.virtualModes.where((m) => m != native),
+    ];
     final mode = modes.contains(_virtualMode)
         ? _virtualMode
         : modes.firstOrNull;
@@ -1047,7 +1054,7 @@ class MobileRemoteControlOverlayState
     final android =
         ref.read(farlinkControllerProvider).snapshot.local.platform ==
         'android';
-    const presets = <(int, String)>[(4, '省流'), (3, '标清'), (2, '高清'), (0, '原画')];
+    final presets = presetNames.indexed.toList().reversed;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1060,8 +1067,8 @@ class MobileRemoteControlOverlayState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (android)
-                  _AndroidQuality(
+                if (android || session.supportsResolutionCap)
+                  _MobileQuality(
                     key: ValueKey((
                       session.remoteId,
                       session.traversal,
@@ -1242,7 +1249,8 @@ class MobileRemoteControlOverlayState
                     Row(children: [
                       for (final size in modes.map((m) => (m.width, m.height)).toSet())
                         Expanded(child: _SegmentPill(
-                          label: '${size.$2}p',
+                          label: native != null && size == (native.width, native.height)
+                              ? '本机' : '${size.$2}p',
                           selected: (mode.width, mode.height) == size,
                           accent: accent,
                           onTap: () {
@@ -1640,14 +1648,7 @@ class MobileRemoteControlOverlayState
     ctrl.emitToast('已发送剪贴板内容');
   }
 
-  String _qualityPresetLabel(int preset) => switch (preset) {
-    0 => '原画',
-    1 => '超清',
-    2 => '高清',
-    3 => '标清',
-    4 => '省流',
-    _ => '自动',
-  };
+  String _qualityPresetLabel(int preset) => presetLabel(preset);
 }
 
 class _ToolbarItem extends StatelessWidget {

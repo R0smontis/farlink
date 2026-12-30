@@ -129,8 +129,13 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
           }) {}
 
 SessionDeviceManager::~SessionDeviceManager() {
-#ifdef __APPLE__
+#if defined(_WIN32) || defined(__APPLE__)
+  StopAdditionalDisplays();
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
   audio_start_.Stop(owner_.audio_delivery_mutex_);
+#endif
+#ifdef __APPLE__
   // The game-mode sender thread is joinable; letting it die with the
   // object would be std::terminate, and the capturer must restore the
   // cursor while the object graph is still intact.
@@ -384,6 +389,40 @@ int SessionDeviceManager::EnsureCaptureReady() {
   return screen_capturer_ ? 0 : InitializeScreenCapturer();
 }
 
+uint64_t SessionDeviceManager::ForwardDisplayFrame(
+    const std::string& stream_id, MiniRtcVideoFrame& frame, bool keyframe,
+    std::chrono::steady_clock::time_point now) {
+  // Only a peer that has requested this output may receive this stream. In
+  // particular, an idle preview or a joining peer must not get a broadcast.
+  int display = -1;
+#if defined(_WIN32) || defined(__APPLE__)
+  const auto slot = DisplayStreamIndex(stream_id);
+  if (!slot || *slot >= registered_display_stream_count_) return 0;
+  display = static_cast<int>(*slot);
+#endif
+  uint64_t errors = 0;
+  for (const auto& id : owner_.ConnectedControllers(GuiRuntime::Demand::video, display)) {
+    if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
+    if (!owner_.DisplayResolutionsReadyForCapture(id) ||
+        !owner_.preview_subscriptions_.ShouldSend(id, now, stream_id)) continue;
+    const auto result = owner_.WithController(id, [&](MiniRtcPeerPtr* peer,
+                                                       const std::string& wire) {
+      using Delivery = IncomingSessions::VideoDelivery;
+      std::unique_lock sessions(owner_.connection_status_mutex_);
+      const auto delivery = owner_.incoming_sessions_.PrepareVideoFrame(id, display);
+      sessions.unlock();
+      if (delivery == Delivery::skip) return 0;
+      if (keyframe || delivery == Delivery::keyframe)
+        MiniRtcRequestVideoKeyFrameForPeer(peer, stream_id.c_str(), wire.data(), wire.size());
+      frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
+      return PeerSendVideoFrameToPeer(peer, &frame, stream_id.c_str(),
+                                      wire.data(), wire.size());
+    });
+    errors += result != 0;
+  }
+  return errors;
+}
+
 int SessionDeviceManager::InitializeScreenCapturer() {
   // Controller-only instances never touch capture: on macOS a second
   // same-machine instance's ScreenCaptureKit enumeration disrupts a capturing
@@ -457,17 +496,6 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                       .count()
                 : 0;
 
-        const auto connected_remote_ids = owner_.ConnectedControllers(GuiRuntime::Demand::video);
-
-        // Capture can still deliver frames while ICE is gathering or after
-        // the final controller disconnects. Do not broadcast those frames to
-        // MiniRTC: a broadcast also reaches newly joining peers whose ICE
-        // transport is not ready yet.
-        if (connected_remote_ids.empty()) {
-          last_frame_time_ = now_time;
-          return;
-        }
-
 #ifdef _WIN32
         // ScreenCapturerWin already resolves aliases. A hotplug must never
         // inherit the last frame's (possibly session-private) stream ID.
@@ -508,24 +536,8 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         std::chrono::steady_clock::time_point send_started;
         if (log_cadence)
           send_started = std::chrono::steady_clock::now();
-        uint64_t send_errors = 0;
-        for (const std::string &remote_id : connected_remote_ids) {
-          if (owner_.managed_host_frontend_ && remote_id.rfind("lan/", 0) != 0) continue;
-          // Warm/shared capture may already be running for another controller.
-          if (!owner_.DisplayResolutionsReadyForCapture(remote_id)) continue;
-          if (!owner_.preview_subscriptions_.ShouldSend(remote_id, now_time,
-                                                        stream_id)) continue;
-          const int send_result = owner_.WithController(
-                  remote_id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
-                    if (resumed_after_gap || stream_changed || force_keyframe)
-                      MiniRtcRequestVideoKeyFrame(peer, stream_id.c_str());
-                    frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
-                    return PeerSendVideoFrameToPeer(peer, &frame, stream_id.c_str(),
-                                                wire.data(), wire.size());
-                  });
-          if (log_cadence)
-            send_errors += send_result != 0;
-        }
+        const auto send_errors = ForwardDisplayFrame(
+            stream_id, frame, resumed_after_gap || stream_changed || force_keyframe, now_time);
         if (log_cadence) {
           const auto send_us =
               std::chrono::duration_cast<std::chrono::microseconds>(
@@ -629,17 +641,14 @@ void SessionDeviceManager::SetTrueColorEnabled(bool enabled) {
 }
 
 #if defined(_WIN32) || defined(__APPLE__)
-void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& controllers) {
-  // Recheck after codec fallback even if the connection list stays unchanged.
-  next_capture_chroma_probe_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+SessionDeviceManager::CaptureFormat SessionDeviceManager::CaptureFormatFor(
+    const std::vector<std::string>& controllers) {
   // Capture is shared. A paused file-only peer has no video demand; an
   // SDR or legacy viewer must never be sent PQ values as ordinary BT.709.
   bool planar = false, hdr = true, has_viewer = false;
   int short_edge = 0;
   bool native_size = false;
-#ifdef _WIN32
   bool mobile_hdr = false;
-#endif
   for (const auto& id : controllers) {
     if (owner_.managed_host_frontend_ && id.rfind("lan/", 0) != 0) continue;
     const auto sub = owner_.preview_subscriptions_.Get(id);
@@ -660,17 +669,8 @@ void SessionDeviceManager::RefreshCaptureChroma(const std::vector<std::string>& 
     planar |= mode == 444;
     hdr &= sub && sub->hdr.value_or(false) && mode == (main10 ? 420 : 444);
   }
-#ifdef _WIN32
-  if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_))
-    windows->SetCaptureShortEdge(native_size ? 0 : short_edge);
-  screen_capturer_->SetDesktopHdrMapping(!mobile_hdr);
-#elif defined(__APPLE__)
-  if (auto* mac = dynamic_cast<ScreenCapturerSck*>(screen_capturer_))
-    mac->SetCaptureShortEdge(native_size ? 0 : short_edge);
-#endif
   hdr &= has_viewer;
-  screen_capturer_->SetTrueColorEnabled(planar || hdr);
-  screen_capturer_->SetHdrEnabled(hdr);
+  return {native_size ? 0 : short_edge, planar || hdr, hdr, !mobile_hdr};
 }
 #endif
 
@@ -705,7 +705,7 @@ int SessionDeviceManager::StartScreenCapturer() {
   capture_chroma_dirty_.exchange(false, std::memory_order_acquire);
   RefreshCaptureChroma(owner_.ConnectedControllers(GuiRuntime::Demand::video));
 #else
-  SetTrueColorEnabled(owner_.config_center_->IsVideoTrueColor444());
+  SetTrueColorEnabled(owner_.HostTrueColorReady());
 #endif
 #ifdef __APPLE__
   // Provision only on a later headless capture start. An active display
@@ -728,6 +728,9 @@ int SessionDeviceManager::StartScreenCapturer() {
 }
 
 int SessionDeviceManager::StopScreenCapturer() {
+#if defined(_WIN32) || defined(__APPLE__)
+  StopAdditionalDisplays();
+#endif
   if (screen_capturer_) {
     LOG_INFO("Stop screen capturer");
     const int ret = screen_capturer_->Stop();
@@ -857,6 +860,13 @@ bool SessionDeviceManager::SyncDisplayInfo() {
     if (changed) display_info_list_ = displays;
   }
   if (changed) {
+#if defined(__APPLE__) || defined(_WIN32)
+    {
+      std::unique_lock lock(owner_.connection_status_mutex_);
+      owner_.incoming_sessions_.ReconcileDisplays(displays);
+    }
+    display_routes_dirty_.store(true, std::memory_order_release);
+#endif
     std::lock_guard lock(mouse_controller_mutex_);
     if (mouse_controller_) mouse_controller_->UpdateDisplayInfoList(displays);
   }
@@ -1091,7 +1101,7 @@ static uint32_t OpenPlaybackDevice() {
 bool SessionDeviceManager::EnsureAudioOutput(const std::string& peer,
                                              const char* pcm, size_t bytes) {
   if (output_device_) return true;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   if (audio_start_.pending()) {
     audio_start_.Enqueue(peer, pcm, bytes);
     return false;
@@ -1104,8 +1114,8 @@ bool SessionDeviceManager::EnsureAudioOutput(const std::string& peer,
   const auto now = std::chrono::steady_clock::now();
   if (now < next_audio_output_retry_) return false;
   next_audio_output_retry_ = now + std::chrono::seconds(1);
-#ifdef __APPLE__
-  // CoreAudio can take seconds to start the first AudioQueue. The incoming
+#if defined(__APPLE__) || defined(_WIN32)
+  // A cold WASAPI/CoreAudio device can take seconds to open. The incoming
   // audio callback shares its ICE event loop with video, control and RTCP.
   if (audio_start_.Start(owner_.audio_delivery_mutex_, OpenPlaybackDevice,
                          [this](uint32_t device, DeferredAudioOpen::Frames frames) {
@@ -1115,7 +1125,7 @@ bool SessionDeviceManager::EnsureAudioOutput(const std::string& peer,
     }
     next_audio_output_retry_ = {};
     if (frames.empty()) {
-      SDL_CloseAudioDevice(device);
+      audio_start_.Retire([device] { SDL_CloseAudioDevice(device); });
       return;
     }
     output_device_ = device;
@@ -1143,6 +1153,8 @@ int SessionDeviceManager::DestroyAudioOutput() {
     SDL_DestroyAudioStream(stream);
   output_streams_.clear();
   output_last_pcm_ms_.clear();
+  output_stream_dropped_bytes_.clear();
+  output_stream_gains_.clear();
   if (output_device_) {
     SDL_CloseAudioDevice(output_device_);
     output_device_ = 0;
@@ -1151,18 +1163,31 @@ int SessionDeviceManager::DestroyAudioOutput() {
 }
 
 void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   audio_start_.Forget(remote_id);
 #endif
-  const auto found = output_streams_.find(remote_id);
-  if (found == output_streams_.end()) return;
-  SDL_DestroyAudioStream(found->second);
-  output_streams_.erase(found);
+  // Volume may have been set before the first frame (or a failed open).
   output_last_pcm_ms_.erase(remote_id);
   output_stream_dropped_bytes_.erase(remote_id);
   output_stream_gains_.erase(remote_id);
-  // An open SDL playback device can keep the Windows audio driver active even
-  // without queued samples. Release it when no peer needs playback anymore.
+  const auto found = output_streams_.find(remote_id);
+  if (found == output_streams_.end()) return;
+  auto* stream = found->second;
+  output_streams_.erase(found);
+#if defined(__APPLE__) || defined(_WIN32)
+  if (output_streams_.empty() && output_device_) {
+    // Do not hold up disconnect on a driver close. Stop the queued audio
+    // immediately, transfer ownership, and join before the next device open.
+    const auto device = std::exchange(output_device_, 0);
+    SDL_ClearAudioStream(stream);
+    audio_start_.Retire([stream, device] {
+      SDL_DestroyAudioStream(stream);
+      SDL_CloseAudioDevice(device);
+    });
+    return;
+  }
+#endif
+  SDL_DestroyAudioStream(stream);
   if (output_streams_.empty()) DestroyAudioOutput();
 }
 
@@ -1371,6 +1396,11 @@ void SessionDeviceManager::UpdateInteractions() {
 #endif
   }
   }
+
+#if defined(__APPLE__) || defined(_WIN32)
+  if (owner_.screen_capturer_is_started_ && capture_needed)
+    UpdateAdditionalDisplays(controllers);
+#endif
 
   if (owner_.start_keyboard_capturer_ && owner_.focus_on_stream_window_ &&
       !owner_.privacy_.Snapshot().input_blocked) {
@@ -1667,7 +1697,7 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
       std::string device, key, error;
       bool ready = false;
       if (!release_requested()) {
-        ready = session_virtual_display_.Create(&device, &key, &error);
+        ready = session_virtual_display_.Create(&device, &key, &error, job.mode);
         if (!ready) {
           LOG_WARN("Session virtual display creation failed: {}", error);
         } else if (!release_requested() &&
@@ -1727,7 +1757,9 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
 }
 
 uint32_t SessionDeviceManager::CreateSessionVirtualDisplay(const std::optional<SessionVirtualMode>& mode) {
-  if (mode) return 0;  // Driver-managed screens do not advertise initial modes.
+  const auto [width, height, hz] = mode.value_or(SessionVirtualMode{1920, 1080, 60});
+  const super_screen_policy::Mode timing{width, height, hz};
+  if (!super_screen_policy::ValidSessionTiming(timing)) return 0;
   auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_);
   if (!windows || !SessionVirtualSupported() || !owner_.screen_capturer_is_started_) return 0;
 
@@ -1753,7 +1785,7 @@ uint32_t SessionDeviceManager::CreateSessionVirtualDisplay(const std::optional<S
     session_virtual_items_.erase(id);
     return 0;
   }
-  session_virtual_jobs_.push_back({id, true, {}});
+  session_virtual_jobs_.push_back({id, true, {}, timing});
   session_virtual_cv_.notify_one();
   return id;
 }
@@ -1859,13 +1891,19 @@ void SessionDeviceManager::ShutdownSessionVirtualDisplay() {
 }
 #endif
 
-int SessionDeviceManager::SwitchDisplay(int display_id, const std::string* expected) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+int SessionDeviceManager::SwitchDisplay(const std::string&, int display_id,
+                                         const std::string* expected) {
   if (!screen_capturer_) return -1;
   const int ret = expected ? screen_capturer_->SwitchToKeyed(display_id, *expected)
                            : screen_capturer_->SwitchTo(display_id);
-  if (ret == 0) SyncDisplayInfo();
+  if (!ret) {
+    owner_.selected_display_ = display_id;
+    SyncDisplayInfo();
+  }
   return ret;
 }
+#endif
 
 InputOutcome SessionDeviceManager::ResetToInitialDisplay() {
   if (!screen_capturer_) {
@@ -1914,7 +1952,10 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
-#ifdef __APPLE__
+#if defined(_WIN32) || defined(__APPLE__)
+  StopAdditionalDisplays();
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
   audio_start_.Stop(owner_.audio_delivery_mutex_);
 #endif
 #ifdef _WIN32

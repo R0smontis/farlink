@@ -4,6 +4,8 @@
 
 #include "runtime/account_sync_client.h"
 
+#include "direct_route.h"
+
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -117,6 +119,12 @@ RawHttpResponse PerformHttpRequest(const AccountEndpoint& endpoint,
   ScopedSigpipeBlock sigpipe_block;
 #endif
   httplib::SSLClient client(host, address.port);
+  if (endpoint.bypass_tunnels) {
+    client.set_socket_policy([interfaces = minirtc::route::Enumerate()](
+        socket_t fd, const sockaddr* target, size_t length) {
+      return minirtc::route::PrepareTcp(interfaces, fd, target, length);
+    });
+  }
 #ifdef SO_NOSIGPIPE
   client.set_socket_options([](socket_t socket) {
     const int enabled = 1;

@@ -122,6 +122,29 @@ class SessionMediaState {
   );
 
   bool get hasControls => binding != null;
+  // The checkmark follows decoded frames. Keep the negotiation preference
+  // separate so a peer falling back to 4:2:0 can still be pinned to it.
+  bool get canSelectTrueColor =>
+      hasControls && colorSwitchUnavailable == null && trueColorUnavailable == null &&
+      (!trueColorRequested || trueColorResult == 'host_sent_420');
+  bool get canSelectStandardColor =>
+      hasControls && colorSwitchUnavailable == null && trueColorRequested;
+
+  String? get trueColorDetail {
+    final block = colorSwitchUnavailable ?? trueColorUnavailable;
+    if (block != null) return sessionMediaReason(block);
+    if (trueColorResult == 'host_sent_420') return '已回落到 4:2:0，点击重新协商真彩。';
+    if (trueColorResult != null) return sessionMediaReason(trueColorResult);
+    if (!trueColorRequested) return '切换后将在当前窗口重新连接。';
+    return chroma == '444' ? null : '已请求真彩，等待画面确认。';
+  }
+
+  String? get standardColorDetail {
+    if (!canSelectStandardColor) return null;
+    if (hdrRequested) return '切换将关闭 HDR 并重新连接。';
+    return chroma == '420' ? '固定使用 4:2:0 并重新连接。' : '切换后将在当前窗口重新连接。';
+  }
+
   bool get microphoneRequested => microphoneActive || microphonePending;
   bool get canToggleMicrophone => hasControls &&
       (microphoneRequested || microphoneUnavailable == null);
@@ -192,7 +215,7 @@ String sessionMediaReason(Object? reason) => switch (reason) {
   'host_voice_service' => '无人值守服务不接收麦克风，请在 Windows 登录后使用交互客户端。',
   'host_virtual_microphone_missing' => '请在被控端安装 VB-CABLE，确认 CABLE Input 和 CABLE Output 均已启用，再重新连接。',
   'host_playback_unavailable' => '被控端不支持接收远端麦克风。',
-  'host_microphone_disabled' => '请在被控端的安全设置中允许接收控制端麦克风。',
+  'host_microphone_disabled' => '被控端暂未允许麦克风转发，请检查其版本和远程协助权限。',
   'host_cable_input_silent' => '被控端的 CABLE Input 已静音或音量为零。请在 Windows 声音设置的「输出」中恢复音量，再开启麦克风。',
   'host_cable_output_silent' => '被控端的 CABLE Output 已静音或音量为零。请在 Windows 声音设置的「输入」中恢复音量，再开启麦克风。',
   'host_cable_app_silent' => '被控端的 Farlink 已静音或音量为零。请在 Windows 音量合成器中恢复 Farlink 的音量，再开启麦克风。',
@@ -236,6 +259,7 @@ String sessionMediaReason(Object? reason) => switch (reason) {
   'lan_unavailable' => '局域网连接暂不可用。',
   'lan_certificate_unavailable' => '无法校验局域网主机证书。',
   'lan_reconnect_failed' => '无法重新建立局域网会话。',
+  'ip_family_mismatch' => '直连地址与所选 IP 版本不符，请使用对应版本的地址或先切换至自动连接。',
   _ => '无法应用媒体设置。',
 };
 

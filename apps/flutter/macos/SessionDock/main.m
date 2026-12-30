@@ -6,23 +6,63 @@
 
 // Only the Dock identity lives here. The original Flutter process owns the
 // window, transport, media, permissions, keyboard focus and close confirmation.
-// The two inherited pipes carry no credentials or remote session data.
+// The parent sends window title and icon changes. No session credentials.
 static void requestWindow(char action) {
   if (write(STDOUT_FILENO, &action, 1) != 1) _exit(0);
 }
 
 @interface SessionDock : NSObject <NSApplicationDelegate>
+@property(nonatomic, copy) NSString *device;
 @end
 
 @implementation SessionDock
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-    char unused;
-    while (read(STDIN_FILENO, &unused, 1) < 0 && errno == EINTR) {}
+    char *line = NULL;
+    size_t capacity = 0;
+    for (;;) {
+      ssize_t size = getline(&line, &capacity, stdin);
+      if (size < 0) {
+        if (errno == EINTR && ferror(stdin)) { clearerr(stdin); continue; }
+        break;
+      }
+      if (size > 384 * 1024) continue;
+      @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:line length:(NSUInteger)size];
+        NSDictionary *update = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![update isKindOfClass:NSDictionary.class]) continue;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          NSString *title = update[@"title"];
+          if ([title isKindOfClass:NSString.class] && title.length) {
+            self.device = title;
+            NSProcessInfo.processInfo.processName = title;
+          }
+          NSString *image = update[@"image"];
+          if ([image isKindOfClass:NSString.class]) {
+            NSData *png = [[NSData alloc] initWithBase64EncodedString:image options:0];
+            NSApp.applicationIconImage = png.length ? [[NSImage alloc] initWithData:png] : nil;
+            [NSApp.dockTile display];
+          }
+        });
+      }
+    }
+    free(line);
     // EOF also covers a crash or force-quit of the owning application.
     _exit(0);
   });
+}
+
+- (void)raiseSession:(id)sender {
+  requestWindow('F');
+}
+
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+  if (!self.device.length) return nil;
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:self.device];
+  NSMenuItem *item = [menu addItemWithTitle:self.device action:@selector(raiseSession:) keyEquivalent:@""];
+  item.target = self;
+  return menu;
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {

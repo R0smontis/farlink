@@ -356,12 +356,14 @@ class FarlinkNativeBridge {
     required String connectionMode,
     required int preset,
     required int fps,
+    int ipFamily = 0,
     String savedDeviceId = '',
     bool accountTrustOnly = false,
   }) async =>
       (await _channel.invokeMethod<int>('mobileConnect', {
         if (accountTrustOnly) 'accountTrustOnly': true,
         'connectionMode': connectionMode,
+        'ipFamily': ipFamily,
         'preset': preset,
         'fps': fps,
         'attempt': attempt,
@@ -429,6 +431,9 @@ class FarlinkNativeBridge {
       return '';
     }
   }
+
+  static Future<Uint8List?> takeMobileUpdateFrame(int attempt) =>
+      _channel.invokeMethod<Uint8List>('mobileUpdateFrame', {'attempt': attempt});
 
   static Future<void> disconnectMobile(int attempt) =>
       _channel.invokeMethod<void>('mobileDisconnect', {'attempt': attempt});
@@ -582,13 +587,17 @@ class FarlinkNativeBridge {
 
   static Future<AgentFrame?> captureRemoteFrame(
     AgentBinding binding, int maxWidth, int maxHeight,
+  ) => captureSessionFrame(binding.remote, binding.texture, maxWidth, maxHeight);
+
+  static Future<AgentFrame?> captureSessionFrame(
+    String remoteId, int textureId, int maxWidth, int maxHeight,
   ) async {
     if (!(Platform.isMacOS || Platform.isWindows)) return null;
     final data = await _channel.invokeMapMethod<String, dynamic>(
       'captureRemoteFrame',
       {
-        'remoteId': binding.remote,
-        'textureId': binding.texture,
+        'remoteId': remoteId,
+        'textureId': textureId,
         'maxWidth': maxWidth,
         'maxHeight': maxHeight,
       },
@@ -941,6 +950,33 @@ class FarlinkNativeBridge {
       });
     } on MissingPluginException {
       return null;
+    }
+  }
+
+  static Future<void> setSessionIcon(int viewId, Uint8List png) async {
+    try {
+      await _channel.invokeMethod<void>('setSessionIcon', {
+        'viewId': viewId, 'png': png,
+      });
+    } on MissingPluginException {
+      // Older desktop hosts keep the original app icon.
+    }
+  }
+
+  static Future<void> setVideoSource({
+    required String remoteId, required int textureId,
+    required bool android, required int fps,
+  }) async {
+    if (!Platform.isMacOS) return;
+    try {
+      await _channel.invokeMethod<void>('setVideoSource', {
+        'remoteId': remoteId, 'textureId': textureId,
+        'android': android, 'fps': fps,
+      });
+    } on MissingPluginException {
+      // Older hosts keep the desktop pacing policy.
+    } on PlatformException {
+      // Never interrupt a running session for an optional scheduling hint.
     }
   }
 

@@ -1,0 +1,71 @@
+--- a/httplib.h
++++ b/httplib.h
+@@ -960,4 +960,5 @@
+
+ using SocketOptions = std::function<void(socket_t sock)>;
++using SocketPolicy = std::function<bool(socket_t, const sockaddr *, size_t)>;
+
+ namespace detail {
+@@ -1499,4 +1500,7 @@
+   void set_ipv6_v6only(bool on);
+   void set_socket_options(SocketOptions socket_options);
++  void set_socket_policy(SocketPolicy policy) {
++    socket_policy_ = std::move(policy);
++  }
+
+   void set_connection_timeout(time_t sec, time_t usec = 0);
+@@ -1649,4 +1653,5 @@
+   bool ipv6_v6only_ = CPPHTTPLIB_IPV6_V6ONLY;
+   SocketOptions socket_options_ = nullptr;
++  SocketPolicy socket_policy_;
+
+   bool compress_ = false;
+@@ -2447,5 +2452,6 @@
+                               time_t write_timeout_sec,
+                               time_t write_timeout_usec,
+-                              const std::string &intf, Error &error);
++                              const std::string &intf, Error &error,
++                              const SocketPolicy &policy = {});
+
+ const char *get_header_value(const Headers &headers, const std::string &key,
+@@ -4080,9 +4086,14 @@
+     time_t connection_timeout_usec, time_t read_timeout_sec,
+     time_t read_timeout_usec, time_t write_timeout_sec,
+-    time_t write_timeout_usec, const std::string &intf, Error &error) {
++    time_t write_timeout_usec, const std::string &intf, Error &error,
++    const SocketPolicy &policy) {
+   auto sock = create_socket(
+       host, ip, port, address_family, 0, tcp_nodelay, ipv6_v6only,
+       std::move(socket_options),
+       [&](socket_t sock2, struct addrinfo &ai, bool &quit) -> bool {
++        if (policy && !policy(sock2, ai.ai_addr, ai.ai_addrlen)) {
++          error = Error::BindIPAddress;
++          return false;
++        }
+         if (!intf.empty()) {
+ #ifdef USE_IF2IP
+@@ -8561,4 +8572,5 @@
+   ipv6_v6only_ = rhs.ipv6_v6only_;
+   socket_options_ = rhs.socket_options_;
++  socket_policy_ = rhs.socket_policy_;
+   compress_ = rhs.compress_;
+   decompress_ = rhs.decompress_;
+@@ -8593,5 +8605,5 @@
+         ipv6_v6only_, socket_options_, connection_timeout_sec_,
+         connection_timeout_usec_, read_timeout_sec_, read_timeout_usec_,
+-        write_timeout_sec_, write_timeout_usec_, interface_, error);
++        write_timeout_sec_, write_timeout_usec_, interface_, error, socket_policy_);
+   }
+
+@@ -8605,5 +8617,5 @@
+       socket_options_, connection_timeout_sec_, connection_timeout_usec_,
+       read_timeout_sec_, read_timeout_usec_, write_timeout_sec_,
+-      write_timeout_usec_, interface_, error);
++      write_timeout_usec_, interface_, error, socket_policy_);
+ }
+
+@@ -9076,3 +9088,4 @@
+   client.set_ipv6_v6only(ipv6_v6only_);
+   if (socket_options_) { client.set_socket_options(socket_options_); }
++  if (socket_policy_) { client.set_socket_policy(socket_policy_); }
+   if (!interface_.empty()) { client.set_interface(interface_); }

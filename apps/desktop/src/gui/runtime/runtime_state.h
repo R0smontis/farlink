@@ -215,6 +215,7 @@ struct ConnectionState {
     // A standalone file transfer stays media-free on the replacement peer.
     bool media_paused = false;
     bool hdr = false;
+    int ip_family = 0;
   };
   struct PendingReconnect {
     std::string password;

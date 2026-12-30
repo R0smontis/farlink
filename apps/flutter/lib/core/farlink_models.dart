@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'app_access_lock.dart';
 import 'foreground_shortcuts.dart';
 import 'incoming_session.dart';
+import 'host_update.dart';
 import 'local_preferences.dart';
 import 'session_displays.dart';
 import 'session_media.dart';
@@ -51,10 +52,7 @@ class LocalDeviceState {
     this.privacyOnConnect = false,
     this.hostFileTransferAllowed,
     this.microphonePlaybackAllowed,
-    this.microphonePlaybackUnavailable,
     this.microphoneCableWarning,
-    this.hostTrueColor444,
-    this.hostTrueColorUnavailable,
     this.fileTransferSavePath,
     this.lanAvailable = false,
     bool? lanListening,
@@ -108,10 +106,7 @@ class LocalDeviceState {
   final bool privacyOnConnect;
   final bool? hostFileTransferAllowed;
   final bool? microphonePlaybackAllowed;
-  final String? microphonePlaybackUnavailable;
   final String? microphoneCableWarning;
-  final bool? hostTrueColor444;
-  final String? hostTrueColorUnavailable;
   // An empty path requests the native default. An absent field is unsupported.
   final String? fileTransferSavePath;
   final bool lanAvailable;
@@ -189,10 +184,7 @@ class LocalDeviceState {
         _ => null,
       },
       microphonePlaybackAllowed: j['microphone_playback_allowed'] as bool?,
-      microphonePlaybackUnavailable: j['microphone_playback_unavailable'] as String?,
       microphoneCableWarning: j['microphone_cable_warning'] as String?,
-      hostTrueColor444: j['host_true_color_444'] as bool?,
-      hostTrueColorUnavailable: j['host_true_color_unavailable'] as String?,
       fileTransferSavePath: receivePath is String ? receivePath : null,
       lanAvailable: j['lan_available'] as bool? ?? false,
       lanListening: switch (j['lan_listening']) {
@@ -732,6 +724,10 @@ class RemoteSessionState {
     this.qualityPreset = 0,
     this.bitrateCapBps = 0,
     this.customBitrateEnabled = false,
+    this.customWidth = 0,
+    this.customHeight = 0,
+    this.supportsResolutionCap = false,
+    this.ipFamily = 0,
     this.customBitrateMbps = 50,
     this.selectedDisplay = 0,
     this.displayCount = 1,
@@ -748,6 +744,7 @@ class RemoteSessionState {
     this.privacyReport,
     this.credentialRejected = false,
     this.hostDisconnected = false,
+    this.hostUpdate,
     this.trustRejectReason,
     this.platform = 'unknown',
     int? cursorMode,
@@ -796,6 +793,10 @@ class RemoteSessionState {
   final int qualityPreset;
   final int bitrateCapBps;
   final bool customBitrateEnabled;
+  final int customWidth;
+  final int customHeight;
+  final bool supportsResolutionCap;
+  final int ipFamily;
   final int customBitrateMbps;
   final int selectedDisplay;
   final int displayCount;
@@ -812,8 +813,18 @@ class RemoteSessionState {
   final SessionPrivacyReport? privacyReport;
   final bool credentialRejected;
   final bool hostDisconnected;
+  final HostUpdateNotice? hostUpdate;
   final String? trustRejectReason;
   final String platform;
+
+  // Mobile transport failures can include free-form error details in this
+  // field. Only an explicit denial should stop unattended retries.
+  bool get authenticationRejected => credentialRejected || switch (trustRejectReason) {
+    'remote_assistance_disabled' || 'public_key_not_trusted' ||
+    'confirmation_denied' || 'confirmation_timeout' || 'invalid_proof' ||
+    'proof_timeout' || 'rejected' => true,
+    _ => false,
+  };
 
   String? get trustRejectMessage => switch (trustRejectReason) {
     'remote_assistance_disabled' => '对方未开启「允许他人远程协助」',
@@ -867,6 +878,8 @@ class RemoteSessionState {
     bool? privacyAvailable,
     bool? credentialRejected,
     bool? hostDisconnected,
+    HostUpdateNotice? hostUpdate,
+    bool clearHostUpdate = false,
     String? trustRejectReason,
     String? platform,
     SessionMediaState? media,
@@ -877,6 +890,10 @@ class RemoteSessionState {
     int? qualityPreset,
     int? bitrateCapBps,
     bool? customBitrateEnabled,
+    int? customWidth,
+    int? customHeight,
+    bool? supportsResolutionCap,
+    int? ipFamily,
     int? customBitrateMbps,
     int? selectedDisplay,
     SessionDisplays? displays,
@@ -938,6 +955,10 @@ class RemoteSessionState {
       qualityPreset: qualityPreset ?? this.qualityPreset,
       bitrateCapBps: bitrateCapBps ?? this.bitrateCapBps,
       customBitrateEnabled: customBitrateEnabled ?? this.customBitrateEnabled,
+      customWidth: customWidth ?? this.customWidth,
+      customHeight: customHeight ?? this.customHeight,
+      supportsResolutionCap: supportsResolutionCap ?? this.supportsResolutionCap,
+      ipFamily: ipFamily ?? this.ipFamily,
       customBitrateMbps: customBitrateMbps ?? this.customBitrateMbps,
       selectedDisplay: selectedDisplay ?? this.selectedDisplay,
       displayCount: displayCount ?? this.displayCount,
@@ -966,6 +987,7 @@ class RemoteSessionState {
           : privacyReport,
       credentialRejected: credentialRejected ?? this.credentialRejected,
       hostDisconnected: hostDisconnected ?? this.hostDisconnected,
+      hostUpdate: clearHostUpdate ? null : hostUpdate ?? this.hostUpdate,
       trustRejectReason: trustRejectReason ?? this.trustRejectReason,
       platform: platform ?? this.platform,
       cursorMode: cursorMode ?? cursorModePreference,
@@ -1030,6 +1052,10 @@ class RemoteSessionState {
       qualityPreset: (j['quality_preset'] as num?)?.toInt() ?? 0,
       bitrateCapBps: (j['bitrate_cap_bps'] as num?)?.toInt() ?? 0,
       customBitrateEnabled: j['custom_bitrate_enabled'] as bool? ?? false,
+      customWidth: (j['custom_width'] as num?)?.toInt() ?? 0,
+      customHeight: (j['custom_height'] as num?)?.toInt() ?? 0,
+      supportsResolutionCap: j['supports_resolution_cap'] as bool? ?? false,
+      ipFamily: (j['ip_family'] as num?)?.toInt() ?? 0,
       customBitrateMbps: (j['custom_bitrate_mbps'] as num?)?.toInt() ?? 50,
       selectedDisplay: (j['selected_display'] as num?)?.toInt() ?? 0,
       displayCount: (j['display_count'] as num?)?.toInt() ?? 1,
@@ -1046,6 +1072,7 @@ class RemoteSessionState {
       privacyReport: SessionPrivacyReport.tryParse(j['privacy_report']),
       credentialRejected: j['credential_rejected'] as bool? ?? false,
       hostDisconnected: j['host_disconnected'] == true,
+      hostUpdate: hostUpdateNotice(j['host_update']),
       trustRejectReason: switch (j['trust_reject_reason']) {
         final String s when s.trim().isNotEmpty => s.trim(),
         _ => null,

@@ -78,6 +78,52 @@ typedef _ConnectLanDart =
       int,
     );
 
+typedef _ConnectProfileNative =
+    Int32 Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef _ConnectProfileDart =
+    int Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      int,
+      int,
+      int,
+      int,
+    );
+
+typedef _ConnectLanProfileNative =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      Uint32,
+      Pointer<Utf8>,
+      Int32,
+      Pointer<Utf8>,
+      Int32,
+      Int32,
+      Int32,
+    );
+typedef _ConnectLanProfileDart =
+    Pointer<Utf8> Function(
+      Pointer<FarlinkCoreOpaque>,
+      Pointer<Utf8>,
+      int,
+      Pointer<Utf8>,
+      int,
+      Pointer<Utf8>,
+      int,
+      int,
+      int,
+    );
+
 typedef _VoidStrNative =
     Void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
 typedef _VoidStrDart = void Function(Pointer<FarlinkCoreOpaque>, Pointer<Utf8>);
@@ -907,12 +953,20 @@ class FarlinkCoreFfi {
     required String password,
     bool rememberPassword = false,
     bool viewOnly = false,
+    int ipFamily = 0,
+    bool? trueColor,
   }) {
     final h = _handle;
     if (h == null) return -1;
     final idPtr = remoteId.toNativeUtf8();
     final pwPtr = password.toNativeUtf8();
     try {
+      if (_lib.providesSymbol('farlink_core_connect_profile')) {
+        final call = _lib.lookupFunction<_ConnectProfileNative, _ConnectProfileDart>('farlink_core_connect_profile');
+        return call(h, idPtr, pwPtr, rememberPassword ? 1 : 0, viewOnly ? 1 : 0,
+            ipFamily, trueColor == null ? -1 : trueColor ? 1 : 0);
+      }
+      if (ipFamily != 0 || trueColor != null) return -1;
       return _connect(
         h,
         idPtr,
@@ -933,6 +987,8 @@ class FarlinkCoreFfi {
     bool rememberPassword = false,
     String savedDeviceId = '',
     bool viewOnly = false,
+    int ipFamily = 0,
+    bool? trueColor,
   }) {
     final h = _handle;
     if (h == null) return null;
@@ -940,7 +996,11 @@ class FarlinkCoreFfi {
     final pwPtr = password.toNativeUtf8();
     final devPtr = savedDeviceId.toNativeUtf8();
     try {
-      final id = _connectLan(
+      final profiled = _lib.providesSymbol('farlink_core_connect_lan_profile');
+      if (!profiled && (ipFamily != 0 || trueColor != null)) return null;
+      final id = profiled ? _lib.lookupFunction<_ConnectLanProfileNative, _ConnectLanProfileDart>(
+          'farlink_core_connect_lan_profile')(h, addrPtr, port, pwPtr, rememberPassword ? 1 : 0,
+          devPtr, viewOnly ? 1 : 0, ipFamily, trueColor == null ? -1 : trueColor ? 1 : 0) : _connectLan(
         h,
         addrPtr,
         port,

@@ -45,6 +45,10 @@ enum FarlinkTextureMailboxCheck {
     checkPacing()
     checkHighRateWakes()
     checkDrawDeadlines()
+    checkAndroidBurstPolicy()
+    checkAndroidBurstDrain()
+    checkAndroidRateChange()
+    checkAndroidMixedCadence()
     checkPullStats()
     checkPresentationStats()
     checkFrameLifetime()
@@ -183,6 +187,162 @@ enum FarlinkTextureMailboxCheck {
       send(51, 500 + 51 * step); send(52, 500 + 52 * step)
       draw(52, 500 + 52 * step)
     }
+  }
+
+  private static func checkAndroidBurstPolicy() {
+    let wide = FarlinkFrameLayout(width: 3200, height: 1440, format: 1)
+    let tall = FarlinkFrameLayout(width: 1440, height: 3200, format: 1)
+    var pacer = FarlinkFramePacer<Int>()
+    func burst(_ ms: Double) {
+      for i in 1...3 {
+        pacer.push(i, layout: wide, at: (ms + Double(i)) / 1000)
+      }
+    }
+    pacer.setSource(android: true, fps: 120)
+    pacer.push(0, layout: wide, at: 0)
+    precondition(pacer.pull(at: 0) == 0)  // No prefill.
+    burst(3)
+    precondition(pacer.pull(at: 0.008) == 2)
+    precondition(pacer.pull(at: 0.016) == 3 && !pacer.hasPending)
+    let stats = pacer.sample(at: 1)!
+    precondition(stats["fps"] as? Int == 3 && stats["skipped"] as? Int == 1)
+
+    burst(1000)
+    precondition(pacer.pull(at: 1.005) == 3)  // Idle consumer.
+    burst(1006)
+    precondition(pacer.pull(at: 1.009) == 2)
+    pacer.push(4, layout: tall, at: 1.010)
+    precondition(pacer.pull(at: 1.011) == 4 && !pacer.hasPending)
+    burst(1012)
+    precondition(pacer.pull(at: 1.016) == 3)  // Rotation invalidates the pair.
+    burst(1017)
+    precondition(pacer.pull(at: 1.022) == 2)
+    pacer.setSource(android: false, fps: 120)
+    burst(1023)
+    precondition(pacer.pull(at: 1.028) == 3 && !pacer.hasPending)
+    pacer.setSource(android: true, fps: 60)
+    burst(1030)
+    precondition(pacer.pull(at: 1.035) == 3 && !pacer.hasPending)
+    pacer.setSource(android: true, fps: 120)
+    for n in 1...12 {
+      let now = 1.035 + Double(n) / 120
+      pacer.push(n, layout: wide, at: now)
+      if n > 1 { _ = pacer.pull(at: now) }
+    }
+    precondition(!pacer.hasPending, "Stable arrivals must drain the lead")
+    burst(1140)
+    precondition(pacer.pull(at: 1.158) == 3 && !pacer.hasPending)
+  }
+
+  private static func checkAndroidBurstDrain() {
+    var pacer = FarlinkFramePacer<Int>()
+    pacer.setSource(android: true, fps: 120)
+    func send(_ value: Int, _ ms: Double) { pacer.push(value, layout: nil, at: ms / 1000) }
+    func draw(_ ms: Double) -> Int? { pacer.pull(at: ms / 1000) }
+    send(0, 0)
+    precondition(draw(1) == 0)
+    send(1, 4)
+    send(2, 10)
+    send(3, 13)
+    precondition(draw(15) == 1 && pacer.hasPending)
+    precondition(draw(23) == 2 && pacer.hasPending)
+    precondition(draw(31) == 3 && !pacer.hasPending)
+    precondition(draw(39) == nil)
+
+    // Stay bounded if a long decoder callback releases four pictures.
+    send(4, 33)
+    send(5, 36)
+    send(6, 41)
+    send(7, 45)
+    precondition(draw(47) == 5)
+    precondition(draw(55) == 6)
+    precondition(draw(63) == 7)
+    let report = pacer.sample(at: 1)!
+    precondition(report["fps"] as? Int == 7 && report["skipped"] as? Int == 1)
+
+    send(8, 1000)
+    precondition(draw(1001) == 8)
+    send(9, 1002)
+    send(10, 1010)
+    send(11, 1016)
+    // Neither a hidden window nor a change of source can revive a backlog.
+    precondition(draw(1040) == 11 && !pacer.hasPending)
+    send(12, 1042)
+    send(13, 1048)
+    send(14, 1052)
+    pacer.setSource(android: false, fps: 120)
+    precondition(draw(1053) == 14 && !pacer.hasPending)
+
+    var frames = FarlinkFramePacer<Frame>()
+    frames.setSource(android: true, fps: 120)
+    let refs = (1...18).map { n -> WeakFrame in
+      let frame = Frame(n)
+      frames.push(frame, layout: nil, at: Double(n) * 0.004)
+      return WeakFrame(frame)
+    }
+    precondition(refs.compactMap { $0.value }.count <= 3)
+    frames.reset()
+    precondition(refs.allSatisfy { $0.value == nil })
+  }
+
+  private static func checkAndroidRateChange() {
+    var pacer = FarlinkFramePacer<Int>()
+    pacer.setSource(android: true, fps: 90)
+    pacer.push(0, layout: nil, at: 0)
+    precondition(pacer.pull(at: 0.001) == 0)
+    pacer.push(1, layout: nil, at: 0.003)
+    pacer.push(2, layout: nil, at: 0.009)
+    pacer.push(3, layout: nil, at: 0.016)
+    // At 90 Hz the oldest has expired even though the draw is within
+    // the recovery window. Still use the other two pictures in order.
+    precondition(pacer.pull(at: 0.0235) == 2)
+    precondition(pacer.pull(at: 0.0345) == 3)
+    pacer.push(4, layout: nil, at: 0.035)
+    pacer.setSource(android: true, fps: 120)
+    pacer.push(5, layout: nil, at: 0.038)
+    precondition(pacer.pull(at: 0.043) == 5 && !pacer.hasPending)
+    pacer.push(6, layout: nil, at: 0.044)
+    pacer.push(7, layout: nil, at: 0.048)
+    pacer.setSource(android: true, fps: 120)  // Repeated telemetry is inert.
+    precondition(pacer.pull(at: 0.051) == 6)
+    precondition(pacer.pull(at: 0.059) == 7)
+    pacer.push(8, layout: nil, at: 0.060)
+    pacer.setSource(android: true, fps: 60)
+    pacer.push(9, layout: nil, at: 0.065)
+    precondition(pacer.pull(at: 0.068) == 9 && !pacer.hasPending)
+  }
+
+  private static func checkAndroidMixedCadence() {
+    for rate in [60, 90, 120] {
+      let box = FarlinkTextureMailbox<Int>()
+      box.activate(7)
+      box.setSource(android: true, fps: rate)
+      for tick in [0, 1, 2, 4, 5, 6] {
+        let time = Double(tick) / 120
+        precondition(box.publish(tick, at: time))
+        precondition(box.takeQueuedWake() == 7)
+        let draw = box.consume(at: time + 0.001)
+        precondition(draw.image == tick)
+        precondition(draw.wake == (tick == 6 && rate == 90))
+        if draw.wake { precondition(box.takeQueuedWake() == 7) }
+      }
+      let retry = box.consume(at: 0.059)
+      precondition(retry.image == 6 && retry.wake == (rate == 90))
+      if retry.wake { precondition(box.takeQueuedWake() == 7) }
+      precondition(!box.consume(at: 0.059).wake)
+      precondition(!box.consume(at: 0.080).wake)
+      precondition(box.sample(at: 1)?["fps"] as? Int == 6)
+    }
+    var pacer = FarlinkFramePacer<Int>()
+    pacer.setSource(android: true, fps: 90)
+    for n in 1...8 {
+      let t = Double(n) / 90
+      pacer.push(n, layout: nil, at: t)
+      precondition(pacer.pull(at: t) == n)
+    }
+    precondition(pacer.shouldAnticipate(at: 0.090, fresh: true))
+    pacer.setSource(android: true, fps: 60)
+    precondition(!pacer.shouldAnticipate(at: 0.090, fresh: true))
   }
 
   private static func checkPullStats() {

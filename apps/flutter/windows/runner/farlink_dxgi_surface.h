@@ -126,6 +126,9 @@ class DxgiPresenter {
     std::lock_guard lock(context_mutex_);
     if (!present_ || present_->width != frame.width ||
         present_->height != frame.height || present_->format != format) {
+      // OpenSharedResource retains the allocation even after a decoder
+      // pool is retired. Do not pin its full 4K slots across size changes.
+      opened_sources_.clear();
       present_ = Allocate(frame.width, frame.height, format);
       if (!present_) return false;
     }

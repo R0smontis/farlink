@@ -22,6 +22,9 @@ class _FakeMobile {
           expect(attempt, greaterThan(latestAttempt));
           latestAttempt = attempt;
           return (textures[attempt] = Completer<int>()).future;
+        case 'mobileUpdateFrame':
+          frozenAttempts.add(call.arguments['attempt'] as int);
+          return null;
         case 'mobileDisconnect':
           final attempt = call.arguments['attempt'] as int;
           disconnectAttempts.add(attempt);
@@ -52,6 +55,7 @@ class _FakeMobile {
   final textures = <int, Completer<int>>{};
   final attemptDisconnects = <int, Completer<void>>{};
   final disconnectAttempts = <int>[];
+  final frozenAttempts = <int>[];
   final releasedAttempts = <int>[];
   Completer<void>? disconnect;
   int latestAttempt = 0;
@@ -100,7 +104,9 @@ class _FakeMobile {
 }
 
 void main() {
-  testWidgets('Android host end is a normal close without a retry', (tester) async {
+  testWidgets('Android host end is a normal close without a retry', (
+    tester,
+  ) async {
     final mobile = await _connectedMobile(tester, 'android');
     await tester.tap(find.text('键盘'));
     await tester.pumpAndSettle();
@@ -117,7 +123,126 @@ void main() {
     await mobile.dispose();
   });
 
+  testWidgets('an unsaved mobile login never promises unattended recovery', (
+    tester,
+  ) async {
+    final mobile = await _connectedMobile(tester, 'android');
+    await mobile.notice({
+      'host_update': {'retry_after_ms': 500},
+    });
+    await tester.pump();
+    expect(find.text('更新后请在此窗口重新验证'), findsOneWidget);
+    await mobile.notice({'status': 'disconnected'});
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    expect(mobile.latestAttempt, 1);
+    expect(find.text('重新连接'), findsOneWidget);
+    await mobile.dispose();
+  });
+
   for (final platform in ['android', 'ios']) {
+    testWidgets(
+      '$platform update retries a temporary outage on the same page',
+      (tester) async {
+        final mobile = await _connectedMobile(
+          tester,
+          platform,
+          remembered: true,
+        );
+        final original = tester.element(find.byType(ControlDeviceView));
+        final epoch = mobile.controller.sessionEpoch;
+        await mobile.notice({
+          'host_update': {'retry_after_ms': 500, 'window_ms': 60000},
+        });
+        await tester.pump();
+        expect(find.text('对端更新中'), findsOneWidget);
+        await mobile.notice({'status': 'closed', 'host_disconnected': true});
+        await tester.pump(const Duration(milliseconds: 550));
+        await tester.pump();
+        expect(mobile.latestAttempt, 2);
+        expect(mobile.disconnectAttempts, [1]);
+        await mobile.notice({'status': 'failed', 'error': 'socket closed'});
+        mobile.textures[2]!.completeError(
+          PlatformException(
+            code: 'connection_failed',
+            message: 'socket closed',
+          ),
+        );
+        await tester.pump();
+        expect(find.text('连接失败'), findsNothing);
+        expect(find.text('对端更新中'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1600));
+        await tester.pump();
+        expect(mobile.latestAttempt, 3);
+        expect(mobile.disconnectAttempts, [1, 2]);
+        expect(mobile.frozenAttempts, [1]);
+        await mobile.notice({
+          'status': 'closed',
+          'host_disconnected': true,
+        }, attempt: 1);
+        await _finishMobileRegistration(mobile, 3, 17);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(mobile.controller.sessionEpoch, epoch);
+        expect(tester.element(find.byType(ControlDeviceView)), same(original));
+        expect(mobile.current.activeSession!.isConnected, isTrue);
+        expect(tester.widget<Texture>(find.byType(Texture)).textureId, 17);
+        await mobile.dispose();
+      },
+    );
+
+    testWidgets(
+      '$platform ignores late texture registration after the update deadline',
+      (tester) async {
+        final mobile = await _connectedMobile(
+          tester,
+          platform,
+          remembered: true,
+        );
+        final original = tester.element(find.byType(ControlDeviceView));
+        await mobile.notice({
+          'host_update': {'retry_after_ms': 500, 'window_ms': 15000},
+        });
+        await tester.pump();
+        await mobile.notice({'status': 'disconnected'});
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pump();
+        expect(mobile.latestAttempt, 2);
+        await tester.pump(const Duration(seconds: 15));
+        await tester.pump();
+        expect(mobile.disconnectAttempts, [1, 2]);
+        expect(mobile.controller.retryingSession, isFalse);
+        await _finishMobileRegistration(mobile, 2, 42);
+        await tester.pump(const Duration(seconds: 3));
+        expect(mobile.current.activeTextureId, isNull);
+        expect(mobile.current.activeSession!.isFailed, isTrue);
+        expect(tester.element(find.byType(ControlDeviceView)), same(original));
+        expect(find.text('重新连接'), findsOneWidget);
+        expect(mobile.latestAttempt, 2);
+        await mobile.dispose();
+      },
+    );
+
+    testWidgets('$platform close while replacing an update transport wins', (
+      tester,
+    ) async {
+      final mobile = await _connectedMobile(tester, platform, remembered: true);
+      final ack = mobile.attemptDisconnects[1] = Completer<void>();
+      await mobile.notice({
+        'host_update': {'retry_after_ms': 500},
+      });
+      await tester.pump();
+      await mobile.notice({'status': 'disconnected'});
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(mobile.disconnectAttempts, [1]);
+      await mobile.controller.disconnectActiveSession();
+      ack.complete();
+      await tester.pump(const Duration(seconds: 4));
+      expect(mobile.current.activeSession, isNull);
+      expect(mobile.latestAttempt, 1);
+      await mobile.dispose();
+    });
+
     testWidgets(
       '$platform native notice bursts keep first-frame, stats and transitions',
       (tester) async {
@@ -491,10 +616,18 @@ void main() {
 
 Future<_FakeMobile> _connectedMobile(
   WidgetTester tester,
-  String platform,
-) async {
+  String platform, {
+  bool remembered = false,
+}) async {
   final mobile = _FakeMobile(tester, platform);
-  mobile.startup.complete({'host': 'signal.example.test', 'port': 443});
+  mobile.startup.complete({
+    'host': 'signal.example.test',
+    'port': 443,
+    if (remembered)
+      'devices': [
+        {'id': 'same-peer', 'has_saved_password': true},
+      ],
+  });
   await mobile.mount();
   await tester.pump(const Duration(milliseconds: 120));
   final connecting = mobile.controller.connectById(

@@ -515,8 +515,8 @@ class _AndroidOperations extends StatelessWidget {
 
 /// A custom cap changes only the rate, retaining the selected capture size.
 /// The session stays on the last acknowledged setting until the host replies.
-class _AndroidQuality extends StatefulWidget {
-  const _AndroidQuality({
+class _MobileQuality extends StatefulWidget {
+  const _MobileQuality({
     super.key,
     required this.session,
     required this.ctrl,
@@ -527,10 +527,10 @@ class _AndroidQuality extends StatefulWidget {
   final Color accent;
 
   @override
-  State<_AndroidQuality> createState() => _AndroidQualityState();
+  State<_MobileQuality> createState() => _MobileQualityState();
 }
 
-class _AndroidQualityState extends State<_AndroidQuality> {
+class _MobileQualityState extends State<_MobileQuality> {
   int? draft;
   late final _rate = ShadSliderController(initialValue: cap.toDouble());
   @override
@@ -553,7 +553,7 @@ class _AndroidQualityState extends State<_AndroidQuality> {
   bool get editable => session.maxCustomBitrateMbps > 0;
 
   @override
-  void didUpdateWidget(_AndroidQuality oldWidget) {
+  void didUpdateWidget(_MobileQuality oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (session.customBitrateEnabled && session.customBitrateMbps == draft) {
       draft = null;
@@ -738,7 +738,7 @@ class _AndroidQualityState extends State<_AndroidQuality> {
         .toList();
     final custom = editable && (draft != null || session.customBitrateEnabled);
     final value = draft ?? cap;
-    const names = ['省流', '标清', '高清', '超清', '原画'];
+    final names = presetNames.reversed;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -774,9 +774,36 @@ class _AndroidQualityState extends State<_AndroidQuality> {
             }),
             const SizedBox(height: 7),
           ],
-          if (custom)
-            _editor(value)
-          else
+          if (custom) ...[
+            _editor(value),
+            if (session.supportsResolutionCap) ...[
+              const SizedBox(height: 6),
+              Row(children: [
+                const Expanded(child: Text('分辨率上限', style: TextStyle(fontSize: 12, color: _androidMuted))),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () async {
+                    final ctrl = widget.ctrl;
+                    final epoch = ctrl.sessionEpoch;
+                    final selected = await chooseVideoSize(context,
+                        (session.customWidth, session.customHeight));
+                    if (!mounted || !ctrl.mounted || ctrl.sessionEpoch != epoch || selected == null) return;
+                    ctrl.setSessionResolution(selected, mbps: value);
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(customVideoSizes.containsKey((session.customWidth, session.customHeight))
+                        ? '自定义…' : videoSizeLabel((session.customWidth, session.customHeight)),
+                        style: const TextStyle(color: _androidWhite, fontSize: 12)),
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              _segments([for (final label in customVideoSizes.values) (label, null)],
+                customVideoSizes.keys.toList().indexOf((session.customWidth, session.customHeight)),
+                (i) => widget.ctrl.setSessionResolution(customVideoSizes.keys.elementAt(i), mbps: value)),
+            ],
+          ] else
             _segments(
               [
                 for (final (i, title) in names.indexed)

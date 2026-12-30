@@ -592,6 +592,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           }
         }
 
+        props->host_restarting_.store(false, std::memory_order_release);
         props->host_disconnected_.store(false, std::memory_order_release);
         props->connection_established_ = true;
         // Ice-ready anchor for the first-presented observability line.
@@ -609,7 +610,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
         // The LAN manager also reports Closed for network failures. Only a
         // peer bye or the explicit control notice means the host ended it.
         if (status == MiniRtcConnectionStatus::MiniRtcConnectionClosed &&
-            !props->closing_ && props->was_connected_ &&
+            !props->closing_ && props->was_connected_ && !props->host_restarting_ &&
             (!handler->IsDirect() || (props->lan_session_ &&
                                       props->lan_session_->error == "RemoteClosed"))) {
           props->host_disconnected_.store(true, std::memory_order_release);
@@ -706,9 +707,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           props->cursor_presentation_ = {};
         }
 
-        std::shared_ptr<std::vector<unsigned char>> native_snapshot;
-        int native_snapshot_width = 0;
-        int native_snapshot_height = 0;
+        VideoRenderer::Snapshot native_snapshot;
         bool needs_native_snapshot = false;
         if (runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Screenshot) {
           std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
@@ -716,13 +715,8 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
               !props->thumbnail_frame_ || props->thumbnail_frame_->empty();
         }
         if (needs_native_snapshot) {
-          auto native_renderer = props->GetVideoRenderer();
-          auto snapshot = std::make_shared<std::vector<unsigned char>>();
-          if (native_renderer &&
-              native_renderer->CopyLatestNv12(remote_id, snapshot.get(),
-                                              &native_snapshot_width,
-                                              &native_snapshot_height)) {
-            native_snapshot = std::move(snapshot);
+          if (auto renderer = props->GetVideoRenderer()) {
+            native_snapshot = renderer->PinLatestNv12(remote_id);
           }
         }
         {
@@ -745,9 +739,7 @@ void PeerEventHandler::DispatchConnectionStatus(MiniRtcConnectionStatus status,
           if (native_snapshot &&
               runtime->config_center_->GetRemotePreviewMode() == RemotePreviewMode::Screenshot &&
               (!props->thumbnail_frame_ || props->thumbnail_frame_->empty())) {
-            props->thumbnail_frame_ = std::move(native_snapshot);
-            props->thumbnail_width_ = native_snapshot_width;
-            props->thumbnail_height_ = native_snapshot_height;
+            props->thumbnail_snapshot_ = std::move(native_snapshot);
           }
           props->video_width_ = 0;
           props->video_height_ = 0;
@@ -1033,6 +1025,9 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   if (owns_capture && interactive_desktop_ready) {
     action.i.session_virtual_display_limit = devices_.SessionVirtualLimit();
     action.i.supports_session_virtual_display = action.i.session_virtual_display_limit > 0;
+#if defined(_WIN32) || defined(__APPLE__)
+    action.i.supports_native_virtual_mode = action.i.supports_session_virtual_display;
+#endif
 #ifdef __APPLE__
     if (action.i.supports_session_virtual_display) {
       for (const auto& mode : mac_virtual_display_policy::SessionModes({}))
@@ -1061,7 +1056,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_microphone_playback = action.i.voice_route == 1;
 #endif
   action.i.microphone_playback_allowed = action.i.supports_microphone_playback &&
-      microphone_playback_allowed_.load();
+      IncomingAssistanceAllowed() && microphone_playback_allowed_.load();
   action.i.true_color_444_ready = owns_capture && HostTrueColorReady();
   action.preferred_display_resolutions = preferences;
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))

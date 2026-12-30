@@ -633,6 +633,10 @@ void CheckSessionRecoveryAndHostReconnect() {
               parsed_notice->window_ms == 90000,
           "Host restart notice must round-trip cleanly");
 
+  Require(!ParseHostRestartingMessage(R"({"type":"host_restarting"})") &&
+              !ParseHostRestartingMessage(R"({"type":"host_restarting","reason":"shutdown"})") &&
+              !ParseHostRestartingMessage(R"({"type":"host_disconnect","reason":"update"})"),
+          "Only an explicit update notice can authorize update recovery");
   // HostReconnectScheduler backoff, cancel, and expiry.
   HostReconnectScheduler scheduler;
   const auto t0 = HostReconnectScheduler::Clock::now();

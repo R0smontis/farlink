@@ -21,6 +21,7 @@ struct AccountEndpoint {
   int port = 9099;
   std::string ca_cert_path;
   int timeout_seconds = 10;
+  bool bypass_tunnels = false;
 };
 
 struct AccountApiError {

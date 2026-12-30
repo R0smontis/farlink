@@ -123,6 +123,7 @@ class SessionDisplays {
     this.canCreateVirtual = false,
     this.virtualLimit = maxVirtualDisplays,
     this.virtualModes = const [],
+    this.nativeVirtualMode = false,
     this.ownedVirtualKey,
     this.ownedVirtualKeys = const [],
     this.virtualPending = false,
@@ -145,6 +146,19 @@ class SessionDisplays {
   final bool canCreateVirtual;
   final int virtualLimit;
   final List<SessionVirtualMode> virtualModes;
+  final bool nativeVirtualMode;
+
+  // Match the full panel in landscape pixels, independent of insets,
+  // keyboard, app zoom or the current orientation. Encoders need even sizes.
+  SessionVirtualMode? panelMode(int width, int height, int fps, String host) {
+    if (!nativeVirtualMode || (host != 'windows' && host != 'macos')) return null;
+    final w = (width >= height ? width : height) & ~1;
+    final h = (width >= height ? height : width) & ~1;
+    if (w < 800 || h < 600 || w > 5120 || h > 2880 || w > 3 * h) return null;
+    var hz = fps >= 30 && fps <= 144 ? fps : 60;
+    if (host == 'macos') hz = hz >= 90 ? 120 : hz >= 45 ? 60 : 30;
+    return (width: w, height: h, hz: hz);
+  }
   final String? ownedVirtualKey;
   final List<String> ownedVirtualKeys;
   final bool virtualPending;
@@ -263,6 +277,7 @@ class SessionDisplays {
       canCreateVirtual: json['can_create_virtual_display'] == true,
       virtualLimit: _limit(json),
       virtualModes: _modes(json['virtual_display_modes']),
+      nativeVirtualMode: json['supports_native_virtual_mode'] == true,
       ownedVirtualKey: ownedKeys.isNotEmpty ? ownedKeys.first : primaryVirtual,
       ownedVirtualKeys: ownedKeys,
       virtualPending: json['virtual_display_pending'] == true,
@@ -317,6 +332,9 @@ class SessionDisplays {
       sources: sources,
       received: selectedId,
       virtualLimit: _limit(json, previous.virtualLimit),
+      nativeVirtualMode: json.containsKey('supports_native_virtual_mode')
+          ? json['supports_native_virtual_mode'] == true
+          : previous.nativeVirtualMode,
       virtualModes: json.containsKey('virtual_display_modes')
           ? _modes(json['virtual_display_modes']) : previous.virtualModes,
       canCreateVirtual: json.containsKey('can_create_virtual_display')

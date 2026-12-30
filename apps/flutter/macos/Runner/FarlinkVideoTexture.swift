@@ -206,7 +206,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
        CVPixelBufferGetPixelFormatType(frame) == kCVPixelFormatType_32BGRA {
       // A paused desktop can have no future frame to prime the fallback.
       wake = mailbox.publish(frame, layout: FarlinkFrameLayout(frame))
-      surfaceFrames = FarlinkFramePacer()
+      surfaceFrames.reset()
     } else {
       surfaceFrames.discardPending()
     }
@@ -334,6 +334,13 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
 
   var textureId: Int64? { mailbox.registeredID }
 
+  func setSource(android: Bool, fps: Int) {
+    surfaceLock.lock()
+    defer { surfaceLock.unlock() }
+    surfaceFrames.setSource(android: android, fps: fps)
+    mailbox.setSource(android: android, fps: fps)
+  }
+
   func pullStats() -> [String: Any]? {
     let now = ProcessInfo.processInfo.systemUptime
     surfaceLock.lock()
@@ -407,7 +414,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
   func deactivate() -> Int64? {
     if let surfaceView { detachSurface(surfaceView) }
     surfaceLock.lock()
-    surfaceFrames = FarlinkFramePacer()
+    surfaceFrames.reset()
     presentations = FarlinkSurfaceStats()
     surfaceLock.unlock()
     return mailbox.deactivate()
@@ -426,7 +433,7 @@ final class FarlinkVideoTexture: NSObject, FlutterTexture {
       return
     }
     if surfaceFrames.latest != nil {
-      surfaceFrames = FarlinkFramePacer()
+      surfaceFrames.reset()
       presentations = FarlinkSurfaceStats()
     }
     let wake = mailbox.publish(buffer, layout: FarlinkFrameLayout(buffer))

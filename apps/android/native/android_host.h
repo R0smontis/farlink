@@ -39,9 +39,19 @@ class Host {
              }) {}
 
   bool AnnounceStop(MiniRtcPeerPtr* identity) {
-    const auto peer = gate->BeginLocalStop();
+    return Announce(identity, gate->BeginLocalStop(), R"({"type":"host_disconnect"})");
+  }
+
+  void AnnounceUpdate(MiniRtcPeerPtr* identity) {
+    // The Android package installer can still be cancelled. Keep the local
+    // sharing grant intact until the user or the OS actually ends the session.
+    Announce(identity, gate->StreamingPeer(),
+             R"({"type":"host_restarting","reason":"update","retry_after_ms":3000,"window_ms":120000})");
+  }
+
+  template <class Peer, size_t N>
+  bool Announce(MiniRtcPeerPtr* identity, const Peer& peer, const char (&notice)[N]) {
     if (!streaming_ || !peer.token) return false;
-    static constexpr char notice[] = R"({"type":"host_disconnect"})";
     if (peer.lan) {
       bool sent = false;
       lan_.WithPeer(peer.token, [&](MiniRtcPeerPtr* rtc, const std::string& id) {
@@ -98,14 +108,14 @@ class Host {
 
   void Configured(uint32_t request_id, int fps) {
     if (!configuring_ || configuring_->request_id != request_id ||
-        (!IsValidVideoFrameRate(fps) || fps > 120)) return;
+        (!IsValidCustomVideoFrameRate(fps) || fps > 120)) return;
     configuring_->frame_rate = fps;
     configured_ = true;
   }
 
   json Tick(MiniRtcPeerPtr* identity, bool allow_control, bool video_only, int editor) {
     if (video_only) {
-      if (!surface_active_ || !streaming_) return {};
+      if (!surface_active_ || !streaming_ || video_paused_) return {};
       const auto peer = gate->StreamingPeer();
       if (!peer.token || !Connected(peer, identity)) return {{"end", "closed"}};
       if (auto frame = surface.TakeDue()) {
@@ -211,11 +221,19 @@ class Host {
         reply.vs.adaptive_resolution = static_cast<uint8_t>(VideoAdaptiveResolutionMode::kDisabled);
         // MediaProjection has already scaled the image. Applying a second
         // 16:9 pixel budget here would shrink portrait sources again.
-        reply.vs.accepted = configured_ && MiniRtcUpdateVideoSettings(rtc, id.data(), id.size(),
+        reply.vs.accepted = configured_ && (configuring_->paused || MiniRtcUpdateVideoSettings(rtc, id.data(), id.size(),
             MiniRtcVideoQualityHigh, reply.vs.frame_rate,
-            MiniRtcVideoDegradationPreference::MaintainResolution) == 0;
-        if (reply.vs.accepted) rtc_fps_ = reply.vs.frame_rate;
-        const auto message = reply.to_json();
+            MiniRtcVideoDegradationPreference::MaintainResolution) == 0);
+        if (reply.vs.accepted && !configuring_->paused) rtc_fps_ = reply.vs.frame_rate;
+        if (configuring_->version && reply.vs.accepted) {
+          reply.vs.accepted = MiniRtcUpdateVideoBitrateLimit(rtc, id.data(), id.size(),
+              configuring_->bitrate) == 0;
+          if (reply.vs.accepted) bitrate_limit_ = configuring_->bitrate;
+        }
+        const auto message = configuring_->version
+            ? json{{"type", "deskhub_preview_status"}, {"version", configuring_->version},
+                   {"request_id", reply.vs.request_id}, {"accepted", reply.vs.accepted}}.dump()
+            : reply.to_json();
         MiniRtcSendReliableDataFrameToPeer(rtc, message.data(), message.size(),
             kControlStream, id.data(), id.size());
       };
@@ -229,13 +247,20 @@ class Host {
     if (requested_ && !configuring_ && now >= next_change_) {
       configuring_ = requested_;
       requested_.reset();
-      update["video"] = {configuring_->quality, configuring_->frame_rate, configuring_->request_id};
+      if (video_paused_ && !configuring_->paused) surface.RequestSync();
+      video_paused_ = configuring_->paused;
+      if (video_paused_) {
+        configured_ = true;
+      } else {
+        update["video"] = {configuring_->quality, configuring_->frame_rate, configuring_->request_id,
+                           configuring_->width, configuring_->height};
+      }
       next_change_ = now + std::chrono::milliseconds(250);
       settings_deadline_ = now + std::chrono::seconds(2);
     }
     // Only raw pictures may be resubmitted on an idle desktop. A Surface
     // encoder produces a fresh access unit when a static refresh is needed.
-    if (surface_active_ ? encoded.has_value() : (fresh || now >= repeat_)) {
+    if (!video_paused_ && (surface_active_ ? encoded.has_value() : (fresh || now >= repeat_))) {
       const int result = SendPicture(peer, identity, encoded ? &*encoded : nullptr);
       if (result == kClosed) return {{"end", "closed"}};
       if (result < 0 && failures_ >= 30) return {{"end", "encoder"}};
@@ -296,7 +321,9 @@ class Host {
       MiniRtcEncoderFeedback feedback{};
       const int result = MiniRtcSendEncodedVideoToPeer(rtc, &packet, display_.c_str(),
           id.data(), id.size(), &feedback);
-      surface.Feedback(frame.generation, feedback.target_bitrate_bps,
+      const int target = feedback.target_bitrate_bps;
+      surface.Feedback(frame.generation, bitrate_limit_ > 0 && (target <= 0 || target > bitrate_limit_)
+                           ? bitrate_limit_ : target,
                        feedback.request_idr || result < 0, result == 0);
 #ifdef __ANDROID__
       // Aggregate counters only. Distinguish codec output, local queue
@@ -334,6 +361,9 @@ class Host {
       auto info = MakeHostInformation(name_, {{"Android", 0, 0, w, h}}, false,
                                       version_, HostPlatform::Android);
       info.i.supports_video_settings = true;
+      info.i.supports_deskhub_preview = true;
+      info.i.supports_deskhub_resolution = true;
+      info.i.supports_deskhub_bandwidth = true;
       info.i.supports_text_input = supports_text_;
       info.i.supports_high_fps = high_fps;
       std::snprintf(info.i.capture_method, sizeof(info.i.capture_method), "%s", method);
@@ -374,7 +404,9 @@ class Host {
   std::string name_, version_, address_;
   const std::string display_ = MakeDisplayStreamId(0);
   Clock::time_point check_address_{}, repeat_{}, next_change_{}, settings_deadline_{};
-  std::optional<VideoSettings> requested_, configuring_;
+  std::optional<Gate::VideoRequest> requested_, configuring_;
+  bool video_paused_ = false;
+  int bitrate_limit_ = 0;
   bool configured_ = false;
   std::optional<Clock::time_point> arrival_;
   std::mutex frames_;

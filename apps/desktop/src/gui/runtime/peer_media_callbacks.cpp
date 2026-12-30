@@ -261,6 +261,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         props->front_frame_.reset();
         props->back_frame_.reset();
         props->thumbnail_frame_.reset();
+        props->thumbnail_snapshot_ = {};
         props->thumbnail_width_ = 0;
         props->thumbnail_height_ = 0;
         props->background_snapshot_time_ = {};
@@ -352,6 +353,7 @@ void PeerEventHandler::OnReceiveVideoBuffer(
       props->video_frame_timing_ = timing;
       if (save_screenshot) {
         props->thumbnail_frame_ = props->front_frame_;
+        props->thumbnail_snapshot_ = {};
         props->thumbnail_width_ = video_frame->width;
         props->thumbnail_height_ = video_frame->height;
       }

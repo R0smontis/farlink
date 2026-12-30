@@ -9,6 +9,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/route_preferences.dart';
 import '../../core/session_media.dart';
 import '../../theme/farlink_theme.dart';
 import 'network_warnings.dart';
@@ -120,14 +121,7 @@ String _qualityLabel(_NetworkReadout s) {
   if (s.customBitrateEnabled && s.bitrateCapBps > 0) {
     return '自定义 ${(s.bitrateCapBps / 1000000).round()}M';
   }
-  return switch (s.qualityPreset) {
-    0 => '原画',
-    1 => '超清',
-    2 => '高清',
-    3 => '标清',
-    4 => '省流',
-    _ => '自动',
-  };
+  return presetLabel(s.qualityPreset);
 }
 
 String _formatRtt(double? v) {

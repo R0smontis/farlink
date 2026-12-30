@@ -215,6 +215,11 @@ void TestMacWheelToWindows() {
             WindowsPixelWheelAccumulator::NeedsWholeNotches(L"MMCMainFrame") &&
             !WindowsPixelWheelAccumulator::NeedsWholeNotches(L"Chrome_WidgetWin_1"),
         "Device Manager needs notches while browsers accept pixels");
+  Check(WindowsPixelWheelAccumulator::NeedsWholeNotches(L"CabinetWClass") &&
+            WindowsPixelWheelAccumulator::NeedsWholeNotches(L"ExploreWClass") &&
+            !WindowsPixelWheelAccumulator::NeedsWholeNotches(L"DirectUIHWND") &&
+            !WindowsPixelWheelAccumulator::NeedsWholeNotches(L"Windows.UI.Core.CoreWindow"),
+        "use Explorer's root, not every DirectUI or XAML control");
 
   ScrollAccumulator sender;
   input_wire::Encoder encoder;
@@ -231,7 +236,7 @@ void TestMacWheelToWindows() {
     return decoded.action.m;
   };
 
-  WindowsPixelWheelAccumulator classic, modern, old;
+  WindowsPixelWheelAccumulator classic, modern, old, explorer;
   auto now = WindowsPixelWheelAccumulator::Clock::time_point{};
   for (int i = 1; i <= 11; ++i) {
     const auto m = tick(-4);
@@ -241,6 +246,10 @@ void TestMacWheelToWindows() {
           "pixel-only path reproduces the eleven-tick delay");
     Check(classic.AccumulateForTarget(true, m.dy, tree, m.s, now) == 120,
           "each slow click immediately scrolls Device Manager");
+    const auto list = WindowsPixelWheelAccumulator::NeedsWholeNotches(L"CabinetWClass")
+                          ? static_cast<uintptr_t>(100 + i % 2) : 0;
+    Check(explorer.AccumulateForTarget(true, m.dy, list, m.s, now) == 120,
+          "even a first slow tick over a different Explorer pane scrolls once");
     Check(modern.AccumulateForTarget(true, m.dy, 0, m.s, now) == 11,
           "modern window still receives sub-notch motion");
     now += 400ms;

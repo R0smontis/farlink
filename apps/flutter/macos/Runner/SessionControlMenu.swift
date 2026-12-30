@@ -243,8 +243,25 @@ private final class SessionControlMenu: NSObject {
   }
 }
 
+// Keep AppKit's live value label while coalescing encoder changes. Keyboard
+// and accessibility actions outside mouse tracking still apply immediately.
+private final class MenuTrackingSlider: NSSlider {
+  var commitOnRelease = false
+  private(set) var previewing = false
+
+  override func mouseDown(with event: NSEvent) {
+    previewing = commitOnRelease
+    let initialValue = doubleValue.rounded()
+    super.mouseDown(with: event)
+    previewing = false
+    if commitOnRelease, doubleValue.rounded() != initialValue, let action, let target {
+      sendAction(action, to: target)
+    }
+  }
+}
+
 private final class MenuSlider: NSView {
-  private let slider = NSSlider()
+  private let slider = MenuTrackingSlider()
   private let value = NSTextField(labelWithString: "")
   private let unit: String
   private let changed: (Int) -> Void
@@ -266,6 +283,7 @@ private final class MenuSlider: NSView {
     slider.maxValue = (row["max"] as? NSNumber)?.doubleValue ?? 100
     slider.doubleValue = (row["value"] as? NSNumber)?.doubleValue ?? 0
     slider.isContinuous = true
+    slider.commitOnRelease = row["commitOnRelease"] as? Bool == true
     slider.setAccessibilityLabel(title.stringValue)
     slider.target = self
     slider.action = #selector(slide)
@@ -278,6 +296,6 @@ private final class MenuSlider: NSView {
   @objc private func slide() {
     let current = Int(slider.doubleValue.rounded())
     value.stringValue = "\(current)\(unit)"
-    changed(current)
+    if !slider.previewing { changed(current) }
   }
 }

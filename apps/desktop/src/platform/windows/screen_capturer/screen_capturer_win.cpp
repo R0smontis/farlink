@@ -477,6 +477,16 @@ const ScreenCapturerWin::BoundSessionVirtual* ScreenCapturerWin::SessionOutputLo
   return nullptr;
 }
 
+bool ScreenCapturerWin::AllowsAdditionalOutput(int slot, void* monitor) {
+  if (!monitor || !running_.load() || paused_.load() ||
+      secure_desktop_capture_active_.load() || native_cursor_transition_.load()) return false;
+  std::lock_guard lock(alias_mutex_);
+  if (slot < 0 || static_cast<size_t>(slot) >= aliases_.canonical.size() ||
+      aliases_.canonical[slot].handle != monitor || aliases_.BackendIndex(slot) < 0)
+    return false;
+  return !IsSessionVirtualSlotLocked(slot) || SessionOutputCurrentLocked(slot);
+}
+
 bool ScreenCapturerWin::SessionOutputCurrentLocked(int slot) const {
   const auto* output = SessionOutputLocked(slot);
   if (!output || aliases_.BackendIndex(slot) < 0) return false;

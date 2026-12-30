@@ -95,19 +95,34 @@ void TestDeferredOpen() {
     CHECK(false);
   }
 
+  // A blocked close may delay the next driver open, never the receive
+  // thread, which can still enqueue or revoke pending frames.
+  std::promise<void> closing, allow_close, reopened;
+  auto reopen = reopened.get_future();
+  {
+    std::lock_guard lock(delivery);
+    startup.Retire([&] {
+      closing.set_value();
+      allow_close.get_future().wait();
+    });
+  }
+  CHECK(closing.get_future().wait_for(2s) == std::future_status::ready);
   // Reopen after completion. An unbound/dropped peer must never be replayed.
   std::promise<bool> drained;
   {
     std::lock_guard lock(delivery);
     CHECK(!startup.pending());
-    CHECK(startup.Start(delivery, [] { return 0u; },
+    CHECK(startup.Start(delivery, [&] { reopened.set_value(); return 0u; },
                         [&](uint32_t device, Starter::Frames frames) {
                           drained.set_value(!device && frames.empty());
                         }));
     startup.Enqueue("gone", "x", 1);
     startup.Forget("gone");
   }
+  CHECK(reopen.wait_for(20ms) == std::future_status::timeout);
+  allow_close.set_value();
   startup.Stop(delivery);
+  CHECK(reopen.wait_for(0ms) == std::future_status::ready);
   CHECK(!startup.pending());
   auto done = drained.get_future();
   CHECK(done.wait_for(0ms) == std::future_status::ready && done.get());

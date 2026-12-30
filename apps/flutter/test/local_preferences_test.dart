@@ -9,6 +9,7 @@ import 'package:farlink_app/main.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/split_home/host_file_drop_prompt.dart';
 import 'package:farlink_app/ui/split_home/remote_assist_page.dart';
+import 'package:farlink_app/ui/split_home/settings_page.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -69,6 +70,34 @@ Future<void> _show(WidgetTester tester, _PreferencesController ctrl, Widget body
 }
 
 void main() {
+  testWidgets('desktop proxy hint distinguishes direct mode and system DIRECT',
+      (tester) async {
+    final ctrl = _PreferencesController();
+    ctrl.saved.addAll({
+      'signal_proxy_status': 'direct',
+      'proxy': const NetworkProxy(NetworkProxyMode.direct).toJson(),
+    });
+    ctrl.publish();
+    await _show(tester, ctrl, const SettingsPage());
+    await tester.tap(find.text('网络'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('TUN 虚拟网卡'), findsOneWidget);
+    ctrl.saved['signal_proxy_status'] = 'deferred';
+    ctrl.publish();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('现有会话继续使用原连接'), findsOneWidget);
+    ctrl.saved['signal_proxy_status'] = 'direct';
+    ctrl.saved['proxy'] = const NetworkProxy(NetworkProxyMode.system).toJson();
+    ctrl.publish();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('TUN 虚拟网卡'), findsNothing);
+    expect(find.text('当前信令连接使用直连。'), findsOneWidget);
+  }, variant: const TargetPlatformVariant({
+    TargetPlatform.windows,
+    TargetPlatform.macOS,
+    TargetPlatform.linux,
+  }));
+
   test('preferences reflect a confirmed native write and retain prior state on failure', () {
     final ctrl = _PreferencesController();
     addTearDown(ctrl.dispose);
@@ -131,7 +160,8 @@ void main() {
     expect(find.text('高清'), findsOneWidget);
     expect(find.text('1080P·16M'), findsNothing);
     expect(find.text('标清'), findsOneWidget);
-    expect(find.text('省流'), findsOneWidget);
+    expect(find.text('原画+'), findsOneWidget);
+    expect(find.text('省流'), findsNothing);
     expect(find.text('自定义帧率'), findsOneWidget);
     expect(find.text('编辑档位码率'), findsNothing);
   });

@@ -326,12 +326,10 @@ bool MatchesDesktopSource(const DesktopSource& source, DWORD refresh = 0) {
 }
 
 bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
-                        const DesktopSource& session, DWORD refresh) {
-  // Check active attachments and valid desktop geometry. Windows 11 may adjust
-  // the extended monitor's exact (x, y) or refresh rate when attaching a 2nd+
-  // virtual adapter, so accept any valid non-primary attachment once all
-  // pre-existing displays remain attached.
-  (void)refresh;
+                        const DesktopSource& session, bool require_size, DWORD refresh = 0) {
+  // Distinguish a missing attachment from a recalled (wrong) desktop size.
+  // Changing only the virtual raster must not reapply the physical topology.
+  // Windows may adjust position and refresh on an indirect display.
   size_t matched = 0;
   bool extended = false;
   for (DWORD index = 0;; ++index) {
@@ -345,7 +343,10 @@ bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
       cur.dmSize = sizeof(cur);
       if (primary ||
           !EnumDisplaySettingsExW(session.name.c_str(), ENUM_CURRENT_SETTINGS, &cur, 0) ||
-          cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0) {
+          cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0 ||
+          (require_size && (cur.dmPelsWidth != session.width ||
+                            cur.dmPelsHeight != session.height)) ||
+          (refresh && cur.dmDisplayFrequency != refresh)) {
         return false;
       }
       extended = true;
@@ -372,7 +373,7 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
     if (error) *error = "session_virtual_source_in_use";
     return false;
   }
-  if (!SessionLayoutReady(desktop, session, refresh)) {
+  if (!SessionLayoutReady(desktop, session, false)) {
     // On Windows 11, plugging in an MttVDD target can cause CCD to recall a
     // single-display topology and temporarily turn OFF the pre-existing
     // physical monitor (DISPLAY1). Explicitly restore ALL pre-existing desktop
@@ -475,28 +476,38 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
         break;
       }
     }
-    if (desktop_has_physical && !SessionLayoutReady(desktop, session, refresh)) {
+    if (desktop_has_physical && !SessionLayoutReady(desktop, session, false)) {
       // Fallback ONLY when physical displays were already active (never when
       // Super Screen intentionally turned physical monitors off).
       SetDisplayConfig(0, nullptr, 0, nullptr,
                        SDC_APPLY | SDC_TOPOLOGY_EXTEND);
     }
   }
-  if (!SessionLayoutReady(desktop, session, refresh)) {
+  if (!SessionLayoutReady(desktop, session, true, refresh)) {
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT |
                     DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
-    mode.dmPosition = session.position;
+    DEVMODEW current{};
+    current.dmSize = sizeof(current);
+    const bool attached = SessionLayoutReady(desktop, session, false);
+    mode.dmPosition = attached && EnumDisplaySettingsExW(
+                         session.name.c_str(), ENUM_CURRENT_SETTINGS, &current, 0)
+                         ? current.dmPosition : session.position;
     mode.dmPelsWidth = session.width;
     mode.dmPelsHeight = session.height;
     mode.dmBitsPerPel = 32;
     mode.dmDisplayFrequency = refresh;
     LONG result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
+    if (result != DISP_CHANGE_SUCCESSFUL) {
+      // Preserve the panel's pixels if the driver only offers a nearby Hz.
+      mode.dmFields &= ~DM_DISPLAYFREQUENCY;
+      result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
+    }
     if (result == DISP_CHANGE_SUCCESSFUL) {
       result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, 0, nullptr);
     }
-    if (result != DISP_CHANGE_SUCCESSFUL) {
+    if (result != DISP_CHANGE_SUCCESSFUL && !attached) {
       // Attaching a 2nd+ detached virtual monitor on Windows 11 often requires
       // staging with CDS_UPDATEREGISTRY | CDS_NORESET then committing globally.
       result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr,
@@ -505,14 +516,14 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
         result = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
       }
     }
-    if (result != DISP_CHANGE_SUCCESSFUL && !SessionLayoutReady(desktop, session, refresh)) {
+    if (result != DISP_CHANGE_SUCCESSFUL && !SessionLayoutReady(desktop, session, true)) {
       if (error) *error = "session_virtual_extend_failed:" + std::to_string(result);
       return false;
     }
   }
 
   const auto ready = [&] {
-    return SessionLayoutReady(desktop, session, refresh) &&
+    return SessionLayoutReady(desktop, session, true) &&
            WindowsResolutionDeviceKey(session.name, *key);
   };
   if (WaitForDisplayReadiness(5000, ready, [] { return false; },
@@ -691,8 +702,12 @@ bool SessionVirtualDisplayWin::IsSupported() {
 
 bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
                                       std::string* out_display_key,
-                                      std::string* out_error) {
+                                      std::string* out_error, Mode mode) {
   if (out_error) out_error->clear();
+  if (!super_screen_policy::ValidSessionTiming(mode)) {
+    if (out_error) *out_error = "session_virtual_invalid_mode";
+    return false;
+  }
   if (!IsSupported()) {
     if (out_error) *out_error = "session_virtual_driver_unavailable";
     return false;
@@ -716,7 +731,6 @@ bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
     if (out_error) *out_error = "session_virtual_desktop_unavailable";
     return false;
   }
-  constexpr Mode mode{1920, 1080, 60};
   DesktopSource session{{}, origin, static_cast<DWORD>(mode.width),
                         static_cast<DWORD>(mode.height), false};
   if (!display_.AddSlot(chosen_slot, mode, &session.name, out_error)) return false;

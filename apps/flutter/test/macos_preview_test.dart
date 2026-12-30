@@ -261,7 +261,7 @@ void main() {
       ctrl.setSessionBitrate(20, custom: true);
       expect(read().activeSession?.network.videoBitrateBps, 17000000);
       ctrl.setSessionBitrate(0);
-      expect(read().activeSession?.network.videoBitrateBps, 29600000);
+      expect(read().activeSession?.network.videoBitrateBps, 11900000);
       ctrl.setWatchOnly(true);
       await tester.pump();
       expect(read().activeSession?.watchOnly, true);

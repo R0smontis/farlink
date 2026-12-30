@@ -509,6 +509,11 @@ int ConfigCenter::Load() {
       if (saved.IsValid()) network_proxy_ = std::move(saved);
     }
   }
+  // AcquireHost creates the service INI from the machine snapshot. The GUI
+  // imports only shared device settings and keeps its own local proxy choice.
+  if (ini_->GetLongValue(section_, "shared_identity_config_version", 0) == 1)
+    network_proxy_.service_system_routes =
+        !ini_->GetBoolValue(section_, "bypass_tunnels", true);
   update_channel_.reset();
   if (const char* channel = ini_->GetValue(section_, "update_channel", nullptr)) {
     if (std::strcmp(channel, "stable") == 0) {
@@ -770,9 +775,9 @@ int ConfigCenter::Load() {
   device_adaptive_resolution_ = read_device_numbers("device_adaptive_resolution", 0, 1);
   device_cursor_mode_ = read_device_numbers("device_cursor_mode", 0, 2);
   device_selected_display_ = read_device_numbers("device_selected_display", 0, 31);
-  device_video_frame_rate_ = read_device_numbers("device_video_frame_rate", 30, 144);
+  device_video_frame_rate_ = read_device_numbers("device_video_frame_rate", 15, 240);
   for (auto it = device_video_frame_rate_.begin(); it != device_video_frame_rate_.end();) {
-    if (!IsValidVideoFrameRate(it->second)) {
+    if (!IsValidCustomVideoFrameRate(it->second)) {
       it = device_video_frame_rate_.erase(it);
     } else {
       ++it;
@@ -1183,6 +1188,7 @@ std::string ConfigCenter::ExportSharedHostConfig() const {
   CSimpleIniA host;
   host.SetUnicode(true);
   host.SetLongValue(section_, "shared_identity_config_version", 1);
+  host.SetBoolValue(section_, "bypass_tunnels", network_proxy_.BypassTunnels());
   host.SetBoolValue(section_, "enable_self_hosted", enable_self_hosted_);
   host.SetValue(section_, "signal_server_host", signal_server_host_.c_str());
   host.SetLongValue(section_, "signal_server_port", signal_server_port_);
@@ -2033,6 +2039,13 @@ int ConfigCenter::SetSessionBitrate(const std::string& device, int bps, bool cus
       (custom && bps == 0)) return -1;
   std::lock_guard lock(preferences_mutex_);
   const auto key = DeviceSelector(device);
+  const auto has = [&](const auto& map, int value) {
+    const auto it = map.find(key);
+    return it != map.end() && it->second == value;
+  };
+  if (has(device_video_bitrate_cap_bps_, bps) &&
+      has(device_custom_bitrate_enabled_, custom ? 1 : 0) &&
+      (!custom || has(device_custom_bitrate_mbps_, bps / 1'000'000))) return 0;
   auto caps = device_video_bitrate_cap_bps_;
   auto modes = device_custom_bitrate_enabled_;
   caps[key] = bps;
@@ -2159,28 +2172,25 @@ int ConfigCenter::SetSelectedDisplay(const std::string& device, int display_inde
 int ConfigCenter::GetDeviceVideoFrameRatePreference(const std::string& device) const {
   std::lock_guard lock(preferences_mutex_);
   const auto found = device_video_frame_rate_.find(DeviceSelector(device));
-  if (found != device_video_frame_rate_.end() && IsValidVideoFrameRate(found->second)) {
+  if (found != device_video_frame_rate_.end() && IsValidCustomVideoFrameRate(found->second)) {
     return found->second;
   }
   return video_frame_rate_preference_.load();
 }
 
 int ConfigCenter::SetDeviceVideoFrameRatePreference(const std::string& device, int fps) {
-  if (!IsValidVideoFrameRate(fps)) return -1;
+  if (!IsValidCustomVideoFrameRate(fps)) return -1;
   if (device.empty()) return SetVideoFrameRatePreference(fps);
   std::lock_guard lock(preferences_mutex_);
   const auto selector = DeviceSelector(device);
   const auto existing = device_video_frame_rate_.find(selector);
   const bool same_device = existing != device_video_frame_rate_.end() && existing->second == fps;
-  const bool same_global = video_frame_rate_preference_.load() == fps;
-  if (same_device && same_global) return 0;
+  if (same_device) return 0;
   auto devices = device_video_frame_rate_;
   devices[selector] = fps;
-  if (StoreValues({{"device_video_frame_rate", nlohmann::json(devices).dump()},
-                   {"video_frame_rate_preference", std::to_string(fps)}}) != 0)
+  if (StoreValues({{"device_video_frame_rate", nlohmann::json(devices).dump()}}) != 0)
     return -1;
   device_video_frame_rate_ = std::move(devices);
-  video_frame_rate_preference_.store(fps);
   return 0;
 }
 

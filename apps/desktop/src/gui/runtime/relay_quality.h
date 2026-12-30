@@ -10,9 +10,9 @@ namespace crossdesk {
 
 // Bootstrap a metered relay while its per-device profile is loading.
 struct RelayQuality {
-  static constexpr VideoQualityPreset kPreset = VideoQualityPreset::kSmooth;
+  static constexpr VideoQualityPreset kPreset = VideoQualityPreset::kSd;
   static constexpr int kFrameRate = 30;
-  static constexpr int kBitrateCapBps = 3'000'000;
+  static constexpr int kBitrateCapBps = VideoQualityPresetBitrate(kPreset);
 
   static bool Throttled(const gui_detail::RemoteSession& session) {
     return !session.relay_profile_applied_.load() &&

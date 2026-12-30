@@ -81,6 +81,14 @@ public class HostCapturePlanTest {
                 (w, h, fps) -> false), 864, 1920, 30);
     }
 
+    @Test public void customViewportAndCadence() {
+        expect(HostCapturePlan.bound(1440, 3200, 1920, 1080), 864, 1920, 0);
+        expect(HostCapturePlan.bound(2560, 1440, 0, 0), 2560, 1440, 0);
+        expect(HostCapturePlan.bound(1920, 1080, 3840, 2160), 1920, 1080, 0);
+        expect(HostCapturePlan.surface(1920, 1080, 2, 75, AVC), 1920, 1080, 75);
+        expect(HostCapturePlan.surface(1920, 1080, 2, 24, AVC), 1920, 1080, 24);
+    }
+
     @Test public void surfacePreservesPixelsBeforeReducingResolution() {
         expect(HostCapturePlan.surface(1440, 3200, 2, 120, AVC), 1440, 3200, 120);
         expect(HostCapturePlan.surface(3200, 1440, 2, 90, AVC), 3200, 1440, 90);

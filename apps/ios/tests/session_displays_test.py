@@ -120,6 +120,13 @@ int main() {
     NSDictionary *hole = @{@"left": @0, @"right": @0, @"top": @0, @"bottom": @0};
     NSDictionary *screen = @{@"display_id": @7, @"display_key": @"fresh", @"is_virtual": @YES,
                              @"scale_percent": @125, @"width": @1920, @"height": @1080};
+    FarlinkSessionDisplays *native = [FarlinkSessionDisplays new];
+    [native updateHost:@{@"displays": @[panel], @"supports_session_virtual_display": @YES,
+                         @"supports_native_virtual_mode": @YES}];
+    assert([native.snapshot[@"supports_native_virtual_mode"] boolValue]);
+    assert((![native begin:@{@"create": @YES, @"mode": @[@2556, @1179, @120]} requestID:1]));
+    assert((![native begin:@{@"create": @YES, @"mode": @[@10240, @4320, @120]} requestID:1]));
+    assert(([native begin:@{@"create": @YES, @"mode": @[@2556, @1178, @120]} requestID:1]));
     NSArray *mode = @[@1920, @1080, @60];
     NSDictionary *create = @{@"create": @YES, @"mode": mode};
     assert(![s begin:create requestID:1]);

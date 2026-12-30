@@ -29,7 +29,6 @@ int main() {
   const auto receive = [&](PeerEventHandler* source) {
     runtime.ReceiveMicrophone(id, source, reinterpret_cast<const char*>(silence.data()), sizeof(silence));
   };
-  runtime.SetMicrophonePlaybackAllowed(true);
   runtime.HandleMicrophoneRequest(id, first.get(), request);
   receive(first.get());
   Check(!runtime.microphone_playback_.stream && runtime.replies.empty(),

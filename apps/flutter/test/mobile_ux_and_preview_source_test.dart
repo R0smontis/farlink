@@ -521,6 +521,53 @@ void main() {
   );
 
   testWidgets(
+    'Desktop control: Mac secondary clicks keep one pair per press, even in quick succession',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 720);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      final ctrl = _MobileTestController(
+        platform: 'macos',
+        activeSession: const RemoteSessionState(
+          remoteId: '587438370',
+          displayName: 'Windows PC',
+          status: 'connected',
+          platform: 'windows',
+          trackpadBackend: 1,
+          width: 1920,
+          height: 1080,
+        ),
+      );
+      await tester.pumpWidget(_wrap(ctrl, const ControlDeviceView()));
+      await tester.pumpAndSettle();
+
+      final center = tester.getCenter(find.byType(Texture));
+      Future<void> secondaryClick() async {
+        final click = await tester.startGesture(
+          center,
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await tester.pump(const Duration(milliseconds: 12));
+        await click.up();
+      }
+
+      Iterable<int> buttons() =>
+          ctrl.mouseEvents.map((event) => event.flag).where((f) => f != 0);
+      await secondaryClick();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(buttons(), [3, 4]);
+      ctrl.mouseEvents.clear();
+      await secondaryClick();
+      await tester.pump(const Duration(milliseconds: 25));
+      await secondaryClick();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(buttons(), [3, 4, 3, 4]);
+      expect(ctrl.trackpadGestures, isEmpty);
+    },
+  );
+
+  testWidgets(
     'Desktop control: macOS trackpad PointerPanZoomUpdateEvent maps vertical and horizontal scroll to flags 7 and 8',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 720);

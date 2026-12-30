@@ -263,6 +263,13 @@ void TestSessionModes() {
       EXPECT_EQ(unique.count({3840, 2160, hz}), 1);
     }
   }
+  for (const auto panel : {policy::SessionMode{3200, 1440, 120},
+                           policy::SessionMode{3200, 2136, 60}}) {
+    const auto mobile = policy::SessionModes(panel);
+    EXPECT_TRUE(!mobile.empty() && mobile.front() == panel);
+    EXPECT_EQ(mobile.size(), defaults.size() + 1);
+  }
+  EXPECT_TRUE(policy::SessionModes({2556, 1179, 120}).empty());
   EXPECT_TRUE(policy::SessionModes({1920, 1080, 75}).empty());
   EXPECT_TRUE(policy::SessionModes({3840, 1080, 60}).empty());
   EXPECT_TRUE(policy::SessionModes({0, 0, 0}).empty());

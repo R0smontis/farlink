@@ -84,11 +84,12 @@ inline constexpr SessionMode kSessionResolutions[] = {
     {1920, 1080}, {2560, 1440}, {3840, 2160}};
 
 inline constexpr bool ValidSessionMode(SessionMode mode) {
-  for (auto size : kSessionResolutions) {
-    if (mode.width != size.width || mode.height != size.height) continue;
-    for (auto hz : kSupportedRefreshRates)
-      if (mode.refresh_rate == hz) return true;
-  }
+  if (mode.width < kMinWidth || mode.width > kMaxWidth ||
+      mode.height < kMinHeight || mode.height > kMaxHeight ||
+      mode.width < mode.height || mode.width > 3 * mode.height ||
+      (mode.width & 1) || (mode.height & 1)) return false;
+  for (auto hz : kSupportedRefreshRates)
+    if (mode.refresh_rate == hz) return true;
   return false;
 }
 

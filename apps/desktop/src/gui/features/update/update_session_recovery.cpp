@@ -176,11 +176,9 @@ std::optional<HostRestartNotice> ParseHostRestartingMessage(
   if (doc.value("type", nlohmann::json{}) != "host_restarting") {
     return std::nullopt;
   }
+  if (doc.value("reason", nlohmann::json{}) != "update") return std::nullopt;
   HostRestartNotice notice;
-  if (auto reason = doc.find("reason");
-      reason != doc.end() && reason->is_string()) {
-    notice.reason = reason->get<std::string>();
-  }
+  notice.reason = "update";
   if (auto retry = doc.find("retry_after_ms");
       retry != doc.end() && retry->is_number_integer()) {
     notice.retry_after_ms = ClampRetryAfter(retry->get<int64_t>());

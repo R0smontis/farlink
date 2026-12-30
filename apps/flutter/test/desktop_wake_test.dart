@@ -41,15 +41,27 @@ class _Controller extends FarlinkController {
 }
 
 void main() {
+  test(
+    'wake errors explain authorization separately from network delivery',
+    () {
+      expect(wakeFailureHint('router_offline'), contains('当前账号'));
+      expect(wakeFailureHint('wake_timeout'), contains('回执'));
+      expect(wakeFailureHint('wake_mac_unknown'), contains('MAC'));
+      expect(wakeFailureHint('network_error'), isNull);
+    },
+  );
+
   testWidgets('wake countdown is per device and survives until real presence', (
     tester,
   ) async {
     final wake = DesktopWakeRequests();
     addTearDown(wake.dispose);
     expect(wake.start('a'), isTrue);
+    wake.sent('a', routed: true);
     await tester.pump(const Duration(seconds: 5));
     expect(wake.start('a'), isFalse);
     expect(wake['a']?.seconds, 35);
+    expect(wake['a']?.delivery, WakeDelivery.router);
     expect(wake.start('b'), isTrue);
     const before = CoreSnapshot();
     wake.reconcile(
@@ -63,6 +75,7 @@ void main() {
     );
     expect(wake['a'], isNull);
     expect(wake['b']?.seconds, 40);
+    expect(wake['b']?.delivery, WakeDelivery.pending);
     wake.fail('b');
     expect(wake['b']?.sendFailed, isTrue);
     expect(wake['b']?.seconds, 0);
@@ -156,6 +169,23 @@ void main() {
     await tester.tap(find.text('远程开机'));
     await tester.pump();
     expect(controller.sent, ['desktop', 'desktop']);
+    controller.desktopWake.sent('desktop', routed: false);
+    await tester.pump();
+    expect(find.text('已在本地广播'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 40));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('本地广播只能到达当前局域网'), findsOneWidget);
+    controller.desktopWake.sent('desktop', routed: true);
+    await tester.pump();
+    expect(find.textContaining('本地广播只能到达当前局域网'), findsOneWidget);
+    await tester.tap(find.text('远程开机'));
+    controller.desktopWake.sent('desktop', routed: true);
+    await tester.pump();
+    expect(find.text('路由端已发送'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 40));
+    await tester.pumpAndSettle();
+    expect(find.text('路由端已发送唤醒包，设备仍未上线'), findsOneWidget);
+    await tester.tap(find.text('远程开机'));
     controller.desktopWake.fail('desktop');
     await tester.pumpAndSettle();
     expect(find.textContaining('开机指令发送失败'), findsOneWidget);
@@ -192,19 +222,20 @@ void main() {
     final opacity = find
         .ancestor(of: sheet, matching: find.byType(FadeTransition))
         .first;
-    await tester.pump(const Duration(milliseconds: 140));
+    await tester.pump(const Duration(milliseconds: 115));
     final middle = tester.getCenter(sheet).dy;
     expect(
       tester.widget<FadeTransition>(opacity).opacity.value,
       closeTo(.5, .01),
     );
-    await tester.pump(const Duration(milliseconds: 140));
+    await tester.pump(const Duration(milliseconds: 115));
     final stop = tester.getCenter(sheet).dy;
     expect(start, lessThan(middle));
+    expect(stop - start, inInclusiveRange(10, 20));
     expect(middle, closeTo((start + stop) / 2, .1));
     await tester.tap(sheet);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 110));
+    await tester.pump(const Duration(milliseconds: 95));
     expect(tester.getCenter(sheet).dy, closeTo(middle, .1));
     await tester.pumpAndSettle();
     expect(sheet, findsNothing);

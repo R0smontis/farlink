@@ -653,6 +653,28 @@ void FarlinkNativePlugin::HandleMethodCall(FlMethodChannel*, FlMethodCall* call)
     CloseSessionWindow();
   } else if (g_strcmp0(method, "focusSessionWindow") == 0) {
     if (session_window_) gtk_window_present(GTK_WINDOW(session_window_));
+  } else if (g_strcmp0(method, "setSessionIcon") == 0) {
+    int64_t view_id = -1;
+    FlValue* png = MapValue(args, "png");
+    if (session_window_ && ReadInt64(args, "viewId", &view_id) &&
+        session_view_id_ == view_id && png &&
+        fl_value_get_type(png) == FL_VALUE_TYPE_UINT8_LIST) {
+      const size_t size = fl_value_get_length(png);
+      if (size == 0) {
+        gtk_window_set_icon(GTK_WINDOW(session_window_), nullptr);
+      } else if (size <= 256 * 1024) {
+        g_autoptr(GdkPixbufLoader) loader = gdk_pixbuf_loader_new_with_type("png", nullptr);
+        if (loader) {
+          const gboolean read = gdk_pixbuf_loader_write(
+              loader, fl_value_get_uint8_list(png), size, nullptr);
+          if (gdk_pixbuf_loader_close(loader, nullptr) && read) {
+            if (GdkPixbuf* icon = gdk_pixbuf_loader_get_pixbuf(loader)) {
+              gtk_window_set_icon(GTK_WINDOW(session_window_), icon);
+            }
+          }
+        }
+      }
+    }
   } else if (g_strcmp0(method, "setSessionWindowTitle") == 0) {
     std::string title;
     if (session_window_ && ReadString(args, "title", &title))

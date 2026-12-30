@@ -36,8 +36,8 @@ namespace {  // Internal to the core implementation, not exported.
 // preview can independently pin an immutable snapshot without holding a lock
 // across a frame-sized copy or the callback.
 class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_from_this<CoreVideoBridge> {
-  enum class Format { unknown, cpu_nv12, apple_nv12, true_color_8, true_color_10,
-                      dxgi_444_8, dxgi_444_10, hdr_10, hdr_444, unsupported_hdr };
+  enum class Format { unknown, cpu_nv12, cpu_bgra_420, apple_nv12, true_color_8, true_color_10,
+                      dxgi_420_8, dxgi_444_8, dxgi_444_10, hdr_10, hdr_444, unsupported_hdr };
  public:
   CoreVideoBridge(std::string remote_id, std::shared_ptr<std::mutex> cb_mutex,
                   std::shared_ptr<FarlinkVideoFrameCallback> cb_fn,
@@ -76,9 +76,11 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
 #else
         return {"420", 8, "nv12", false};
 #endif
+      case Format::cpu_bgra_420: return {"420", 8, "bgra8", false};
       case Format::apple_nv12: return {"420", 8, "cv_nv12", false};
       case Format::true_color_8: return {"444", 8, "bgra8", false};
       case Format::true_color_10: return {"444", 10, "bgra8", false};
+      case Format::dxgi_420_8: return {"420", 8, "dxgi_bgra8", false};
       case Format::dxgi_444_8: return {"444", 8, "dxgi_bgra8", false};
       case Format::dxgi_444_10: return {"444", 10, "dxgi_bgra8", false};
       case Format::hdr_10: return {"420", 10, "hdr10", true};
@@ -229,7 +231,9 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
         frame.payload.d3d11_bgra.texture != nullptr &&
         frame.payload.d3d11_bgra.device != nullptr;
     const auto bits = direct_d3d11_bgra ? frame.payload.d3d11_bgra.source_444_bits : 0;
-    if (bits && frame.payload.d3d11_bgra.shared_handle && windows_sink_ &&
+    // A 4:2:0 decoder sets source_444_bits to zero, but its post-conversion
+    // BGRA surface can still be shared. Only read it back if import fails.
+    if (direct_d3d11_bgra && frame.payload.d3d11_bgra.shared_handle && windows_sink_ &&
         frame.owner && frame.retain && frame.release && frame.copy_to_nv12) {
       const auto generation = generation_.load();
       std::shared_lock delivery_lock(delivery_mutex_);
@@ -245,7 +249,7 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
         const auto& gpu = frame.payload.d3d11_bgra;
         const FarlinkD3D11Frame surface{gpu.device, gpu.shared_handle, frame.owner,
                                         frame.retain, frame.release, frame.width, frame.height,
-                                        hdr_output_enabled_.load() ? gpu.hdr10_texture : nullptr};
+                                        bits && hdr_output_enabled_.load() ? gpu.hdr10_texture : nullptr};
         const std::string id(remote_id);
         if (sink.submit(user, id.c_str(), &surface)) {
           std::lock_guard lock(frame_mutex_);
@@ -254,7 +258,8 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
           latest_.reset();
           spare_.reset();
           media_output_ = surface.hdr10_texture ? Format::hdr_444 :
-                          bits == 10 ? Format::dxgi_444_10 : Format::dxgi_444_8;
+                          bits == 10 ? Format::dxgi_444_10 :
+                          bits == 8 ? Format::dxgi_444_8 : Format::dxgi_420_8;
           timing.MarkSubmitted();
           return SubmitResult::submitted;
         }
@@ -329,8 +334,10 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
       if (latest_.use_count() == 1) spare_ = std::move(latest_);
       latest_ = std::move(writable);
     }
-    const Format out_fmt = planar ? planar_format : bits == 10 ? Format::true_color_10
-                                    : bits == 8 ? Format::true_color_8 : Format::cpu_nv12;
+    const Format out_fmt = planar ? planar_format :
+                           bits == 10 ? Format::true_color_10 :
+                           bits == 8 ? Format::true_color_8 :
+                           direct_d3d11_bgra ? Format::cpu_bgra_420 : Format::cpu_nv12;
     if (!Dispatch(remote_id, width, height, published->pixels.data(), size, nullptr,
                   out_fmt, generation))
       return SubmitResult::dropped;
@@ -376,51 +383,52 @@ class CoreVideoBridge final : public VideoRenderer, public std::enable_shared_fr
     return SubmitNv12(remote_id, data, size, width, height, timing);
   }
 
-  bool CopyLatestNv12(std::string_view, std::vector<unsigned char>* output,
-                     int* width, int* height) const override {
-    std::shared_ptr<const PackedFrame> snapshot;
-#ifdef _WIN32
-    NativeVideoFrameRef gpu;
-#endif
+  bool CopyLatestNv12(std::string_view id, std::vector<unsigned char>* output,
+                      int* width, int* height) const override {
+    const auto read = PinLatestNv12(id);
+    return read && read(output, width, height);
+  }
+
+  Snapshot PinLatestNv12(std::string_view) const override {
+    std::lock_guard lock(frame_mutex_);
 #ifdef __APPLE__
-    NativeBuffer native(nullptr, CVPixelBufferRelease);
-#endif
-    {
-      std::lock_guard lock(frame_mutex_);
-      snapshot = latest_;
-#ifdef _WIN32
-      gpu = latest_gpu_;
-#endif
-#ifdef __APPLE__
-      native.reset(CVPixelBufferRetain(latest_native_.get()));
-#endif
-    }
-#ifdef __APPLE__
-    if (native) return CopyNativePreview(native.get(), output, width, height);
-#endif
-#ifdef _WIN32
-    if (const auto* frame = gpu.Get()) {
-      if (width) *width = static_cast<int>(frame->width);
-      if (height) *height = static_cast<int>(frame->height);
-      if (!output) return true;
-      output->resize(static_cast<size_t>(frame->width) * frame->height * 3 / 2);
-      return frame->copy_to_nv12(frame->owner, output->data(), output->size()) == 0;
+    if (latest_native_) {
+      auto buffer = std::shared_ptr<std::remove_pointer_t<CVPixelBufferRef>>(
+          CVPixelBufferRetain(latest_native_.get()), CVPixelBufferRelease);
+      return [buffer](auto* output, int* width, int* height) {
+        return CopyNativePreview(buffer.get(), output, width, height);
+      };
     }
 #endif
-    if (!snapshot || snapshot->pixels.empty()) return false;
-    if (output && snapshot->bgra) {
-      // Only a requested screenshot uses the compatibility NV12 format.
-      output->resize(static_cast<size_t>(snapshot->width) * snapshot->height * 3 / 2);
-      minirtc::WriteNv12(snapshot->width, snapshot->height, output->data(), [&](int x, int y) {
-        const auto* p = snapshot->pixels.data() + (static_cast<size_t>(y) * snapshot->width + x) * 4;
-        return minirtc::RgbToI444(p[2], p[1], p[0]);
-      });
-    } else if (output) {
-      *output = snapshot->pixels;
+#ifdef _WIN32
+    if (latest_gpu_) {
+      return [gpu = latest_gpu_](std::vector<unsigned char>* output, int* width, int* height) {
+        const auto* frame = gpu.Get();
+        if (width) *width = static_cast<int>(frame->width);
+        if (height) *height = static_cast<int>(frame->height);
+        if (!output) return true;
+        output->resize(static_cast<size_t>(frame->width) * frame->height * 3 / 2);
+        return frame->copy_to_nv12 &&
+               frame->copy_to_nv12(frame->owner, output->data(), output->size()) == 0;
+      };
     }
-    if (width) *width = snapshot->width;
-    if (height) *height = snapshot->height;
-    return true;
+#endif
+    if (!latest_ || latest_->pixels.empty()) return {};
+    return [snapshot = latest_](std::vector<unsigned char>* output, int* width, int* height) {
+      if (output && snapshot->bgra) {
+        // Only a requested screenshot uses the compatibility NV12 format.
+        output->resize(static_cast<size_t>(snapshot->width) * snapshot->height * 3 / 2);
+        minirtc::WriteNv12(snapshot->width, snapshot->height, output->data(), [&](int x, int y) {
+          const auto* p = snapshot->pixels.data() + (static_cast<size_t>(y) * snapshot->width + x) * 4;
+          return minirtc::RgbToI444(p[2], p[1], p[0]);
+        });
+      } else if (output) {
+        *output = snapshot->pixels;
+      }
+      if (width) *width = snapshot->width;
+      if (height) *height = snapshot->height;
+      return true;
+    };
   }
 
  private:

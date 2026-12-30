@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -75,6 +76,22 @@ public:
   virtual bool CopyLatestNv12(std::string_view remote_id,
                               std::vector<unsigned char>* output, int* width,
                               int* height) const = 0;
+
+  // Capture ownership, not a renderer pointer. The session teardown queue
+  // may consume this after DiscardStream. Backends without a pinnable
+  // native buffer keep their existing eager copy semantics.
+  using Snapshot = std::function<bool(std::vector<unsigned char>*, int*, int*)>;
+  virtual Snapshot PinLatestNv12(std::string_view remote_id) const {
+    auto pixels = std::make_shared<std::vector<unsigned char>>();
+    int width = 0, height = 0;
+    if (!CopyLatestNv12(remote_id, pixels.get(), &width, &height)) return {};
+    return [pixels, width, height](std::vector<unsigned char>* out, int* w, int* h) {
+      if (out) *out = *pixels;
+      if (w) *w = width;
+      if (h) *h = height;
+      return true;
+    };
+  }
 };
 
 // Exactly one factory implementation is linked for the target platform.

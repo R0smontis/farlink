@@ -111,7 +111,10 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         secrets = new SecretStore(context);
         L10n.initialize(context);
         channel = new MethodChannel(binding.getBinaryMessenger(), "cn.farlink.app/native");
-        updater = new MobileUpdater(context, main, progress -> emit("mobileUpdateProgress", progress));
+        updater = new MobileUpdater(context, main, progress -> {
+            if ("installing".equals(progress.get("status")) && receiver != null) receiver.announceUpdate();
+            emit("mobileUpdateProgress", progress);
+        });
         channel.setMethodCallHandler(this);
     }
 
@@ -385,6 +388,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     requireStarted();
                     connect(arguments(call), result);
                     break;
+                case "mobileUpdateFrame": {
+                    long attempt = whole(arguments(call), "attempt", 1, Long.MAX_VALUE);
+                    if (viewer == null || viewer.attempt != attempt || !viewer.takeUpdateFrame(result))
+                        result.success(null);
+                    break;
+                }
                 case "mobileDisconnect": {
                     long attempt = whole(arguments(call), "attempt", 1, Long.MAX_VALUE);
                     if (viewer != null && viewer.attempt == attempt) viewer.finish("closed", "cancelled", false);
@@ -873,12 +882,16 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
         boolean viewOnly = bool(args, "viewOnly");
         int preset = integer(args, "preset", 0, 4);
-        int fps = integer(args, "fps", 30, 144);
+        int fps = integer(args, "fps", 15, 240);
+        int ipFamily = args.containsKey("ipFamily") ? integer(args, "ipFamily", 0, 6) : 0;
+        if (ipFamily != 0 && ipFamily != 4 && ipFamily != 6)
+            throw new IllegalArgumentException("Invalid IP family");
         if (viewer != null) viewer.finish("closed", "superseded", false);
         if (probe != null && probe.remote.equals(remote)) probe.close();
         lastAttempt = attempt;
         String savedDeviceId = direct && args.get("savedDeviceId") instanceof String id ? id.trim() : "";
         viewer = new Viewer(attempt, direct, remote, savedDeviceId, access, viewOnly, result);
+        viewer.ipFamily = ipFamily;
         viewer.videoSettings.requestedPreset = preset;
         viewer.videoSettings.requestedFps = fps;
         viewer.begin();
@@ -1145,6 +1158,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         final Set<Integer> keys = new HashSet<>();
         final RemoteVideoSettings videoSettings = new RemoteVideoSettings(preferences);
         final String connectionMode;
+        int ipFamily;
         boolean supportsSubscription;
         int maxCustomBitrateMbps;
         NativeSession session;
@@ -1161,6 +1175,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         boolean relayConnecting;
         final DisplaySlots displays = new DisplaySlots();
         boolean supportsSuperScreen, supportsSessionVirtualDisplay, supportsPowerActions;
+        boolean supportsNativeVirtualMode;
         boolean superScreenEnabled, superScreenActive, superScreenPending;
         String superScreenError = "";
         int superScreenWidth, superScreenHeight, superScreenFps;
@@ -1179,6 +1194,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
         boolean watchOnly, ready, desiredPrivacy, usedSavedPassword;
+        boolean updateFrameArmed;
         final PhysicalGamepads pads = new PhysicalGamepads(main);
         long gamepadTicket;
         void syncGamepads() {
@@ -1317,6 +1333,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     "maxFps", videoSettings.maxFps(),
                     "supportsVideoSettings", videoSettings.supported,
                     "maxCustomBitrateMbps", maxCustomBitrateMbps,
+                    "supportsResolutionCap", supportsSubscription,
                     "videoSettingsPending", videoSettings.pending,
                     "videoSettingsFailed", videoSettings.failed);
         }
@@ -1438,6 +1455,36 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             previewScheduled = main.postDelayed(previewTick, 300);
         }
 
+        // PixelCopy reads the decoder surface, including external textures
+        // that do not appear in Flutter's repaint boundary. One image per
+        // update notice, returned only to the active overlay, never on disk.
+        boolean takeUpdateFrame(MethodChannel.Result result) {
+            if (!updateFrameArmed || !current() || !ready || session == null || accountTrustOnly)
+                return false;
+            updateFrameArmed = false;
+            return session.copyVideoPreview(videoWidth, videoHeight, bitmap -> {
+                if (bitmap == null || credentials.isShutdown()) {
+                    if (bitmap != null) bitmap.recycle();
+                    result.success(null);
+                    return;
+                }
+                credentials.execute(() -> {
+                    byte[] jpeg = null;
+                    try {
+                        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+                        if (bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
+                            jpeg = output.toByteArray();
+                    } catch (RuntimeException ignored) {
+                        // The stream can be retiring during an OS update.
+                    } finally {
+                        bitmap.recycle();
+                    }
+                    byte[] picture = jpeg;
+                    main.post(() -> result.success(picture));
+                });
+            });
+        }
+
         void capturePreview() {
             if (accountTrustOnly || !current() || !ready || !savePreviews || !previewSource.equals("screenshot") ||
                     copyPending || session == null || (!finishing && screenshotSaved)) return;
@@ -1543,6 +1590,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 producer = textures.createSurfaceProducer(TextureRegistry.SurfaceLifecycle.resetInBackground);
                 session = new NativeSession(context, host, port, remote, resolved, caCertPath, accountTrustOnly, this);
                 session.setConnectionMode(connectionMode);
+                session.setIpFamily(ipFamily);
                 session.setWatchOnly(watchOnly);
                 if (direct) session.setLocalDeviceId(deviceId);
                 session.detachSurfaceSync();
@@ -1655,6 +1703,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             credentials.execute(() -> secrets.remove(credentialScope));
             finish("failed", "credential_rejected", true, reason);
         }
+        @Override public void videoSize(int width, int height, boolean pq, int display) {
+            // A JNI event already queued on the UI thread may be from the
+            // physical monitor we just replaced. Never acknowledge it as the
+            // first picture of an invited wireless display.
+            if (display == selectedDisplay || (display < 0 && !accountTrustOnly))
+                videoSize(width, height, pq);
+        }
         @Override public void videoSize(int width, int height, boolean pq) {
             if (!current() || producer == null || width <= 0 || height <= 0) return;
             if (hdrSurface != null && hdr.active() != pq) {
@@ -1670,7 +1725,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             videoWidth = width;
             videoHeight = height;
             schedulePreview();
-            event(mapOf("width", width, "height", height));
+            event(mapOf("width", width, "height", height, "frame_display", selectedDisplay));
         }
         @Override public void statistics(RemoteNetworkStatistics.Snapshot value) {
             if (!current()) return;
@@ -1730,6 +1785,20 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
 
         @Override public void data(JSONObject message) {
             if (!current()) return;
+            if ("host_restarting".equals(message.optString("type")) &&
+                    "update".equals(message.optString("reason"))) {
+                if (ready && !accountTrustOnly) {
+                    updateFrameArmed = true;
+                    event(mapOf("host_update", mapOf(
+                            "retry_after_ms", message.optInt("retry_after_ms", 3000),
+                            "window_ms", message.optInt("window_ms", 120000))));
+                }
+                return;
+            }
+            if ("host_disconnect".equals(message.optString("type"))) {
+                event(mapOf("host_update_cancelled", true, "host_disconnected", true));
+                return;
+            }
             files.data(session, message);
             JSONObject info = message.optJSONObject("host_info");
             int msgType = message.optInt("type", -1);
@@ -1765,6 +1834,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 syncGamepads();
                 supportsSuperScreen = info.optBoolean("supports_super_screen", false);
                 supportsSessionVirtualDisplay = info.optBoolean("supports_session_virtual_display", false);
+                supportsNativeVirtualMode = supportsSessionVirtualDisplay
+                        && Boolean.TRUE.equals(info.opt("supports_native_virtual_mode"));
                 int fallbackLimit = "macos".equals(info.optString("platform")) ? 1 : 4;
                 int limit = info.optInt("virtual_display_limit", fallbackLimit);
                 virtualDisplayLimit = limit > 0 && limit <= 4 ? limit : fallbackLimit;
@@ -2126,7 +2197,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     if (preset == null && fps == null) { result.success(false); return; }
                     long request = args.containsKey("bitrate")
                             ? videoSettings.beginSelection(preset, fps,
-                                    integer(args, "bitrate", 0, maxCustomBitrateMbps * 1000000))
+                                    integer(args, "bitrate", 0, maxCustomBitrateMbps * 1000000),
+                                    args.containsKey("width") ? integer(args, "width", 0, 16384) : 0,
+                                    args.containsKey("height") ? integer(args, "height", 0, 16384) : 0)
                             : videoSettings.beginSelection(preset, fps);
                     if (request < 0) { result.success(false); return; }
                     if (qualityResult != null) completeQuality(false);
@@ -2278,7 +2351,9 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                         vd.put("create", create);
                         vd.put("display_key", create ? "" : displayKey);
                         if (args.containsKey("mode")) {
-                            if (!create || !(args.get("mode") instanceof List<?> mode) || !virtualModes.contains(mode)) {
+                            if (!create || !(args.get("mode") instanceof List<?> mode)
+                                    || (!virtualModes.contains(mode)
+                                        && !(supportsNativeVirtualMode && VirtualDisplays.nativeMode(mode)))) {
                                 result.success(false); return;
                             }
                             vd.put("mode", new JSONArray(mode));
@@ -2339,6 +2414,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             out.put("can_create_virtual_display", supportsSessionVirtualDisplay);
             out.put("virtual_display_limit", virtualDisplayLimit);
             out.put("virtual_display_modes", new ArrayList<>(virtualModes));
+            out.put("supports_native_virtual_mode", supportsNativeVirtualMode);
             out.put("owned_virtual_key", virtual.owned.isEmpty() ? null : virtual.owned.get(virtual.owned.size() - 1));
             out.put("owned_virtual_keys", new ArrayList<>(virtual.owned));
             out.put("virtual_display_pending", virtual.pending != 0);
@@ -2481,6 +2557,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
     }
 
     static final class VirtualDisplays {
+        static boolean nativeMode(List<?> mode) {
+            return mode.size() == 3 && mode.get(0) instanceof Integer w
+                    && mode.get(1) instanceof Integer h && mode.get(2) instanceof Integer hz
+                    && w >= 800 && w <= 5120 && h >= 600 && h <= 2880 && w >= h && w <= 3 * h
+                    && (w & 1) == 0 && (h & 1) == 0 && hz >= 30 && hz <= 144;
+        }
+
         final List<String> owned = new ArrayList<>();
         long pending;
         String release = "", error = "";

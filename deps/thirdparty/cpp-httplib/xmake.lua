@@ -37,6 +37,8 @@ package("cpp-httplib")
     add_versions("v0.8.5", "b353f3e7c124a08940d9425aeb7206183fa29857a8f720c162f8fd820cc18f0e")
 
     add_patches("v0.26.0", path.join(os.scriptdir(), "patches/v0.26.0/fix-mingw.diff"), "f7b704e86abd8fd04217056e3ffb01427185e0bae72999246a3b8d13ba23c56a")
+    add_patches("v0.26.0", path.join(os.scriptdir(), "patches/v0.26.0/socket-policy.diff"), "8f0859f336539b4cd2fae3c62aa9d559e3c57b8a8cf1e95967f6046598329ac7")
+    add_configs("socket_policy_revision", {description = "Client socket policy before each connect", default = "1", type = "string", readonly = true})
     add_patches("v0.23.1", path.join(os.scriptdir(), "patches/v0.23.1/fix-mingw.diff"), "d2d8a4c16de3a00d9872526a187257c7ad344eba2a9f109d10b58eadce1c4059")
 
     add_configs("ssl",  { description = "Requires OpenSSL", default = false, type = "boolean"})

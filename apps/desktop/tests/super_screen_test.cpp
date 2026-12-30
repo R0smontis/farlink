@@ -13,6 +13,11 @@ namespace {
 
 void TestLiveTimingSelection() {
   using namespace crossdesk::super_screen_policy;
+  assert(ValidSessionTiming({3200, 1440, 120}));
+  assert(ValidSessionTiming({3200, 2136, 144}));
+  assert(!ValidSessionTiming({2560, 1599, 120}));
+  assert(!ValidSessionTiming({0, 0, 60}));
+  assert(!ValidSessionTiming({32768, 32768, 1}));
   const std::vector<Mode> advertised{{3024, 1964, 60}, {3024, 1964, 144},
                                      {1920, 1080, 144}, {3024, 1964, 120}};
   Mode selected;

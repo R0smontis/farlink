@@ -2,6 +2,7 @@
 #include "platform/windows/input/mouse/mouse_controller.h"
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/input/windows_input_marker.h"
+#include "platform/windows/input/wheel_target.h"
 
 #include <iostream>
 #include <vector>
@@ -16,8 +17,34 @@ UINT SendInputOnUserDesktop(const INPUT& input) {
 }
 }  // namespace crossdesk
 
+// Exercise GetAncestor and GetClassName with our own hidden window tree.
+// This also works on a CI desktop where global hit testing is unavailable.
+static bool CheckWheelWindow(const wchar_t* root_class, bool whole_notch) {
+  WNDCLASSW cls{};
+  cls.hInstance = GetModuleHandleW(nullptr);
+  cls.lpfnWndProc = DefWindowProcW;
+  cls.lpszClassName = root_class;
+  if (!RegisterClassW(&cls)) return false;
+  HWND parent = CreateWindowExW(0, root_class, L"", WS_POPUP, 0, 0, 300, 200,
+                                nullptr, nullptr, cls.hInstance, nullptr);
+  bool ok = parent != nullptr;
+  for (int i = 0; ok && i < 2; ++i) {
+    HWND pane = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, i * 150, 0, 150, 200,
+                                parent, nullptr, cls.hInstance, nullptr);
+    const auto expected = whole_notch ? reinterpret_cast<uintptr_t>(pane) : 0;
+    ok = pane && crossdesk::WheelNotchTargetForWindow(pane) == expected;
+  }
+  if (parent) DestroyWindow(parent);
+  UnregisterClassW(root_class, cls.hInstance);
+  return ok;
+}
+
 int main() {
   using namespace crossdesk;
+  if (!CheckWheelWindow(L"CabinetWClass", true) ||
+      !CheckWheelWindow(L"ExploreWClass", true) ||
+      !CheckWheelWindow(L"MMCMainFrame", true) ||
+      !CheckWheelWindow(L"FarlinkPixelWindow", false)) return 14;
   PlatformMouseController mouse;
   mouse.Init({DisplayInfo("4K", 0, 0, 3840, 2160)});
   RemoteAction action{};

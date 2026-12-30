@@ -23,7 +23,11 @@ private final class TestWindow: NSWindow {
   var key = true
   var pointer = NSPoint(x: -10, y: -10)
   override var isKeyWindow: Bool { key }
-  override var mouseLocationOutsideOfEventStream: NSPoint { pointer }
+  var pointerReads = 0
+  override var mouseLocationOutsideOfEventStream: NSPoint {
+    pointerReads += 1
+    return pointer
+  }
 }
 
 @main
@@ -41,12 +45,31 @@ enum HomeToolbarCheck {
     let window = TestWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 168),
                             styleMask: [.titled], backing: .buffered, defer: false)
     view.setFrameOrigin(NSPoint(x: 120, y: 40))
-    window.contentView!.addSubview(view)
+    let container = NSView(frame: window.contentView!.bounds)
+    window.contentView!.addSubview(container)
+    container.addSubview(view)
     window.contentView!.layoutSubtreeIfNeeded()
+    // FlutterMutatorView reorders the same container when presenting a
+    // platform view. A single focus notification must not fan out.
+    func focusReads() -> Int {
+      window.pointerReads = 0
+      NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+      return window.pointerReads
+    }
+    let initialReads = focusReads()
+    precondition(initialReads > 0)
+    for _ in 0..<512 { window.contentView!.addSubview(container) }
+    precondition(focusReads() == initialReads, "Duplicate focus observers after reparenting")
+    view.removeFromSuperview()
+    // AppKit itself can query the pointer even with no toolbar attached.
+    precondition(focusReads() < initialReads, "Detached toolbar still tracks focus")
+    container.addSubview(view)
+    precondition(focusReads() == initialReads)
     func collect(_ root: NSView) -> [NSButton] {
       if let b = root as? NSButton { return [b] }
       return root.subviews.flatMap(collect)
     }
+    precondition(view.subviews.first is NSVisualEffectView)
     let buttons = collect(view).sorted { $0.tag < $1.tag }
     precondition(buttons.count == 4)
     func check(_ index: Int?) {

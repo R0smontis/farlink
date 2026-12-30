@@ -151,7 +151,18 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
             remote_action.m.flag == MouseFlag::wheel_vertical;
         const double px = vertical ? remote_action.m.dy : remote_action.m.dx;
         POINT cursor{};
-        const auto target = GetCursorPos(&cursor) ? WheelNotchTarget(cursor) : 0;
+        // A wheel packet may carry the move into the new window itself.
+        // Hit-test the same output and pixel that SendInput will use.
+        uintptr_t target = 0;
+        if (remote_action.m.position == MousePosition::current) {
+          if (GetCursorPos(&cursor)) target = WheelNotchTarget(cursor);
+        } else {
+          cursor.x = display.left + std::lround(
+              std::clamp<double>(remote_action.m.x, 0, 1) * (display.width - 1));
+          cursor.y = display.top + std::lround(
+              std::clamp<double>(remote_action.m.y, 0, 1) * (display.height - 1));
+          target = WheelNotchTarget(cursor);
+        }
         const int units = wheel_accumulator_.AccumulateForTarget(
             vertical, px, target, remote_action.m.s);
         if (units == 0) return 0;

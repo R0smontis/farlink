@@ -54,6 +54,7 @@ class _MacControlTree {
             'min': entry.min,
             'max': entry.max,
             'unit': entry.unit,
+            if (entry.commitOnRelease) 'commitOnRelease': true,
           });
         case _Choices():
           for (final (label, checked, choose) in entry.options) {

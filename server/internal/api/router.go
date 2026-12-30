@@ -81,6 +81,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/routers/bind-code", s.handleRouterBindCode)
 	s.mux.HandleFunc("POST /api/v1/routers/bind", s.handleRedeemRouterCode)
 	s.mux.HandleFunc("POST /api/v1/routers/wake", s.handleWakeRouter)
+	s.mux.HandleFunc("PUT /api/v1/devices/{device_id}/router-wake", s.handleWakeApproval)
 	s.mux.HandleFunc("POST /api/v1/routers/{router_id}/wake", s.handleWakeRouter)
 	s.mux.HandleFunc("DELETE /api/v1/routers/{router_id}", s.handleDeleteRouter)
 
@@ -105,7 +106,7 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_version":    config.ServerVersion,
-		"capabilities":      []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1"},
+		"capabilities":      []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "router_wake_assignment_v1"},
 		"presence_version":  2,
 		"account_api":       true,
 		"registration_mode": s.cfg.RegistrationMode,

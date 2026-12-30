@@ -11,6 +11,7 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
+import '../../core/route_preferences.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../core/local_preferences.dart';
 import '../../core/session_displays.dart';
@@ -24,6 +25,7 @@ import '../widgets/macos_surface.dart';
 import '../dialogs/device_confirmation.dart';
 import '../dialogs/file_transfer_dialog.dart';
 import '../dialogs/session_tools_dialog.dart';
+import '../dialogs/video_size_dialog.dart';
 import 'keyboard_shortcut_settings.dart';
 import 'windows_hdr_panels.dart';
 
@@ -891,6 +893,7 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               240,
               (v) => ctrl.setSessionQuality(targetFps: v.round()),
               ' fps',
+              commitOnRelease: true,
             ),
             choices([
               for (final fps in const [24, 45, 75, 100, 165, 240])
@@ -930,7 +933,33 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               500,
               (v) => ctrl.setSessionBitrate(v.round(), custom: true),
               ' Mbps',
+              commitOnRelease: true,
             ),
+            divider(),
+            section(session.supportsResolutionCap ? '分辨率上限 · 保持屏幕比例' : '对端暂不支持自定义分辨率'),
+            if (session.supportsResolutionCap) ...[
+              for (final size in customVideoSizes.keys)
+                row(videoSizeLabel(size), () => ctrl.setSessionResolution(size),
+                    checked: session.customBitrateEnabled &&
+                        (session.customWidth, session.customHeight) == size),
+              row('自定义分辨率…', () async {
+                final epoch = ctrl.sessionEpoch;
+                _closeOnce();
+                final size = await chooseVideoSize(navigatorContext,
+                    (session.customWidth, session.customHeight));
+                if (size == null || !ctrl.mounted || !navigatorContext.mounted ||
+                    ctrl.sessionEpoch != epoch) {
+                  return;
+                }
+                final current = container.read(farlinkControllerProvider).activeSession;
+                if (current == null || current.remoteId != session.remoteId ||
+                    current.media.binding != session.media.binding || !current.isConnected) {
+                  return;
+                }
+                ctrl.setSessionResolution(size);
+              }, inlineTag: customVideoSizes.containsKey((session.customWidth, session.customHeight))
+                  ? null : videoSizeLabel((session.customWidth, session.customHeight))),
+            ],
           ],
           _SubGroup.opacity => [
             slider(
@@ -1210,20 +1239,15 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
           ],
           if (session.traversal == 'relay' && session.connectionMode == 'auto')
             section('当前使用中继画质，后台持续尝试打洞。直连成功后切换到对应线路的画质。'),
-          for (final (index, label, capMbps) in const [
-            (0, '原画', 60),
-            (1, '超清', 30),
-            (2, '高清', 16),
-            (3, '标清', 6),
-            (4, '省流', 3),
-          ])
+          for (final (index, label) in presetNames.indexed)
             row(
               label,
               () => ctrl.setSessionQuality(
                 qualityPreset: index,
-                bitrateCapBps: capMbps * 1000000,
+                bitrateCapBps: presetBitrates[index],
                 customBitrate: false,
               ),
+              inlineTag: '${presetBitrates[index] ~/ 1000000}M',
               checked:
                   !session.customBitrateEnabled &&
                   session.qualityPreset == index,
@@ -1267,6 +1291,29 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
                   ? '${session.targetFps} fps'
                   : '15–240',
             ),
+          if (mediaBound) ...[
+            divider(),
+            row(
+              '真彩',
+              session.isConnected && media.canSelectTrueColor
+                  ? () => ctrl.setSessionTrueColor(session, true)
+                  : null,
+              inlineTag: '4:4:4',
+              checked: media.chroma == '444',
+              subtitle: media.trueColorDetail,
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+            row(
+              '常规色彩',
+              session.isConnected && media.canSelectStandardColor
+                  ? () => ctrl.setSessionTrueColor(session, false)
+                  : null,
+              inlineTag: '4:2:0',
+              checked: media.chroma == '420',
+              subtitle: media.standardColorDetail,
+              onHover: sideBySide ? _dismissSubGroup : null,
+            ),
+          ],
           if (!mobile) ...[
             divider(),
             row(
@@ -1316,6 +1363,13 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
               subtitle: desc,
               onHover: sideBySide ? _dismissSubGroup : null,
             ),
+          divider(),
+          section('IP 版本 · 选择后重新连接'),
+          for (final e in ipFamilyLabels.entries)
+            row(e.value, () {
+              _closeOnce();
+              ctrl.setSessionIpFamily(session, e.key);
+            }, checked: session.ipFamily == e.key),
         ],
         _Group.window => [
           row(
@@ -1813,59 +1867,6 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
       );
     }
 
-    Widget renderSlider(
-      String label,
-      double value,
-      double min,
-      double max,
-      ValueChanged<double> change,
-      String unit, {
-      Key? key,
-    }) => Padding(
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                  color: tokens.textPrimary,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '${value.round()}$unit',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: tokens.textSecondary,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          if (windowsMenu)
-            fluent.Slider(
-              key: key,
-              value: value.clamp(min, max),
-              min: min, max: max,
-              onChanged: change,
-            )
-          else ShadSlider(
-            key: key,
-            initialValue: value.clamp(min, max),
-            min: min,
-            max: max,
-            onChanged: change,
-          ),
-        ],
-      ),
-    );
-
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
@@ -1966,8 +1967,10 @@ class _ControlCenterMenuState extends ConsumerState<ControlCenterMenu> {
             case _Choices():
               return renderChoices(item.options, item.minWidth);
             case _Range():
-              return renderSlider(item.label, item.value, item.min, item.max,
-                  item.change, item.unit, key: item.key);
+              return _MenuSlider(
+                key: ValueKey((session.remoteId, media.binding, item.label, item.key)),
+                item: item, windows: windowsMenu,
+              );
             case _FlutterOnly():
               return item.child;
             case _Command():
@@ -2147,7 +2150,9 @@ final class _Command extends _MenuItem {
 }
 
 final class _Range extends _MenuItem {
-  const _Range(this.label, this.value, this.min, this.max, this.change, this.unit, {this.key});
+  const _Range(this.label, this.value, this.min, this.max, this.change, this.unit,
+      {this.key, this.commitOnRelease = false});
+  final bool commitOnRelease;
   final String label;
   final double value;
   final double min;
@@ -2155,6 +2160,94 @@ final class _Range extends _MenuItem {
   final ValueChanged<double> change;
   final String unit;
   final Key? key;
+}
+
+class _MenuSlider extends StatefulWidget {
+  const _MenuSlider({super.key, required this.item, required this.windows});
+  final _Range item;
+  final bool windows;
+
+  @override
+  State<_MenuSlider> createState() => _MenuSliderState();
+}
+
+class _MenuSliderState extends State<_MenuSlider> {
+  // Sending every intermediate bitrate/fps synchronously writes preferences
+  // and reconfigures the remote encoder. Keep the drag local until release.
+  double? _draft;
+  int? _pointer;
+
+  void _preview(double v) {
+    if (_pointer == null) {
+      widget.item.change(v);
+    } else {
+      setState(() => _draft = v);
+    }
+  }
+
+  void _finish(int pointer, {bool cancelled = false}) {
+    if (_pointer != pointer) return;
+    _pointer = null;
+    final value = _draft;
+    if (value == null) return;
+    setState(() => _draft = null);
+    if (!cancelled) widget.item.change(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = FarlinkTokens.of(context);
+    final item = widget.item;
+    final value = _draft ?? item.value;
+    final label = item.label;
+    final unit = item.unit;
+    final min = item.min;
+    final max = item.max;
+    final slider = widget.windows
+        ? fluent.Slider(value: value.clamp(min, max), min: min, max: max, onChanged: _preview)
+        : ShadSlider(initialValue: value.clamp(min, max), min: min, max: max, onChanged: _preview);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  color: tokens.textPrimary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${value.round()}$unit',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: tokens.textSecondary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          // ShadSlider reports a track tap before onChangeStart, so cover the
+          // whole pointer gesture. Keyboard changes bypass this listener.
+          if (item.commitOnRelease)
+            Listener(
+              onPointerDown: (event) => _pointer ??= event.pointer,
+              onPointerUp: (event) => _finish(event.pointer),
+              onPointerCancel: (event) => _finish(event.pointer, cancelled: true),
+              child: slider,
+            )
+          else
+            slider,
+        ],
+      ),
+    );
+  }
 }
 
 final class _Choices extends _MenuItem {

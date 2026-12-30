@@ -196,10 +196,17 @@ class VideoTextureState final {
     if (!frame) return descriptor_.handle ? &descriptor_ : nullptr;
     // Both publishes may have scheduled the same Flutter frame. Request a
     // distinct raster pass for the second, even if the stream now goes idle.
-    if (frame->producer && ready_.NeedsNextPass()) {
-      registrar_->MarkTextureFrameAvailable(texture_id_);
-    }
+    const bool rearm = frame->producer && ready_.NeedsNextPass();
     lock.unlock();
+    // The engine can hold its texture registry while calling AcquireSurface.
+    // Never call the registrar back synchronously from that callback.
+    if (rearm) {
+      std::lock_guard pending(pending_mutex_);
+      if (!stop_worker_) {
+        raster_again_ = true;
+        pending_cv_.notify_one();
+      }
+    }
 
     // Only the raster thread writes the stable ANGLE texture. Keep the GPU
     // fence wait out of the publication lock so the worker can hand off N+1.
@@ -229,8 +236,10 @@ class VideoTextureState final {
 
   int32_t RasterFps(const char* remote_id) {
     if (!remote_id || remote_id_ != remote_id) return -1;
-    std::lock_guard lock(mutex_);
-    if (!active_ || !published_once_) return -1;
+    // Diagnostics run on the platform thread. A busy raster pass must
+    // never hold up window messages for a frame-rate sample.
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || !active_ || !published_once_) return -1;
     return Clock::now() - last_acquired_ >= std::chrono::seconds(1) ? 0 : fps_;
   }
 
@@ -356,11 +365,15 @@ class VideoTextureState final {
   }
 
   void PublishSurface(VideoSurface surface) {
-    std::lock_guard lock(mutex_);
-    if (!active_ || !registrar_) return;
-    latest_surface_ = surface.Pin();
-    ready_.Publish(std::move(surface), Clock::now());
-    published_once_ = true;
+    {
+      std::lock_guard lock(mutex_);
+      if (!active_ || !registrar_) return;
+      latest_surface_ = surface.Pin();
+      ready_.Publish(std::move(surface), Clock::now());
+      published_once_ = true;
+    }
+    // Registration stays alive until Deactivate joins this worker. Never
+    // hold the same lock needed by the raster callback across engine calls.
     registrar_->MarkTextureFrameAvailable(texture_id_);
   }
 
@@ -372,8 +385,18 @@ class VideoTextureState final {
       std::optional<VideoSurface> surface;
       {
         std::unique_lock lock(pending_mutex_);
-        pending_cv_.wait(lock, [this] { return pending_ready_ || redraw_hdr_ || stop_worker_; });
+        pending_cv_.wait(lock, [this] {
+          return pending_ready_ || raster_again_ || redraw_hdr_ || stop_worker_;
+        });
         if (stop_worker_) return;
+        if (raster_again_) {
+          raster_again_ = false;
+          lock.unlock();
+          registrar_->MarkTextureFrameAvailable(texture_id_);
+          lock.lock();
+          if (stop_worker_) return;
+          if (!pending_ready_ && !redraw_hdr_) continue;
+        }
         if (redraw_hdr_) {
           redraw_hdr_ = false;
           lock.unlock();
@@ -451,8 +474,8 @@ class VideoTextureState final {
         if (!active_ || !registrar_) return;
         latest_frame_ = std::move(writable);
         pixel_updated_ = published_once_ = true;
-        registrar_->MarkTextureFrameAvailable(texture_id_);
       }
+      registrar_->MarkTextureFrameAvailable(texture_id_);
     }
   }
 
@@ -485,6 +508,7 @@ class VideoTextureState final {
   bool pending_is_bgra_ = false;
   bool pending_ready_ = false;
   bool redraw_hdr_ = false;
+  bool raster_again_ = false;
   bool stop_worker_ = false;
 };
 
@@ -1444,6 +1468,21 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
     programmatic_close_ = false;
   }
 
+  void UpdateSessionIcon(const std::vector<uint8_t>& png) {
+    if (!hwnd_ || !separate_icon_ || png.size() > 256 * 1024) return;
+    HICON icon = nullptr;
+    if (!png.empty()) {
+      // A PNG is a single RT_ICON resource on all supported Windows versions.
+      icon = CreateIconFromResourceEx(const_cast<PBYTE>(png.data()),
+          static_cast<DWORD>(png.size()), TRUE, 0x00030000, 256, 256, LR_DEFAULTCOLOR);
+      if (!icon) return;
+    }
+    SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+    SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+    if (session_icon_) DestroyIcon(session_icon_);
+    session_icon_ = icon;
+  }
+
   void UpdateTitle(const std::string& title) {
     if (!hwnd_) return;
     const std::wstring wide_title = Utf8ToWide(title);
@@ -1822,6 +1861,10 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
       }
 
       case WM_DESTROY: {
+        if (session_icon_) {
+          DestroyIcon(session_icon_);
+          session_icon_ = nullptr;
+        }
         if (separate_icon_) {
           SetSessionTaskbarGroup(hwnd, false);
           separate_icon_ = false;
@@ -1898,6 +1941,7 @@ class FarlinkNativePlugin::AuxiliaryWindow final {
   FlutterDesktopViewControllerRef controller_ = nullptr;
   std::optional<int64_t> view_id_;
   bool separate_icon_ = false;
+  HICON session_icon_ = nullptr;
   bool programmatic_close_ = false;
   bool fullscreen_ = false;
   bool small_window_mode_ = false;
@@ -2372,6 +2416,19 @@ void FarlinkNativePlugin::HandleMethodCall(
   }
   if (call.method_name() == "closeSessionWindow") {
     CloseSessionWindow();
+    result->Success();
+    return;
+  }
+  if (call.method_name() == "setSessionIcon") {
+    int64_t view_id = -1;
+    if (session_window_ && map && ReadInt64(*map, "viewId", &view_id) &&
+        session_window_->view_id() == view_id) {
+      if (const auto* bytes = FindValue(*map, "png")) {
+        if (const auto* png = std::get_if<std::vector<uint8_t>>(bytes)) {
+          session_window_->UpdateSessionIcon(*png);
+        }
+      }
+    }
     result->Success();
     return;
   }

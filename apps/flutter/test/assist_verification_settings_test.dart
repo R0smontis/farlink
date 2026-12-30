@@ -31,6 +31,7 @@ class _Controller extends FarlinkController {
         coreLoaded: true,
         local: LocalDeviceState(
           platform: 'windows',
+          microphonePlaybackAllowed: true,
           allowRemoteAssist: allowAssistance,
           allowSameAccountControl: sameAccount,
           sameAccountControlEffective: sameAccount == null ? null : false,
@@ -85,6 +86,12 @@ class _Controller extends FarlinkController {
     return 0;
   }
 
+  @override
+  int? sendLocalPreference(Map<String, Object?> patch) {
+    preferences.add(patch);
+    return 0;
+  }
+
   ToastMessage? get toast => state.latestToast;
 
   @override
@@ -119,6 +126,15 @@ Future<void> _mount(
 }
 
 void main() {
+  testWidgets('host media follows the authorized session without extra switches', (tester) async {
+    final ctrl = _Controller()..publish(true, true);
+    await _mount(tester, ctrl, const SettingsPage(initialTab: 1));
+    expect(find.text('允许发送真彩 4:4:4'), findsNothing);
+    expect(find.text('允许接收控制端麦克风'), findsNothing);
+    expect(find.text('允许播放控制端麦克风'), findsNothing);
+    expect(ctrl.preferences, isEmpty);
+  });
+
   testWidgets('Security keeps real switches and no verification selector', (
     tester,
   ) async {

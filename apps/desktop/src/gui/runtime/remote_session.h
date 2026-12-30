@@ -37,6 +37,7 @@
 #include "minirtc.h"
 #include "platform/common/desktop_wallpaper_preview.h"
 #include "rendering/video_latency.h"
+#include "platform/video_renderer.h"
 
 #include "runtime/net_traffic_stats_cache.h"
 #include "runtime/display_fps.h"
@@ -46,7 +47,6 @@
 
 namespace crossdesk {
 class PeerEventHandler;
-class VideoRenderer;
 namespace lan {
 struct Session;
 }
@@ -171,6 +171,7 @@ struct RemoteSession {
   std::atomic<float> last_synced_pointer_x_{-1.0f};
   std::atomic<float> last_synced_pointer_y_{-1.0f};
   std::atomic<bool> host_restarting_{false};
+  std::atomic<int64_t> host_restart_notice_ns_{0};
   std::atomic<bool> host_disconnected_{false};
   std::atomic<int64_t> host_restart_retry_after_ms_{3000};
   std::atomic<int64_t> host_restart_window_ms_{120000};
@@ -307,6 +308,7 @@ struct RemoteSession {
   // Retains the most recent background CPU frame across disconnect cleanup
   // so closing a background window can still update its recent-item thumbnail.
   std::shared_ptr<std::vector<unsigned char>> thumbnail_frame_;
+  VideoRenderer::Snapshot thumbnail_snapshot_;
   // Validated JPEG from this host. Protected by video_frame_mutex_ and kept
   // until the final history write even if the renderer has already shut down.
   std::shared_ptr<const std::string> wallpaper_preview_;
@@ -387,7 +389,9 @@ struct RemoteSession {
   // folded into the subscription's max_bitrate_bps by the preview sync, which
   // is the negotiated runtime wire path. Not under video_settings_mutex_: it
   // feeds the subscription merge, not the video_settings handshake.
-  std::atomic<int> video_bitrate_cap_bps_{0};
+  std::atomic<int> video_bitrate_cap_bps_{60'000'000};
+  // The two 16-bit bounds travel together across subscription/snapshot threads.
+  std::atomic<uint32_t> custom_video_size_{0};
   std::atomic<bool> custom_bitrate_enabled_{false};
   std::atomic<int> custom_bitrate_mbps_{50};
   std::atomic<int> video_quality_preset_{0};
@@ -443,6 +447,7 @@ struct RemoteSession {
   std::atomic<MiniRtcConnectionStatus> connection_status_ = MiniRtcConnectionStatus::MiniRtcConnectionClosed;
   std::atomic<MiniRtcTraversalMode> traversal_mode_{MiniRtcTraversalMode::MiniRtcTraversalUnknown};
   std::string requested_connection_mode_ = "auto";
+  int ice_ip_family_ = 0;
   int fps_ = 0;
   DisplayFpsEstimator display_fps_;
   std::chrono::steady_clock::time_point stats_refresh_time_;

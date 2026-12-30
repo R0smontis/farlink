@@ -28,6 +28,10 @@ class IncomingSessions {
     // Transport admission alone is never a request to capture the desktop.
     bool video = false;
     bool audio = false;
+    // Capture slots belong to one admission, not a global desktop or device ID.
+    int display = 0;
+    void* display_handle = nullptr;
+    bool display_keyframe_pending = true;
     std::array<uint32_t, 4> pad_sequence{};
     unsigned pad_seen = 0;
     bool data_only() const { return !video && !audio; }
@@ -109,6 +113,7 @@ class IncomingSessions {
         entry.pending_control = false;
         entry.watch_only = false;
       }
+      if (video) entry.display_keyframe_pending = true;
       if (video && !entry.watch_only) ReserveInput(entry);
     }
     entry.video = video;
@@ -126,6 +131,62 @@ class IncomingSessions {
     entry.pad_seen |= 1u << slot;
     entry.pad_sequence[slot] = sequence;
     return true;
+  }
+  int Display(const std::string& id) const {
+    const auto it = rows_.find(id);
+    return it == rows_.end() ? -1 : it->second.display;
+  }
+  bool SelectDisplay(const std::string& id, uint64_t ticket, int slot, void* handle) {
+    const auto it = rows_.find(id);
+    if (it == rows_.end() || it->second.ticket != ticket || slot < 0) return false;
+    if (it->second.display != slot || it->second.display_handle != handle)
+      it->second.display_keyframe_pending = true;
+    it->second.display = slot;
+    it->second.display_handle = handle;
+    return true;
+  }
+  // Never carry a selection through a virtual-output teardown or slot reuse.
+  template <class Displays>
+  void ReconcileDisplays(const Displays& displays) {
+    for (auto& [_, entry] : rows_) {
+      if (!entry.display) continue;
+      const auto slot = static_cast<size_t>(entry.display);
+      if (slot >= displays.size() || !displays[slot].handle ||
+          displays[slot].width <= 0 || displays[slot].height <= 0 ||
+          displays[slot].handle != entry.display_handle) {
+        entry.display = 0;
+        entry.display_handle = nullptr;
+        entry.display_keyframe_pending = true;
+      }
+    }
+  }
+  // Take a single snapshot for the capture worker. A disconnect or a
+  // replacement ticket may invalidate a previously enumerated controller.
+  std::map<int, std::vector<std::string>> VideoRoutes(
+      const std::vector<std::string>& controllers) const {
+    std::map<int, std::vector<std::string>> routes;
+    for (const auto& id : controllers) {
+      const auto it = rows_.find(id);
+      if (it != rows_.end() && it->second.video)
+        routes[it->second.display].push_back(id);
+    }
+    return routes;
+  }
+  bool AcceptsDisplay(const std::string& id, int slot) const {
+    const auto it = rows_.find(id);
+    return it != rows_.end() && it->second.video &&
+           (slot < 0 || it->second.display == slot);
+  }
+  // Consume the first-frame request only after the viewer's own pacing
+  // gate opens. A late callback from the previous output cannot take it.
+  enum class VideoDelivery { skip, normal, keyframe };
+  VideoDelivery PrepareVideoFrame(const std::string& id, int slot) {
+    auto it = rows_.find(id);
+    if (it == rows_.end() || !it->second.video ||
+        (slot >= 0 && it->second.display != slot)) return VideoDelivery::skip;
+    if (!it->second.display_keyframe_pending) return VideoDelivery::normal;
+    it->second.display_keyframe_pending = false;
+    return VideoDelivery::keyframe;
   }
   bool WantsVideo(const std::string& id) const {
     const auto it = rows_.find(id);

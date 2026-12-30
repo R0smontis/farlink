@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "display_color_state.h"
+#include "dxgi_cursor_state.h"
 #include "dxgi_color_probe.h"
 #include "dxgi_capture_gate.h"
 #include "captured_nv12_frame.h"
@@ -43,6 +44,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int Init(const int fps, cb_desktop_data cb) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
+  // Additional outputs must not reset the primary duplication's pointer
+  // visibility evidence when they start, change mode or retire.
+  void UseIndependentPointerPlane() { cursor_state_ = &local_cursor_state_; }
   void SetTrueColorEnabled(bool enabled) override { true_color_.store(enabled); }
   void SetCaptureShortEdge(int pixels) { capture_short_edge_.store(pixels); }
   int Stop() override;
@@ -105,6 +109,8 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   HRESULT ReleaseAcquiredFrame();
 
  private:
+  DxgiCursorState local_cursor_state_;
+  DxgiCursorState* cursor_state_ = &SharedDxgiCursorState();
   std::vector<DisplayInfo> display_info_list_;
   std::vector<Microsoft::WRL::ComPtr<IDXGIOutput>> outputs_;
   Microsoft::WRL::ComPtr<IDXGIFactory1> topology_factory_;

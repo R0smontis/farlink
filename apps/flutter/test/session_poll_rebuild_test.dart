@@ -15,6 +15,10 @@ class _PollController extends FarlinkController {
 
   final bool mobile;
   int version = 0;
+  int micSuspends = 0;
+  @override
+  void suspendSessionMicrophone() => micSuspends++;
+
 
   // Simulate the provider outputs of the desktop snapshot and mobile event
   // routes. This exercises the actual session widgets without a native peer.
@@ -37,6 +41,30 @@ class _PollController extends FarlinkController {
 }
 
 void main() {
+  testWidgets('changing desktop focus keeps voice until actual suspension', (tester) async {
+    tester.view.physicalSize = const Size(1024, 768);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller = _PollController(false)
+      ..sample(session: const RemoteSessionState(remoteId: 'mic', displayName: 'Voice',
+        width: 1920, height: 1080, status: 'connected'));
+    await tester.pumpWidget(ProviderScope(
+      overrides: [farlinkControllerProvider.overrideWith((_) => controller)],
+      child: const FarlinkApp(),
+    ));
+    await tester.pump(const Duration(milliseconds: 120));
+    final view = tester.state(find.byType(ControlDeviceView)) as WidgetsBindingObserver;
+    view.didChangeAppLifecycleState(AppLifecycleState.inactive);
+    view.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    view.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(controller.micSuspends, 0);
+    view.didChangeAppLifecycleState(AppLifecycleState.paused);
+    expect(controller.micSuspends, 1);
+    view.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 1));
+  });
+
   for (final mobile in [false, true]) {
     testWidgets(
       '${mobile ? 'Mobile events' : 'Desktop snapshots'} isolate network-only rebuilds',

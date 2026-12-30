@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show File, FileSystemEntity, FileSystemEntityType;
 import 'dart:math' as math;
+import 'dart:ui' as ui show Image;
 import 'dart:ui' show ImageFilter, TileMode, ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/gestures.dart';
@@ -15,6 +16,8 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/farlink_controller.dart';
 import '../../core/farlink_ffi.dart';
 import '../../core/farlink_models.dart';
+import '../../core/host_update.dart';
+import 'host_update_screen.dart';
 import '../../core/session_displays.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../core/remote_mouse_buttons.dart';
@@ -134,6 +137,15 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   String? _focusedViewportId;
   bool _smallWindowShortcutPending = false;
   Timer? _autoReconnectTimer;
+  Timer? _updateTimer;
+  HostUpdateRecovery? _update;
+  int? _handledUpdateEpoch;
+  int? _observedEpoch;
+  final _frozenViewport = GlobalKey();
+  Future<ui.Image?>? _updatePicture;
+  int? _originalTexture;
+  double _originalAspect = 16 / 9;
+  bool _retryInProgress = false;
   int _autoReconnectAttempts = 0;
   bool _sessionEverConnected = false;
   String? _lastWindowTitleSynced;
@@ -248,7 +260,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void _hidePointerLockBanner() => FarlinkToastLayer.pointerLock(context, false);
 
   bool get _canFocusViewport =>
-      _windowFocused && _appActive && !_localDialogOpen &&
+      _windowFocused && _appActive && !_localDialogOpen && _update == null &&
       _menuAnchor == null && _safetyAnchor == null && _networkAnchor == null;
 
   (String, int, int, int)? _padTarget;
@@ -771,7 +783,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   @override
   void onWindowBlur() {
     _windowFocused = false;
-    _controller.suspendSessionMicrophone();
+    // Input focus is transient. A user-enabled voice stream belongs to the
+    // authenticated session, including when another app is in front.
     _releaseInput();
     _setViewportFocus(null);
     _syncPointerLockAndCursor();
@@ -784,7 +797,9 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appActive = state == AppLifecycleState.resumed;
     if (!_appActive) {
-      _controller.suspendSessionMicrophone();
+      if (state == AppLifecycleState.detached || state == AppLifecycleState.paused) {
+        _controller.suspendSessionMicrophone();
+      }
       _releaseInput();
     }
     _syncViewportFocus();
@@ -893,7 +908,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
 
   void _checkMediaHealthTick() {
     if (!mounted || !_sessionEverConnected || !_appActive) return;
-    if (_autoReconnectTimer != null) return;
+    if (_autoReconnectTimer != null || _update != null || _controller.retryingSession) return;
     final session = ref.read(farlinkControllerProvider).activeSession;
     if (session == null ||
         !session.isConnected ||
@@ -1453,6 +1468,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     if (_controller.mounted) _releaseInput();
     _setViewportFocus(null);
     _cancelAutoReconnect();
+    _updateTimer?.cancel();
     _hotZoneHideTimer?.cancel();
     _clockTick?.cancel();
     _elapsed.dispose();
@@ -1492,6 +1508,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   bool _canReconnectPasswordlessly(RemoteSessionState session) {
+    if (session.authenticationRejected) return false;
     final snapshot = ref.read(farlinkControllerProvider).snapshot;
     final isSameAccount = snapshot.account.signedIn &&
         snapshot.account.devices.any(
@@ -1506,9 +1523,6 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           (session.lanDeviceId.isNotEmpty &&
               t.deviceId == session.lanDeviceId),
     );
-    if (session.credentialRejected && !isSameAccount && !isTrusted) {
-      return false;
-    }
     if (isSameAccount || isTrusted) return true;
     if (session.lanAddress.isEmpty) {
       return snapshot.unifiedDevices.any(
@@ -1520,11 +1534,108 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     }
     return snapshot.unifiedDevices.any(
       (d) =>
+          (session.lanDeviceId.isEmpty || d.id == session.lanDeviceId ||
+              d.lanDeviceId == session.lanDeviceId) &&
           (d.lanAddress == session.lanAddress && d.lanPort == session.lanPort ||
               d.preferredLanAddress == session.lanAddress &&
                   d.preferredLanPort == session.lanPort) &&
           (d.fromAccount || d.autoPaired || d.hasSavedPassword),
     );
+  }
+
+  void _beginHostUpdate(HostUpdateNotice notice, RemoteSessionState original) {
+    _cancelAutoReconnect();
+    final epoch = _controller.sessionEpoch;
+    _handledUpdateEpoch = epoch;
+    final recovery = _update = HostUpdateRecovery(notice, epoch);
+    final app = ref.read(farlinkControllerProvider);
+    _originalTexture = app.activeTextureId;
+    _originalAspect = original.width > 0 && original.height > 0
+        ? original.width / original.height : 16 / 9;
+    _updatePicture = !app.mobileViewer && defaultTargetPlatform == TargetPlatform.linux
+        ? freezeFlutterViewport(_frozenViewport)
+        : freezeSessionFrame(
+            remoteId: original.remoteId,
+            textureId: _originalTexture,
+            mobileFrame: app.mobileViewer ? _controller.takeMobileUpdateFrame() : null,
+          );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _update != recovery) return;
+      _releaseInput();
+      _syncPointerLockAndCursor();
+      _controller.suspendSessionMicrophone();
+    });
+    _updateTimer = Timer.periodic(const Duration(milliseconds: 250), (timer) {
+      if (!mounted || _update != recovery) {
+        timer.cancel();
+        return;
+      }
+      final app = ref.read(farlinkControllerProvider);
+      final current = app.activeSession;
+      if (current == null || app.appLocked || epoch != _controller.sessionEpoch) {
+        _finishHostUpdate(HostUpdateStep.stopped);
+        return;
+      }
+      final ms = timer.tick * 250;
+      final cloud = current.lanAddress.isEmpty;
+      final offline = cloud && app.snapshot.account.devices.any((device) =>
+          device.deviceId == current.remoteId && device.presenceKnown && !device.online);
+      // Prefer the host-online event, but allow for delayed presence caches.
+      final step = recovery.poll(
+        elapsedMs: ms,
+        epoch: _controller.sessionEpoch,
+        connected: current.isConnected,
+        connecting: current.isConnecting,
+        hasPicture: current.width > 0 && current.height > 0 &&
+            (app.activeTextureId != null || _externalFrame),
+        installerStillOpen: current.hostUpdate != null,
+        explicitlyClosed: current.hostDisconnected,
+        rejected: current.authenticationRejected,
+        canAuthenticate: _canReconnectPasswordlessly(current),
+        mayRetry: !_controller.retryingSession && !_localDialogOpen &&
+            (!app.mobileViewer || _appActive) && (!offline || ms >= 15000),
+      );
+      if (step == HostUpdateStep.retry) {
+        setState(() => recovery.attempting = true);
+        unawaited(_retryUpdate(recovery, current));
+      } else if (step != HostUpdateStep.wait) {
+        _finishHostUpdate(step);
+      }
+    });
+  }
+
+  Future<void> _retryUpdate(HostUpdateRecovery recovery, RemoteSessionState current) async {
+    try {
+      await _controller.retryActiveSession(current);
+    } catch (_) {
+      // Installer downtime and an offline signaling service are recoverable
+      // until the original, bounded deadline.
+    } finally {
+      recovery.attempting = false;
+    }
+  }
+
+  void _finishHostUpdate(HostUpdateStep step) {
+    _updateTimer?.cancel();
+    _updateTimer = null;
+    if (step == HostUpdateStep.expired && (_update?.attempts ?? 0) > 0) {
+      _controller.expireUpdateRetry(_update!.sessionEpoch);
+    }
+    if (step != HostUpdateStep.resumed) {
+      // Never let a timeout, an explicit kick or rejected credentials fall
+      // through to the ordinary dropped-link retry loop.
+      _sessionEverConnected = false;
+    }
+    setState(() {
+      _update = null;
+      _originalTexture = null;
+      _updatePicture = null;
+    });
+    if (step == HostUpdateStep.expired) {
+      _controller.emitToast('等待对端更新超时，可在当前窗口重新连接', isError: true);
+    } else if (step == HostUpdateStep.needsLogin) {
+      _controller.emitToast('对端更新后需要重新验证，请点击重新连接');
+    }
   }
 
   void _cancelAutoReconnect() {
@@ -1533,14 +1644,14 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
   }
 
   void _scheduleAutoReconnectIfEligible(RemoteSessionState session) {
-    if (_autoReconnectTimer != null || _autoReconnectAttempts >= 5) return;
+    if (_update != null || _retryInProgress || _controller.retryingSession ||
+        _autoReconnectTimer != null || _autoReconnectAttempts >= 5) {
+      return;
+    }
     if (!_sessionEverConnected) return;
     // Never auto-reconnect when the remote host intentionally closed/kicked
     // this controller session.
     if (session.hostDisconnected || session.status == 'closed') return;
-    if (session.credentialRejected && !_canReconnectPasswordlessly(session)) {
-      return;
-    }
     if (!_canReconnectPasswordlessly(session)) return;
     final delayMs = switch (_autoReconnectAttempts) {
       0 => 400,
@@ -1550,14 +1661,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       _ => 6000,
     };
     _autoReconnectAttempts++;
+    final epoch = _controller.sessionEpoch;
     _autoReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       _autoReconnectTimer = null;
-      if (!mounted) return;
+      if (!mounted || _update != null || epoch != _controller.sessionEpoch) return;
       final current = ref.read(farlinkControllerProvider).activeSession;
       if (current == null ||
           current.remoteId != session.remoteId ||
           current.hostDisconnected ||
           current.status == 'closed' ||
+          !_canReconnectPasswordlessly(current) ||
           current.isConnected ||
           current.status == 'connecting') {
         return;
@@ -1570,69 +1683,38 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
     FarlinkController ctrl,
     RemoteSessionState session,
   ) async {
-    if (_canReconnectPasswordlessly(session)) {
-      await ctrl.disconnectActiveSession();
-      if (session.lanAddress.isEmpty) {
-        await ctrl.connectById(
-          remoteId: session.remoteId,
-          password: '',
-          rememberPassword: false,
-          viewOnly: session.watchOnly,
-        );
-      } else {
-        await ctrl.connectLan(
-          address: session.lanAddress,
-          port: session.lanPort,
-          savedDeviceId: session.lanDeviceId,
-          password: '',
-          rememberPassword: false,
-          viewOnly: session.watchOnly,
-        );
-      }
-      return;
-    }
-    if (session.lanAddress.isEmpty) {
-      final result =
-          await showShadDialog<
-            ({String password, bool remember, bool viewOnly})
-          >(
-            context: context,
-            builder: (_) => ConnectPasswordDialog(
-              targetLabel: session.displayName,
-              initialViewOnly: session.watchOnly,
-              viewOnlyLocked: session.viewOnlyLocked,
-            ),
-          );
-      if (!mounted || result == null) return;
-      await ctrl.disconnectActiveSession();
-      await ctrl.connectById(
-        remoteId: session.remoteId,
-        password: result.password,
-        rememberPassword: result.remember,
-        viewOnly: result.viewOnly,
-      );
-      return;
-    }
-    final credentials =
-        await showShadDialog<({String password, bool remember, bool viewOnly})>(
+    if (_retryInProgress || ctrl.retryingSession || _update != null) return;
+    _retryInProgress = true;
+    final epoch = ctrl.sessionEpoch;
+    try {
+      String password = '';
+      bool remember = false;
+      bool watchOnly = session.watchOnly;
+      if (!_canReconnectPasswordlessly(session)) {
+        final result = await showShadDialog<({String password, bool remember, bool viewOnly})>(
           context: context,
           builder: (_) => ConnectPasswordDialog(
             targetLabel: session.displayName,
-            isLan: true,
+            isLan: session.lanAddress.isNotEmpty,
             initialViewOnly: session.watchOnly,
             viewOnlyLocked: session.viewOnlyLocked,
           ),
         );
-    if (!mounted || credentials == null) return;
-    await ctrl.disconnectActiveSession();
-    await ctrl.connectLan(
-      address: session.lanAddress,
-      port: session.lanPort,
-      savedDeviceId: session.lanDeviceId,
-      password: credentials.password,
-      rememberPassword: credentials.remember,
-      viewOnly: credentials.viewOnly,
-    );
+        if (!mounted || result == null || epoch != ctrl.sessionEpoch) return;
+        password = result.password;
+        remember = result.remember;
+        watchOnly = result.viewOnly;
+      }
+      await ctrl.retryActiveSession(
+        session, password: password, rememberPassword: remember, viewOnly: watchOnly,
+      );
+    } finally {
+      _retryInProgress = false;
+      if (mounted && epoch == ctrl.sessionEpoch) {
+        final current = ref.read(farlinkControllerProvider).activeSession;
+        if (current != null && current.isFailed) _scheduleAutoReconnectIfEligible(current);
+      }
+    }
   }
 
   @override
@@ -1660,6 +1742,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   status: s.status,
                   isFailed: s.isFailed,
                   hostDisconnected: s.hostDisconnected,
+                  hostUpdate: s.hostUpdate,
                   connectionPhase: s.connectionPhase,
                   connectionDetail: s.connectionDetail,
                   connectionMode: s.connectionMode,
@@ -1823,6 +1906,41 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       },
     );
     if (session == null) return const SizedBox.shrink();
+    if (_observedEpoch != ctrl.sessionEpoch) {
+      _observedEpoch = ctrl.sessionEpoch;
+      _cancelAutoReconnect();
+      _sessionEverConnected = false;
+      _hadNonZeroMediaTraffic = false;
+      _mediaStallSeconds = 0;
+      _autoReconnectAttempts = 0;
+      _lastWindowTitleSynced = null;
+      _updateTimer?.cancel();
+      _updateTimer = null;
+      _update = null;
+      _updatePicture = null;
+      _originalTexture = null;
+    }
+    if (session.hostUpdate == null && session.isConnected && _update == null) {
+      _handledUpdateEpoch = null;
+    }
+    if (session.hostUpdate != null && !session.hostDisconnected &&
+        _update == null && _handledUpdateEpoch != ctrl.sessionEpoch) {
+      _beginHostUpdate(session.hostUpdate!, ref.read(farlinkControllerProvider).activeSession!);
+    }
+    if (_update case final recovery?) {
+      return HostUpdateScreen(
+        key: ObjectKey(recovery),
+        image: _updatePicture!,
+        deviceName: session.displayName,
+        reconnecting: recovery.attempts != 0 && !session.isFailed,
+        autoReconnect: _canReconnectPasswordlessly(
+          ref.read(farlinkControllerProvider).activeSession!,
+        ),
+        onDisconnect: () => unawaited(ctrl.disconnectActiveSession()),
+        texture: _originalTexture == state.activeTextureId ? _originalTexture : null,
+        aspectRatio: _originalAspect,
+      );
+    }
     if (session.isConnected) {
       _sessionEverConnected = true;
       _autoReconnectAttempts = 0;
@@ -1843,7 +1961,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
         _lastWindowTitleSynced != session.displayName) {
       _lastWindowTitleSynced = session.displayName;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (mounted && _lastWindowTitleSynced == session.displayName &&
+            ref.read(farlinkControllerProvider).sessionViewId == state.sessionViewId) {
           unawaited(FarlinkNativeBridge.setSessionWindowTitle(session.displayName));
         }
       });
@@ -2014,6 +2133,12 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           )
         : null;
     final androidControl = state.androidViewer && !session.watchOnly;
+    // Only the Linux runner needs a Flutter readback. All other runners
+    // freeze the native plane without adding a layer to the frame path.
+    Widget captureBoundary(Widget child) =>
+        !state.mobileViewer && defaultTargetPlatform == TargetPlatform.linux
+            ? RepaintBoundary(key: _frozenViewport, child: child) : child;
+
     Widget buildViewport(BuildContext context, BoxConstraints constraints) {
       final android = androidControl
           ? _AndroidPicture(
@@ -2038,7 +2163,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
             child: Padding(
               padding: EdgeInsets.only(top: videoTop),
 
-              child: progress ?? _VideoViewport(
+              child: progress ?? captureBoundary(_VideoViewport(
                 textureId: state.activeTextureId,
                 mobileHdr: session.mobileHdr,
                 desktopFrame: frame ?? macPlane ?? (mac && session.hdrInput ? desktopHdr : null),
@@ -2195,7 +2320,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   }
                 },
                 onDisconnect: () => unawaited(_handleMobileBack(ctrl)),
-              ),
+              )),
             ),
           ),
 

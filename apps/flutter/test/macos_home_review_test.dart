@@ -543,9 +543,8 @@ void main() {
     final local = find.widgetWithText(AllDevicesCardRow, '本机');
     expect(tester.getSize(local), const Size(600, 56));
     expect(tester.getTopLeft(local).dx, 280);
-    await _tap(tester, find.text('如何添加设备'));
-    expect(find.text('收起说明'), findsOneWidget);
-    await _tap(tester, find.bySemanticsLabel('关闭添加设备提示'));
+    expect(find.text('如何添加设备'), findsNothing);
+    expect(_inside(AllDevicesPage, find.text('本机被控中')), findsNothing);
     expect(find.text('添加你的其他设备'), findsNothing);
     await _tap(tester, _inside(SplitHomeSidebar, find.text('收藏设备')));
     expect(find.text('添加收藏设备'), findsOneWidget);
@@ -565,7 +564,7 @@ void main() {
     await _tap(tester, _inside(SplitHomeSidebar, find.text('收藏设备')));
     expect(find.text('添加收藏设备').hitTestable(), findsOneWidget);
     await _tap(tester, _inside(SplitHomeSidebar, find.text('全部设备')));
-    expect(find.text('如何添加设备').hitTestable(), findsOneWidget);
+    expect(find.text('如何添加设备'), findsNothing);
     expect(tester.takeException(), isNull);
   }, variant: const TargetPlatformVariant({TargetPlatform.windows}));
 }

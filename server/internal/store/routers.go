@@ -98,6 +98,10 @@ func (s *Store) RegisterRouter(userID int64, code, identity, name, lanMAC string
 	if err != nil {
 		return "", "", err
 	}
+	// Re-pairing must not carry third-party approvals to a new credential.
+	if _, err = tx.Exec(`DELETE FROM router_wake_assignments WHERE router_id=?`, id); err != nil {
+		return "", "", err
+	}
 	return id, token, tx.Commit()
 }
 
@@ -140,9 +144,11 @@ func (s *Store) ListRouters(userID int64) ([]Router, error) {
 	return routers, rows.Err()
 }
 
-// RouterIDs is the lightweight presence lookup for account device sync.
+// RouterIDs includes usable per-device routes for presence only. Router
+// management and LAN discovery stay restricted to the pairing account.
 func (s *Store) RouterIDs(userID int64) ([]string, error) {
-	rows, err := s.db.Query(`SELECT id FROM routers WHERE user_id = ?`, userID)
+	rows, err := s.db.Query(`SELECT id FROM routers WHERE user_id = ?
+		UNION SELECT a.router_id`+activeWakeAssignments+` WHERE a.user_id=?`, userID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -217,16 +223,27 @@ func (s *Store) EnrichWakeMACs(userID int64, devices []AccountDevice) error {
 }
 
 type WakeCandidate struct {
-	Name  string
-	Known bool
+	Name         string
+	Known        bool
+	AssignmentID string
 }
 
 // WakeCandidates checks ownership even for explicit requests. The MAC index lookup
 // avoids loading all neighbor snapshots for each wake.
 func (s *Store) WakeCandidates(userID int64, routerID, mac string) (map[string]WakeCandidate, error) {
-	rows, err := s.db.Query(`SELECT r.id, r.name, h.mac IS NOT NULL FROM routers r
-		LEFT JOIN router_lan_hosts h ON h.router_id=r.id AND h.mac=?
-		WHERE r.user_id=? AND (?='' OR r.id=?)`, mac, userID, routerID, routerID)
+	return s.WakeCandidatesForDevice(userID, routerID, mac, "")
+}
+
+// A reserved MAC is excluded even from the owner's unknown-host fallback.
+// A scoped route cannot be used to look up or manage a different router.
+func (s *Store) WakeCandidatesForDevice(userID int64, routerID, mac, deviceID string) (map[string]WakeCandidate, error) {
+	rows, err := s.db.Query(`SELECT r.id, r.name, h.mac IS NOT NULL, '' FROM routers r
+		LEFT JOIN router_lan_hosts h ON h.router_id=r.id AND h.mac=?1
+		WHERE r.user_id=?2 AND (?3='' OR r.id=?3)
+			AND NOT EXISTS (SELECT 1 FROM router_wake_assignments a WHERE a.router_id=r.id AND a.mac=?1)
+		UNION ALL SELECT a.router_id, '', 1, a.request_id`+activeWakeAssignments+`
+		WHERE a.mac=?1 AND a.user_id=?2 AND ?3='' AND (?4='' OR a.device_id=?4)`,
+		mac, userID, routerID, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +252,7 @@ func (s *Store) WakeCandidates(userID int64, routerID, mac string) (map[string]W
 	for rows.Next() {
 		var id string
 		var candidate WakeCandidate
-		if err := rows.Scan(&id, &candidate.Name, &candidate.Known); err != nil {
+		if err := rows.Scan(&id, &candidate.Name, &candidate.Known, &candidate.AssignmentID); err != nil {
 			return nil, err
 		}
 		out[id] = candidate
@@ -246,45 +263,54 @@ func (s *Store) WakeCandidates(userID int64, routerID, mac string) (map[string]W
 // SyncRouterLANHosts replaces a complete snapshot. Check the credential again in
 // the transaction so a superseded socket cannot write after rotation or deletion.
 func (s *Store) SyncRouterLANHosts(routerID, tokenHash string, hosts []RouterLANHost, now time.Time) error {
+	_, err := s.SyncRouterReport(routerID, tokenHash, hosts, nil, now)
+	return err
+}
+
+func (s *Store) SyncRouterReport(routerID, tokenHash string, hosts []RouterLANHost, assignments []WakeAssignment, now time.Time) ([]string, error) {
 	if hosts == nil || len(hosts) > 4096 {
-		return ErrInvalidRouter
+		return nil, ErrInvalidRouter
 	}
 	for i := range hosts {
 		host := &hosts[i]
 		host.MAC = RouterMAC(host.MAC)
 		ip, err := netip.ParseAddr(host.IP)
 		if host.MAC == "" || err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || len(host.Hostname) > 255 {
-			return ErrInvalidRouter
+			return nil, ErrInvalidRouter
 		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	ts := now.Unix()
 	res, err := tx.Exec(`UPDATE routers SET last_seen=? WHERE id=? AND token_hash=?
 		AND user_id IN (SELECT id FROM users WHERE disabled=0)`, ts, routerID, tokenHash)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	if _, err := tx.Exec(`DELETE FROM router_lan_hosts WHERE router_id=?`, routerID); err != nil {
-		return err
+		return nil, err
 	}
 	stmt, err := tx.Prepare(`INSERT INTO router_lan_hosts(router_id,mac,ip,hostname,last_seen) VALUES(?,?,?,?,?)`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer stmt.Close()
 	for _, host := range hosts {
 		if _, err := stmt.Exec(routerID, host.MAC, host.IP, host.Hostname, ts); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return tx.Commit()
+	active, err := syncWakeAssignments(tx, routerID, hosts, assignments)
+	if err != nil {
+		return nil, err
+	}
+	return active, tx.Commit()
 }
 
 func (s *Store) DeleteRouter(userID int64, routerID string) error {

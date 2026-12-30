@@ -41,7 +41,7 @@ class SurfaceFrames {
            int64_t captured_us, int kind, uint64_t generation, Time now = Clock::now()) {
     if (!data || size < 4 || size > int64_t(kMaxFrame) || !generation ||
         w < 2 || h < 2 || ((w | h) & 1) || std::max(w, h) > 3840 ||
-        std::min(w, h) > 2160 || (fps != 30 && fps != 60 && fps != 90 && fps != 120) ||
+        std::min(w, h) > 2160 || (fps < 15 || fps > 120) ||
         kind < 0 || kind > 2) return -1;
     auto bytes = minirtc::android::AnnexB(data, size);
     if (bytes.empty()) return -1;
@@ -120,6 +120,11 @@ class SurfaceFrames {
     const int count = overflows_;
     overflows_ = 0;
     return count;
+  }
+
+  void RequestSync() {
+    std::lock_guard guard(lock_);
+    ResetChain();
   }
 
   void Clear() {

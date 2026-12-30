@@ -76,12 +76,12 @@ struct ScreenCapturerDxgi::FrameCursor {
   bool already_embedded = false;
 
   FrameCursor() = default;
-  FrameCursor(const DisplayInfo& display, bool show_cursor) {
+  FrameCursor(const DisplayInfo& display, bool show_cursor, DxgiCursorState& state) {
     // In separate mode the sampler reads live pointer-plane state directly.
     // Copying that inference into cached frame metadata would keep suppressing
     // the local cursor after DXGI reports it visible again.
     if (!show_cursor || !GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING)) return;
-    const bool separate = SharedDxgiCursorState().ShouldDrawCursor(
+    const bool separate = state.ShouldDrawCursor(
         true, display.handle, /*requested_embedded=*/true);
     const RECT bounds{display.left, display.top, display.right, display.bottom};
     draw = separate &&
@@ -359,7 +359,7 @@ bool SupportsD3D11VideoProcessorNv12(ID3D11Device* device, UINT width,
 #endif
 
 bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
-  SharedDxgiCursorState().Reset();
+  cursor_state_->Reset();
   if (monitor_index < 0 || monitor_index >= (int)outputs_.size() ||
       !outputs_[monitor_index]) return false;
 
@@ -492,7 +492,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   software_cursor_output_ =
       SUCCEEDED(outputs_[monitor_index]->GetDesc(&output_desc)) &&
       IsUsbmmiddDisplayDevice(output_desc.DeviceName);
-  SharedDxgiCursorState().BeginOutput(
+  cursor_state_->BeginOutput(
       display_info_list_[monitor_index].handle, software_cursor_output_);
   last_logged_cursor_embedding_ = -1;
   LOG_INFO(
@@ -509,7 +509,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
 void ScreenCapturerDxgi::ReleaseDuplication() {
   // A stopped candidate may be destroyed after its replacement has started.
   // Only the live duplication owns the shared pointer-plane state.
-  if (duplication_) SharedDxgiCursorState().Reset();
+  if (duplication_) cursor_state_->Reset();
   ++duplication_generation_;
   gpu_frames_.reset();
   staging_.Reset();
@@ -750,7 +750,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
   unsigned acquire_failures = 0;
   bool last_pq_request = false;
   int last_short_edge = 0;
-  auto cursor_revision = SharedDxgiCursorState().CursorVisibilityRevision();
+  auto cursor_revision = cursor_state_->CursorVisibilityRevision();
   // Elevate capture thread priority and register with MMCSS ("Games") so DWM
   // desktop acquisition is scheduled ahead of background work under heavy GPU/CPU load.
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -811,7 +811,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       staging_current = false;
       cached_frame_valid = false;
     }
-    const auto revision = SharedDxgiCursorState().CursorVisibilityRevision();
+    const auto revision = cursor_state_->CursorVisibilityRevision();
     // An IDD can bake the pointer into the last desktop texture. Retire that
     // cached texture when the user helper hides/restores the system cursor;
     // pointer-only updates must not keep replaying its old image.
@@ -846,7 +846,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (scrgb_normalizer_ && !pending) RefreshDisplayColorState(frame_monitor);
     const bool draw_cursor = show_cursor_.load(std::memory_order_relaxed);
     const auto read_cursor = [&] {
-      return FrameCursor(display_info_list_[frame_monitor], draw_cursor);
+      return FrameCursor(display_info_list_[frame_monitor], draw_cursor, *cursor_state_);
     };
     // Cursor compositing and rotation consume native desktop coordinates.
     const bool upright = rotation_ == DXGI_MODE_ROTATION_IDENTITY ||
@@ -1045,7 +1045,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
             MonitorFromPoint(info.ptScreenPos, MONITOR_DEFAULTTONULL) != monitor)
           monitor = nullptr;
       }
-      SharedDxgiCursorState().Update(frame_info.LastMouseUpdateTime.QuadPart,
+      cursor_state_->Update(frame_info.LastMouseUpdateTime.QuadPart,
                                      visible, monitor);
     }
 

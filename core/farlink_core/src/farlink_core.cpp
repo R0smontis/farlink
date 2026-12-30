@@ -38,6 +38,7 @@
 #include "common/filesystem_utf8.h"
 #include "config_center.h"
 #include "core_video_bridge.h"
+#include "update_session_recovery.h"
 #include "features/input/keyboard_platform_support.h"
 #include "features/input/gamepad_sender.h"
 #include "display_sources_snapshot.h"
@@ -55,6 +56,10 @@
 #include "platform/windows/service/service_host.h"
 #include "platform/windows/service/shared_identity.h"
 #include "platform/windows/service/unattended_config.h"
+#include <psapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "psapi.lib")
+#endif
 #endif
 #include "privacy_report_snapshot.h"
 #ifdef __APPLE__
@@ -440,6 +445,61 @@ std::string AgentSessionTool(const nlohmann::json& command, auto& session) {
   return Json{{"ok", true}}.dump();
 }
 
+// Tick and snapshot are synchronous FFI calls on Flutter's UI isolate.
+// Sample only counters, never titles, addresses, or captured content. No
+// watchdog thread or locks are needed. The duration is reported on return.
+#ifdef _WIN32
+class UiWorkTiming {
+ public:
+  explicit UiWorkTiming(const char* name) : call_(name) {}
+  void Stage(const char* next) {
+    const auto now = GetTickCount64();
+    const auto elapsed = now - mark_;
+    if (elapsed > longest_) {
+      longest_ = elapsed;
+      slowest_ = stage_;
+    }
+    mark_ = now;
+    stage_ = next;
+  }
+  void ActiveSession() { active_session_ = true; }
+  ~UiWorkTiming() {
+    Stage("done");
+    const auto elapsed = mark_ - start_;
+    // Tick and snapshot can be called from separate hosts. Limit both
+    // sampling and slow-call reports on the calling thread.
+    static thread_local ULONGLONG next_sample = 0, next_slow = 0;
+    const bool slow = elapsed >= 250 && mark_ >= next_slow;
+    if (!slow && (!active_session_ || mark_ < next_sample)) return;
+    if (slow) next_slow = mark_ + 5000;
+    next_sample = mark_ + 60000;
+    const auto process = GetCurrentProcess();
+    DWORD handles = 0;
+    GetProcessHandleCount(process, &handles);
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+    LOG_INFO("Windows UI sample call={} elapsed_ms={} longest_stage={} stage_ms={} "
+             "private_mb={} working_set_mb={} handles={} gdi={} user={}",
+             call_, elapsed, slowest_, longest_, memory.PrivateUsage >> 20,
+             memory.WorkingSetSize >> 20, handles,
+             GetGuiResources(process, GR_GDIOBJECTS), GetGuiResources(process, GR_USEROBJECTS));
+  }
+ private:
+  const char* call_;
+  const char* stage_ = "start";
+  const char* slowest_ = "none";
+  ULONGLONG start_ = GetTickCount64(), mark_ = start_, longest_ = 0;
+  bool active_session_ = false;
+};
+#else
+struct UiWorkTiming {
+  explicit UiWorkTiming(const char*) {}
+  void Stage(const char*) {}
+  void ActiveSession() {}
+};
+#endif
+
 }  // namespace
 
 class FarlinkCoreEngine : public GuiRuntime {
@@ -664,12 +724,15 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   void Tick(bool lan_visible) {
     if (!started_) return;
+    UiWorkTiming timing("tick");
     const auto now = AppLock::Clock::now();
     RefreshAppLock(now);
+    timing.Stage("network");
     TickLan(lan_visible && !app_lock_.locked());
 #ifdef _WIN32
     TickSharedGui(now);
 #endif
+    timing.Stage("settings/account");
     if (!unattended_host_ && local_preferences_.Tick(*config_center_)) BumpVersion();
     HandleRejectedCredentials();
     HandlePasswordChangeResult();
@@ -693,14 +756,17 @@ class FarlinkCoreEngine : public GuiRuntime {
       last_incoming_confirmations_json_ = confirmation_digest;
       BumpVersion();
     }
+    timing.Stage("microphone");
     PollSessionMicrophone();
 #ifdef _WIN32
     if (microphone_cable_dirty_.exchange(false)) BumpVersion();
 #endif
+    timing.Stage("gamepad/host");
     SyncGamepads();
     if (devices_.IsHostScreenLocked() || !IncomingAssistanceAllowed() || remote_input_.InputPaused())
       gamepad_host_.Release();
     PollHostMuteStatus();
+    timing.Stage("connections");
     HandleRecentConnections();
     HandleConnectionStatusChange();
     if (!app_lock_.locked()) {
@@ -709,14 +775,17 @@ class FarlinkCoreEngine : public GuiRuntime {
       HandlePendingPresenceProbe();
     }
     HandlePresenceProbeTimeout();
+    timing.Stage("display/cursor");
     HandleDisplayResolutionChanges();
     HandlePrivacy();
     HandleCursorModes();
+    timing.Stage("automation/interactions");
     // An interactive host runs one admitted automation request per tick.
     if (!unattended_host_) ProcessAutomationRequests();
     devices_.UpdateInteractions();
     BroadcastHostCursor();
     PollPortForward();
+    timing.Stage("files/clipboard");
     transfers_.Poll();
     TickSessionClipboard();
     TickPairedContacts();
@@ -735,6 +804,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
     }
 #endif
+    timing.Stage("cleanup");
     HandleSessionCleanup();
     std::erase_if(file_transfer_grants_, [](const auto& entry) {
       const auto session = entry.second.session.lock();
@@ -760,6 +830,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       signal_rebuild_pending_ = false;
       CreateConnectionPeer();
     }
+    timing.Stage("video");
     if (!app_lock_.locked()) {
       AttachVideoBridgesToSessions();
       ConfirmDisplaySources();
@@ -840,7 +911,9 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   int ConnectDevice(const std::string& remote_id, const std::string& password,
                     bool remember_password, bool view_only,
-                    const std::string& display_name = {}, bool data_only = false) {
+                    const std::string& display_name = {}, bool data_only = false,
+                    int ip_family = 0, std::optional<bool> color = std::nullopt) {
+    if (ip_family != 0 && ip_family != 4 && ip_family != 6) return -2;
     if (LocalClientLocked()) return -3;
     if (remote_id.empty() || !signal_connected_.load()) return -1;
     dismissed_sessions_.erase(remote_id);
@@ -866,6 +939,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!*credential && !trusted_devices_) return -1;
     MediaReconnect media{};
     media.media_paused = data_only;
+    media.ip_family = ip_family;
+    media.true_color = color;
     const int rc = ConnectTo(remote_id, credential,
                              remember_password || used_saved_password, true, false, media);
     if (rc == 0) cloud_watch_requests_[remote_id] = view_only;
@@ -880,12 +955,13 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::string ConnectLanEndpoint(const std::string& address, unsigned port,
                                  const std::string& password, bool remember_password,
                                  const std::string& saved_device_id, bool view_only,
-                                 const std::string& display_name = {}, bool data_only = false) {
+                                 const std::string& display_name = {}, bool data_only = false,
+                                 int ip_family = 0, std::optional<bool> color = std::nullopt) {
     if (LocalClientLocked()) return {};
     if (address.empty() || port == 0 || port > 65535 || !LanAvailable() ||
         (lan_connecting_ && !lan_connecting_->closing)) return {};
     lan_view_only_pending_ = view_only;
-    ConnectLan(address, port, password, remember_password, saved_device_id, std::nullopt, {}, data_only);
+    ConnectLan(address, port, password, remember_password, saved_device_id, color, {}, data_only, ip_family);
     BumpVersion();
     if (!lan_error_.empty() || !lan_connecting_) return {};
     if (!display_name.empty())
@@ -1099,9 +1175,11 @@ class FarlinkCoreEngine : public GuiRuntime {
 
   int SessionSetQuality(const std::string& remote_id, int quality_preset,
                         int target_fps, int bitrate_cap_bps, int true_color) {
+    UiWorkTiming timing("quality");
     if (LocalClientLocked()) return -3;
     auto session = FindRemoteSession(remote_id);
     if (!session) return -1;
+    if (bitrate_cap_bps >= 0 && !BitrateCapPreset::ValidBps(bitrate_cap_bps)) return -2;
     if ((quality_preset >= kVideoQualityPresetCount) ||
         (target_fps > 0 && !IsValidCustomVideoFrameRate(target_fps))) return -2;
     // Chroma is negotiated when the peer is created, not a live encoder setting.
@@ -1113,6 +1191,9 @@ class FarlinkCoreEngine : public GuiRuntime {
         (route != MiniRtcTraversalMode::MiniRtcTraversalLan || session->lan_session_);
     const auto& key = session->device_preference_key_;
     if (quality_preset >= 0) {
+      session->custom_video_size_.store(0);
+      if (bitrate_cap_bps <= 0)
+        bitrate_cap_bps = VideoQualityPresetBitrate(ClampVideoQualityPreset(quality_preset));
       session->video_quality_preset_.store(quality_preset,
                                            std::memory_order_relaxed);
       if (persist && !key.empty()) config_center_->SetVideoQualityPreset(key, quality_preset);
@@ -1120,13 +1201,12 @@ class FarlinkCoreEngine : public GuiRuntime {
       session->video_settings_.quality = VideoQualityPresetWireQuality(ClampVideoQualityPreset(quality_preset));
     }
     if (target_fps > 0) {
-      std::lock_guard lock(session->video_settings_mutex_);
-      session->requested_video_frame_rate_ = target_fps;
-      const int wire_tier = IsValidVideoFrameRate(target_fps)
-          ? target_fps
-          : NearestVideoFrameRateTier(target_fps);
-      session->video_settings_.frame_rate = wire_tier;
-      if (persist && !key.empty() && IsValidVideoFrameRate(target_fps)) {
+      {
+        std::lock_guard lock(session->video_settings_mutex_);
+        session->requested_video_frame_rate_ = target_fps;
+        session->video_settings_.frame_rate = NearestVideoFrameRateTier(target_fps);
+      }
+      if (persist && !key.empty()) {
         config_center_->SetDeviceVideoFrameRatePreference(key, target_fps);
       }
     }
@@ -1140,8 +1220,8 @@ class FarlinkCoreEngine : public GuiRuntime {
             std::max(1, bitrate_cap_bps / 1000000), std::memory_order_relaxed);
       }
       if (persist && !key.empty()) {
-        config_center_->SetVideoBitrateCapBps(key, bitrate_cap_bps);
-        config_center_->SetCustomBitrateEnabled(key, quality_preset < 0 && bitrate_cap_bps > 0);
+        config_center_->SetSessionBitrate(key, bitrate_cap_bps,
+                                          quality_preset < 0 && bitrate_cap_bps > 0);
       }
     }
     if (route == MiniRtcTraversalMode::MiniRtcTraversalRelay && quality_preset >= 0)
@@ -1559,11 +1639,21 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
     auto session = FindRemoteSession(remote_id);
     if (op == "set_microphone" || op == "set_true_color" || op == "set_hdr" ||
-        op == "hdr_output" || op == "turn_once" || op == "pointer_capture") {
+        op == "hdr_output" || op == "turn_once" || op == "set_ip_family" || op == "pointer_capture") {
       if (!session) return reply(false, "session_not_connected");
       const auto binding = command.find("media_binding");
       if (binding == command.end() || *binding != session->media_binding_.load())
         return reply(false, "session_replaced");
+    }
+    if (op == "set_ip_family") {
+      const auto family = command.find("ip_family");
+      if (family == command.end() || !family->is_number_integer() ||
+          (*family != 0 && *family != 4 && *family != 6))
+        return reply(false, "invalid_request");
+      if (*family == session->ice_ip_family_) return reply(true);
+      if (session->lan_session_ && !lan::MatchesIpFamily(session->lan_endpoint_address_,
+            session->lan_endpoint_port_, family->get<int>())) return reply(false, "ip_family_mismatch");
+      return ReconnectSessionMedia(session, std::nullopt, std::nullopt, false, family->get<int>());
     }
     if (op == "hdr_output") {
       if (!session->hdr_enabled_) return reply(false, "session_replaced");
@@ -1623,9 +1713,29 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (!BitrateCapPreset::ValidBps(value) || (is_custom && !value)) return reply(false, "invalid_request");
       if (!session || session->closing_ || session->connection_status_ != MiniRtcConnectionConnected)
         return reply(false, "session_not_connected");
-      if (!session->device_preference_key_.empty() &&
+      uint32_t size = is_custom ? session->custom_video_size_.load() : 0;
+      if (command.contains("width") || command.contains("height")) {
+        if (!command.contains("media_binding") ||
+            command.at("media_binding") != session->media_binding_.load())
+          return reply(false, "session_replaced");
+        const auto w = command.find("width"), h = command.find("height");
+        if (w == command.end() || h == command.end() ||
+            !w->is_number_integer() || !h->is_number_integer() ||
+            *w < 0 || *h < 0 || *w > 16384 || *h > 16384 ||
+            !PreviewSubscription::ValidResolution(w->get<int>(), h->get<int>()) ||
+            (w->get<int>() & 1) || (h->get<int>() & 1) || (!is_custom && *w != 0))
+          return reply(false, "invalid_request");
+        if (*w != 0 && !session->preview_resolution_supported_)
+          return reply(false, "resolution_unsupported");
+        size = (w->get<uint32_t>() << 16) | h->get<uint32_t>();
+      }
+      const auto route = session->traversal_mode_.load();
+      const bool persist = route != MiniRtcTraversalMode::MiniRtcTraversalRelay &&
+          (route != MiniRtcTraversalMode::MiniRtcTraversalLan || session->lan_session_);
+      if (persist && !session->device_preference_key_.empty() &&
           config_center_->SetSessionBitrate(session->device_preference_key_, value, is_custom) != 0)
         return reply(false, "save_failed");
+      session->custom_video_size_.store(size);
       session->video_bitrate_cap_bps_.store(value);
       session->custom_bitrate_enabled_.store(is_custom);
       if (is_custom) session->custom_bitrate_mbps_.store(value / 1'000'000);
@@ -1748,13 +1858,17 @@ class FarlinkCoreEngine : public GuiRuntime {
         config_center_->SetDeviceConnectionMode(session->device_preference_key_, mode);
       }
       if (mode == "direct" && !lan_addr.empty()) {
+        if (!lan::MatchesIpFamily(lan_addr, lan_port, session->ice_ip_family_)) {
+          OPENSSL_cleanse(password.data(), password.size());
+          return reply(false, "ip_family_mismatch");
+        }
         if (controlled_remote_id_ == remote_id) RetireInputTarget();
         StopSessionMicrophone(*session, true);
         CloseRemoteSession(session);
         dismissed_sessions_.insert(remote_id);
         const std::string new_key = ConnectLanEndpoint(
             lan_addr, static_cast<unsigned>(lan_port), password.data(), remember,
-            lan_dev_id, view_only);
+            lan_dev_id, view_only, {}, false, session->ice_ip_family_, session->true_color_444_);
         OPENSSL_cleanse(password.data(), password.size());
         if (new_key.empty()) {
           return reply(false, lan_error_.empty() ? "lan_connect_failed" : lan_error_);
@@ -1781,7 +1895,10 @@ class FarlinkCoreEngine : public GuiRuntime {
         dismissed_sessions_.insert(remote_id);
       }
       dismissed_sessions_.erase(target_id);
-      const int rc = ConnectTo(target_id, password.data(), remember, true);
+      const int rc = ConnectTo(target_id, password.data(), remember, true, false,
+          {session->true_color_444_, std::nullopt, view_only,
+           session->view_only_locked_.load(), session->media_paused_for_file_only_.load(),
+           session->hdr_enabled_.load(), session->ice_ip_family_});
       OPENSSL_cleanse(password.data(), password.size());
       if (rc != 0) {
         pending_connection_mode_overrides_.erase(target_id);
@@ -2935,40 +3052,35 @@ class FarlinkCoreEngine : public GuiRuntime {
       return 0;
     }
 #endif
-    if (const auto setting = j.find("allow_microphone_playback"); setting != j.end()) {
-      if (j.size() != 1 || !setting->is_boolean()) return -2;
-      if (!started_ || unattended_host_ || managed_host_frontend_) return -1;
-      const bool enable = setting->get<bool>();
-      if (enable && (!IncomingAssistanceAllowed() || MicrophonePlaybackUnavailable())) return -1;
-      SetMicrophonePlaybackAllowed(enable);
-      BumpVersion();
-      return 0;
-    }
-    if (const auto setting = j.find("host_true_color_444"); setting != j.end()) {
-      if (j.size() != 1 || !setting->is_boolean()) return -2;
-      if (!started_ || unattended_host_ || managed_host_frontend_ || HasActiveSession()) return -1;
-      const bool enable = setting->get<bool>();
-      if (enable && HostTrueColorUnavailable()) return -1;
-      if (config_center_->SetVideoTrueColor444(enable) != 0) return -1;
-      devices_.SetTrueColorEnabled(enable);
-      if (peer_) {
-        CloseConnectionPeer();
-        signal_rebuild_pending_ = true;
-      }
-      BumpVersion();
-      return 0;
-    }
     const auto old_proxy = j.contains("network_proxy") ? std::optional(config_center_->GetNetworkProxy()) : std::nullopt;
     if (auto rc = core_detail::UpdateLocalPreferences(j, *config_center_, local_preferences_,
             started_ && !unattended_host_, !managed_host_frontend_ &&
             devices_.SystemSleepProtection() != CaptureSleepProtection::unsupported)) {
       if (*rc == 0) {
         if (old_proxy && !managed_host_frontend_ && !(*old_proxy == config_center_->GetNetworkProxy())) {
+#ifdef _WIN32
+          if (shared_identity_ && !unattended_host_ &&
+              old_proxy->BypassTunnels() != config_center_->GetNetworkProxy().BypassTunnels() &&
+              !PublishSharedIdentity(true)) {
+            if (config_center_->SetNetworkProxy(*old_proxy) != 0)
+              LOG_ERROR("Could not roll back the local proxy setting");
+            return -1;
+          }
+#endif
           if (HasActiveSession()) {
             proxy_rebuild_deferred_ = true;
           } else {
             CloseConnectionPeer();
             signal_rebuild_pending_ = true;
+          }
+        }
+        // Only a successfully launched, verified installer may put viewers
+        // into update recovery. Checking/downloading must leave input alone.
+        if (j.contains("install_update")) {
+          const auto notice = updates::BuildHostRestartingMessage();
+          for (const auto& id : ConnectedControllers(Demand::video)) {
+            if (SendControllerData(id, notice.data(), notice.size(), control_data_label_.c_str()) != 0)
+              LOG_WARN("Could not send the pending update notice to a controller");
           }
         }
         if (j.contains("capture_prevent_sleep")) devices_.ApplyCaptureSleepPreference(j["capture_prevent_sleep"].get<bool>());
@@ -3048,7 +3160,7 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (!started_ || managed_host_frontend_ || unattended_host_ ||
           config_center_->SetRemoteAssistAllowed(field->get<bool>()) != 0) return -1;
       ApplyIncomingAssistancePolicy();
-      if (!IncomingAssistanceAllowed()) SetMicrophonePlaybackAllowed(false);
+      SetMicrophonePlaybackAllowed(IncomingAssistanceAllowed());
       BumpVersion();
       return 0;
     }
@@ -3099,6 +3211,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         std::lock_guard frame_lock(session->video_frame_mutex_);
         if (mode != RemotePreviewMode::Screenshot) {
           session->thumbnail_frame_.reset();
+          session->thumbnail_snapshot_ = {};
           session->thumbnail_width_ = session->thumbnail_height_ = 0;
           session->background_snapshot_time_ = {};
         }
@@ -3190,6 +3303,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   std::string BuildSnapshotJson() {
+    UiWorkTiming timing("snapshot");
     const bool locked = LocalClientLocked();
     nlohmann::json root;
     root["abi_version"] = FARLINK_CORE_ABI_VERSION;
@@ -3256,10 +3370,6 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef _WIN32
       if (const auto* warning = CableWarning()) local["microphone_cable_warning"] = warning;
 #endif
-      if (const auto* reason = !IncomingAssistanceAllowed() ? "assistance_disabled" :
-          MicrophonePlaybackUnavailable()) local["microphone_playback_unavailable"] = reason;
-      local["host_true_color_444"] = config_center_->IsVideoTrueColor444();
-      if (const auto* reason = HostTrueColorUnavailable()) local["host_true_color_unavailable"] = reason;
     }
     if (started_ && !unattended_host_) {
       auto& preferences = local["preferences"];
@@ -3532,6 +3642,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
 
     // Active / connecting / failed sessions
+    timing.Stage("sessions");
     nlohmann::json sessions_arr = nlohmann::json::array();
 #if defined(_WIN32) || defined(__APPLE__)
     // Resolved before the session lock: a viewport locks sessions itself.
@@ -3553,6 +3664,7 @@ class FarlinkCoreEngine : public GuiRuntime {
         const auto traversal = s->traversal_mode_.load();
         sj["traversal"] = TraversalModeName(traversal);
         sj["connection_mode"] = s->requested_connection_mode_;
+        sj["ip_family"] = s->ice_ip_family_;
         if (s->net_traffic_stats_.HasRecentReport()) {
           const auto stats = s->net_traffic_stats_.Load();
           sj["rtt_ms"] = stats.rtt_ms;
@@ -3667,6 +3779,10 @@ class FarlinkCoreEngine : public GuiRuntime {
             s->host_disconnected_.load(std::memory_order_acquire);
         const int quality_preset = s->video_quality_preset_.load();
         sj["quality_preset"] = quality_preset;
+        const auto custom_size = s->custom_video_size_.load();
+        sj["custom_width"] = custom_size >> 16;
+        sj["custom_height"] = custom_size & 0xffff;
+        sj["supports_resolution_cap"] = s->preview_resolution_supported_.load();
         sj["bitrate_cap_bps"] = s->video_bitrate_cap_bps_.load();
         sj["custom_bitrate_enabled"] = s->custom_bitrate_enabled_.load();
         sj["custom_bitrate_mbps"] = s->custom_bitrate_mbps_.load();
@@ -3713,6 +3829,20 @@ class FarlinkCoreEngine : public GuiRuntime {
           sj["privacy_available"] =
               s->privacy_desktop_available_ && s->privacy_status_.supported;
         }
+        if (s->host_restarting_.load(std::memory_order_acquire)) {
+          // The installer may have been dismissed. A stale "connected"
+          // status alone is not evidence that the original host survived.
+          const auto announced = std::chrono::nanoseconds(s->host_restart_notice_ns_.load());
+          if (connection_status == MiniRtcConnectionConnected &&
+              s->received_video_stats_.Get().decoded_at.time_since_epoch() >=
+                  announced + std::chrono::seconds(10)) {
+            s->host_restarting_.store(false, std::memory_order_release);
+          } else {
+            sj["host_update"] = {
+                {"retry_after_ms", s->host_restart_retry_after_ms_.load()},
+                {"window_ms", s->host_restart_window_ms_.load()}};
+          }
+        }
         const bool rejected = s->credential_rejected_.load() || s->password_prompt_reset_pending_.load();
         if (P2pRetrying(id)) {
           // Strict P2P stays one logical connection attempt across retries.
@@ -3758,6 +3888,8 @@ class FarlinkCoreEngine : public GuiRuntime {
       }
     }
     root["sessions"] = std::move(sessions_arr);
+    if (!root["sessions"].empty()) timing.ActiveSession();
+    timing.Stage("serialize");
     root["incoming_confirmation_requests"] = IncomingConfirmationSnapshot();
     root["lan_error"] = lan_error_;
 #if defined(_WIN32) || defined(__APPLE__)
@@ -3851,12 +3983,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     return !session.closing_ && session.connection_status_ == MiniRtcConnectionConnected;
   }
 
-  const char* HostTrueColorUnavailable() {
-    if (HasActiveSession()) return "active_session";
-    if (MiniRtcCanEncodeHevc444()) return nullptr;
-    return "host_true_color_encoder";
-  }
-
   const char* ColorSwitchBlock(const RemoteSession& session) const {
     if (!MediaSessionConnected(session) || !session.connection_established_)
       return "session_not_connected";
@@ -3916,7 +4042,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   }
 
   std::string ReconnectSessionMedia(const std::shared_ptr<RemoteSession>& session,
-      std::optional<bool> color, std::optional<MiniRtcTurnMode> relay, bool enable_hdr = false) {
+      std::optional<bool> color, std::optional<MiniRtcTurnMode> relay, bool enable_hdr = false,
+      std::optional<int> ip_family = std::nullopt) {
     using Json = nlohmann::json;
     const auto fail = [](const char* code) { return Json{{"ok", false}, {"error", code}}.dump(); };
     if (!session) return fail("session_not_connected");
@@ -3930,8 +4057,15 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (color && *color) {
       if (const auto* reason = TrueColorBlock(*session)) return fail(reason);
     }
-    if (color && *color == session->true_color_444_)
-      return Json{{"ok", true}}.dump();
+    if (color && *color == session->true_color_444_) {
+      // A viewer can explicitly retry a 4:4:4 offer which yielded 4:2:0.
+      // Never reconnect just because a format report is still pending.
+      const auto renderer = std::static_pointer_cast<core_detail::CoreVideoBridge>(
+          session->GetVideoRenderer());
+      const auto chroma = renderer ? renderer->MediaOutput().chroma : nullptr;
+      if (!*color || !chroma || std::string_view(chroma) != "420")
+        return Json{{"ok", true}}.dump();
+    }
     const bool hdr = enable_hdr || (!color && session->hdr_enabled_.load());
     ClearSessionCredentialRejection(*session);
     const auto& id = session->remote_id_;
@@ -3949,7 +4083,9 @@ class FarlinkCoreEngine : public GuiRuntime {
       CloseRemoteSession(session);
       lan_view_only_pending_ = locked;
       ConnectLan(session->lan_endpoint_address_, session->lan_endpoint_port_,
-          password.data(), remember, session->lan_device_id_, color, certificate);
+          password.data(), remember, session->lan_device_id_,
+          color.value_or(session->true_color_444_), certificate, false,
+          ip_family.value_or(session->ice_ip_family_));
       OPENSSL_cleanse(password.data(), password.size());
       if (!lan_error_.empty() || !lan_connecting_ || lan_connecting_->closing)
         return fail("lan_reconnect_failed");
@@ -3966,11 +4102,13 @@ class FarlinkCoreEngine : public GuiRuntime {
       BumpVersion();
       return Json{{"ok", true}, {"reconnecting", true}, {"remote_id", lan_connecting_->key}}.dump();
     }
-    if (color && session->turn_once_) relay = session->params_.turn_mode;
+    if ((color || ip_family) && session->turn_once_) relay = session->params_.turn_mode;
+    pending_connection_mode_overrides_[id] = session->requested_connection_mode_;
     pending_reconnects_[id] = {session->remote_password_, session->remember_password_,
         false, true, {color.value_or(session->true_color_444_), relay,
                       session->watch_only_.load(), session->view_only_locked_.load(),
-                      session->media_paused_for_file_only_.load(), hdr}};
+                      session->media_paused_for_file_only_.load(), hdr,
+                      ip_family.value_or(session->ice_ip_family_)}};
     if (controlled_remote_id_ == id) RetireInputTarget();
     session->media_reconnect_queued_ = true;
     StopSessionMicrophone(*session, true);
@@ -4712,6 +4850,7 @@ class FarlinkCoreEngine : public GuiRuntime {
   struct CursorDelivery {
     uint64_t ticket = 0;
     bool accepts_images = false;
+    int display = -1;
     CursorState sent{};
     std::chrono::steady_clock::time_point heartbeat{};
     std::chrono::steady_clock::time_point retry_at{};
@@ -4735,6 +4874,13 @@ class FarlinkCoreEngine : public GuiRuntime {
             (managed_host_frontend_ && !id.starts_with("lan/"))) continue;
         auto& delivery = cursor_deliveries_[id];
         delivery.ticket = session.ticket;
+#if defined(_WIN32) || defined(__APPLE__)
+        if (delivery.display != session.display) {
+          delivery.display = session.display;
+          delivery.heartbeat = {};
+          delivery.sent = {};
+        }
+#endif
         delivery.accepts_images = cursor_image_controllers_.contains(id);
         images |= delivery.accepts_images;
       }
@@ -4763,6 +4909,16 @@ class FarlinkCoreEngine : public GuiRuntime {
       if (now < delivery.retry_at) continue;
       const bool refresh = TakeCursorPositionRefresh(id);
       CursorState state = sample;
+      // Windows and macOS have one OS pointer. Do not warp a sibling
+      // viewer to this display's normalized coordinates, or infer game
+      // capture just because the pointer is on the other screen.
+      if (delivery.display >= 0 && state.position_valid &&
+          state.display_id != delivery.display) {
+        state = {};
+        state.display_id = -1;
+        state.render_mode = CursorRenderMode::hidden;
+        state.shape = RemoteCursorShape::none;
+      }
       if (!delivery.accepts_images) state.image_hash = 0;
       if (!refresh && now < delivery.heartbeat &&
           SameCursorAppearance(delivery.sent, state)) continue;
@@ -5028,7 +5184,12 @@ class FarlinkCoreEngine : public GuiRuntime {
           }
         }
         demand.version = 2;
-        const auto [w, h] = VideoQualityPresetBound(preset, width, height);
+        const bool custom = !relay_throttled && s->custom_bitrate_enabled_.load();
+        if (custom) demand.quality = VideoQualityPresetWireQuality(VideoQualityPreset::kOriginal);
+        const auto size = custom ? s->custom_video_size_.load() : 0;
+        const auto [w, h] = VideoSubscriptionBound(
+            custom ? VideoQualityPreset::kOriginal : preset, width, height,
+            size >> 16, size & 0xffff, s->remote_platform_atomic_ == HostPlatform::Android);
         demand.width = w;
         demand.height = h;
       }
@@ -5272,6 +5433,27 @@ char* farlink_core_connect_lan(FarlinkCore* core, const char* address,
   const auto id = core->engine->ConnectLanEndpoint(
       address, port, password ? password : "", remember_password != 0,
       saved_device_id ? saved_device_id : "", view_only != 0);
+  return id.empty() ? nullptr : crossdesk::DuplicateString(id);
+}
+
+int32_t farlink_core_connect_profile(
+    FarlinkCore* core, const char* remote_id, const char* password,
+    int32_t remember_password, int32_t view_only, int32_t ip_family, int32_t true_color) {
+  if (!core || !core->engine || !remote_id || true_color < -1 || true_color > 1) return -1;
+  return core->engine->ConnectDevice(remote_id, password ? password : "",
+      remember_password != 0, view_only != 0, {}, false, ip_family,
+      true_color < 0 ? std::nullopt : std::optional<bool>{true_color != 0});
+}
+
+char* farlink_core_connect_lan_profile(
+    FarlinkCore* core, const char* address, uint32_t port, const char* password,
+    int32_t remember_password, const char* saved_device_id, int32_t view_only,
+    int32_t ip_family, int32_t true_color) {
+  if (!core || !core->engine || !address || true_color < -1 || true_color > 1) return nullptr;
+  const auto id = core->engine->ConnectLanEndpoint(
+      address, port, password ? password : "", remember_password != 0,
+      saved_device_id ? saved_device_id : "", view_only != 0, {}, false, ip_family,
+      true_color < 0 ? std::nullopt : std::optional<bool>{true_color != 0});
   return id.empty() ? nullptr : crossdesk::DuplicateString(id);
 }
 

@@ -192,9 +192,11 @@ class LocalTlsServer {
   std::thread worker_;
 };
 
-Json Inspect(int port, const fs::path& ca = {}) {
+Json Inspect(int port, const fs::path& ca = {}, bool bypass_tunnels = false) {
   std::unique_ptr<char, decltype(&MiniRtcFreeString)> response(
-      MiniRtcInspectServerCertificate("127.0.0.1", port, ca.string().c_str(), 2000),
+      bypass_tunnels
+          ? MiniRtcInspectServerCertificateWithRoute("127.0.0.1", port, ca.string().c_str(), 2000, true)
+          : MiniRtcInspectServerCertificate("127.0.0.1", port, ca.string().c_str(), 2000),
       MiniRtcFreeString);
   Expect(response != nullptr, "certificate inspector returned no JSON");
   const auto parsed = Json::parse(response.get(), nullptr, false);
@@ -225,6 +227,9 @@ void TestInspectionAndAccountTls(const fs::path& directory) {
   Expect(trusted.at("ok") == true && trusted.at("trusted") == true &&
          trusted.at("trusted_by_system") == false && trusted.at("trusted_by_custom_ca") == true &&
          trusted.at("verify_error_code") == "ok", "custom PEM did not establish inspector trust");
+  Expect(Inspect(server.port(), ca, true).at("trusted") == true,
+         "pinned TCP connection lost the certificate identity");
+  endpoint.bypass_tunnels = true;
   endpoint.ca_cert_path = ca.string();
   auto devices = crossdesk::AccountSyncClient::ListDevices(endpoint, "test-token");
   Expect(devices.error.Ok() && !devices.error.is_tls_error && server.SawBearerHeader(),
@@ -270,11 +275,11 @@ void TestHostnameMismatch(const fs::path& directory) {
          "inspection allowed trust of a certificate for another IP");
   const auto ca = directory / "mismatch.pem";
   Write(ca, inspection.at("trust_pem").get<std::string>());
-  const auto trusted_inspection = Inspect(server.port(), ca);
+  const auto trusted_inspection = Inspect(server.port(), ca, true);
   Expect(trusted_inspection.at("trusted") == false && trusted_inspection.at("can_trust") == false &&
          trusted_inspection.at("verify_error_code") == "hostname_mismatch",
          "custom CA bypassed the inspector's hostname verification");
-  crossdesk::AccountEndpoint endpoint{"127.0.0.1", server.port(), ca.string(), 2};
+  crossdesk::AccountEndpoint endpoint{"127.0.0.1", server.port(), ca.string(), 2, true};
   const auto devices = crossdesk::AccountSyncClient::ListDevices(endpoint, "test-token");
   Expect(!devices.error.Ok() && devices.error.is_tls_error && devices.error.code == "tls_cert_error" &&
          devices.error.message.find("IP address mismatch") != std::string::npos,

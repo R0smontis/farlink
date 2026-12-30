@@ -150,12 +150,16 @@ jobs:
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
           xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test
           xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test pixel_scroll_and_dispatcher_test stream_prefs_cursor_trackpad_test
+          xmake b -y -j 3 audio_receive_e2e_test
+          G_DEBUG=fatal-criticals xmake r audio_receive_e2e_test timers
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test macos_relative_mouse_injection_test game_mode_buttons_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
+          xmake r video_packet_loss_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
@@ -214,6 +218,8 @@ jobs:
           flags=(-swift-version 5 -F "$fw" -Xlinker -rpath -Xlinker "$fw")
           swiftc "${flags[@]}" macos/Runner/{HomeToolbar,HomeToolbarPanels,FarlinkTextureMailbox}.swift macos/RunnerTests/HomeToolbarCheck.swift -o "$RUNNER_TEMP/toolbar-test"
           "$RUNNER_TEMP/toolbar-test"
+          swiftc -swift-version 5 macos/Runner/TrackpadTapPolicy.swift macos/RunnerTests/TrackpadTapPolicyCheck.swift -o "$RUNNER_TEMP/trackpad-tap-test"
+          "$RUNNER_TEMP/trackpad-tap-test"
           swiftc -swift-version 5 macos/Runner/SessionDock.swift macos/RunnerTests/SessionDockCheck.swift -o "$RUNNER_TEMP/session-dock-test"
           "$RUNNER_TEMP/session-dock-test"
           swiftc "${flags[@]}" macos/Runner/{FarlinkTextureMailbox,FarlinkVideoTexture}.swift macos/RunnerTests/FarlinkVideoTextureCheck.swift -o "$RUNNER_TEMP/surface-test"
@@ -316,14 +322,17 @@ jobs:
           xmake b -y farlink_update_check_test pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
+          xmake r video_packet_loss_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r windows_keyboard_injection_test
-          xmake b -y windows_dxgi_color_probe_test
+          xmake b -y windows_dxgi_color_probe_test core_video_bridge_test
+          xmake r core_video_bridge_test
           xmake r windows_dxgi_color_probe_test
           xmake r pixel_scroll_and_dispatcher_test
           xmake r windows_mouse_packet_test
@@ -447,9 +456,11 @@ jobs:
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
+          xmake r video_packet_loss_test
           xmake r gamepad_test
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test

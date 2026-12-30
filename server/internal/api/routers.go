@@ -87,12 +87,13 @@ func (s *Server) handleListRouters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "db_error", "Failed to list routers")
 		return
 	}
-	online := 0
+	_, online, err := s.onlineWakeRouters(user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query router status")
+		return
+	}
 	for i := range routers {
 		routers[i].Online = s.hub.IsRouterOnline(routers[i].ID)
-		if routers[i].Online {
-			online++
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"routers":             routers,
@@ -162,7 +163,7 @@ func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("router_id")
-	candidates, err := s.store.WakeCandidates(user.ID, id, mac)
+	candidates, err := s.store.WakeCandidatesForDevice(user.ID, id, mac, strings.TrimSpace(req.DeviceID))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query routers")
 		return
@@ -176,10 +177,14 @@ func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
 	result, err := s.hub.WakeRouters(ctx, candidates, mac)
 	switch {
 	case err == nil:
+		candidate := candidates[result.RouterID]
+		if candidate.AssignmentID != "" {
+			result.RouterID = "" // authorization does not disclose the pairing account's router
+		}
 		writeJSON(w, http.StatusOK, struct {
 			signal.RouterWakeResult
 			RouterName string `json:"router_name"`
-		}{result, candidates[result.RouterID].Name})
+		}{result, candidate.Name})
 	case errors.Is(err, signal.ErrRouterOffline):
 		writeError(w, http.StatusServiceUnavailable, "router_offline", "No bound router is online")
 	case errors.Is(err, context.DeadlineExceeded):
@@ -187,4 +192,46 @@ func (s *Server) handleWakeRouter(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadGateway, "wake_failed", "Router failed to send the Wake-on-LAN packet")
 	}
+}
+
+// Only aggregate presence includes per-device routes. The managed router list
+// and host details are still available only to the account that paired it.
+func (s *Server) onlineWakeRouters(userID int64) ([]string, int, error) {
+	ids, err := s.store.RouterIDs(userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	online := 0
+	for _, id := range ids {
+		if s.hub.IsRouterOnline(id) {
+			online++
+		}
+	}
+	return ids, online, nil
+}
+
+func (s *Server) handleWakeApproval(w http.ResponseWriter, r *http.Request) {
+	user, _, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		RequestID string `json:"request_id"`
+		MAC       string `json:"mac"`
+		Allow     *bool  `json:"allow"`
+	}
+	if decodeJSON(r, &req) != nil || req.Allow == nil || store.RouterMAC(req.MAC) == "" || req.RequestID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Expected a wake request ID, MAC and allow flag")
+		return
+	}
+	err := s.store.SetWakeApproval(user.ID, r.PathValue("device_id"), req.MAC, req.RequestID, *req.Allow)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "No matching device and wake request")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "db_error", "Failed to save wake authorization")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

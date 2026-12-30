@@ -413,6 +413,7 @@ private final class RemoteTrackpad {
   private var origin: [Int: CGPoint] = [:]
   private var began = 0.0
   private var pendingTap: DispatchWorkItem?
+  private var tapPolicy = TrackpadTapPolicy.current()
   private var recentTwo = -1.0
   private var contacts = false
   private var secondaryPress = false
@@ -429,6 +430,7 @@ private final class RemoteTrackpad {
     target = view
     self.token = token
     self.contacts = contacts
+    tapPolicy = .current()
     originalTypes = view.allowedTouchTypes
     view.allowedTouchTypes.insert(.indirect)
     monitor = NSEvent.addLocalMonitorForEvents(matching: [
@@ -498,8 +500,8 @@ private final class RemoteTrackpad {
       pendingTap = nil
       clicked = true
       if sent { send(3); sent = false; tapCount = -1 }
-      secondaryPress = event.type == .leftMouseDown && (slots.count == 2 ||
-          (slots.isEmpty && event.timestamp - recentTwo < 0.075))
+      secondaryPress = event.type == .leftMouseDown &&
+        tapPolicy.remapPrimary(fingers: slots.count, sinceTwoFingerTap: event.timestamp - recentTwo)
       recentTwo = -1
       if secondaryPress { return secondaryEvent(event, type: .rightMouseDown) }
     case .leftMouseDragged:
@@ -574,11 +576,11 @@ private final class RemoteTrackpad {
       if sent { send(2); sent = false; tapCount = -1 }
       start = []
       if frame.isEmpty {
-        if !clicked && tapCount > 0 && (tapCount <= 2 || contacts) && event.timestamp - began <= 0.23 {
+        if !clicked, event.timestamp - began <= 0.23,
+           let phase = tapPolicy.fallbackPhase(fingers: tapCount, contacts: contacts) {
           if tapCount == 2 { recentTwo = event.timestamp }
-          // If macOS tap-to-click is off, synthesize the missing tap. A
-          // matching system click arriving on the next run-loop cancels it.
-          let phase = tapCount > 2 ? 4 : (tapCount == 2 ? 6 : 5)
+          // Only a disabled system tap needs a fallback. Physical presses
+          // still cancel it, regardless of whether contacts are forwarded.
           let points = tapCount > 2 ? tapFrame : []
           let tapToken = token
           let work = DispatchWorkItem { [weak self] in
@@ -600,8 +602,10 @@ private final class RemoteTrackpad {
         start = frame
         return
       }
-      // Withhold stationary contacts so that a right click cannot also be
-      // interpreted as a tap on the Windows 10 precision HID device.
+      // Keep both sides of the same tap inside one movement threshold.
+      // Otherwise a 1.0–1.4 mm wobble reaches Windows as a precision pad
+      // tap in addition to AppKit's native mouse click.
+      if frame.count == 2 && tapCount == 2 && event.timestamp - began <= 0.23 { return }
       guard zip(start, frame).contains(where: { a,b in
         max(abs(a[1]-b[1]), abs(a[2]-b[2])) >= 100
       }) else { return }
@@ -621,15 +625,16 @@ private final class FarlinkGlassBackdrop: NSView {
   init(radius: CGFloat, dark: Bool) {
     super.init(frame: .zero)
     appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-    #if compiler(>=6.2)
-    if #available(macOS 26.0, *) {
-      let glass = NSGlassEffectView(frame: bounds)
-      glass.cornerRadius = radius
-      glass.style = .regular
-      glass.autoresizingMask = [.width, .height]
-      addSubview(glass)
-    }
-    #endif
+    // These backdrops live in Flutter-mutated containers too. Repeatedly
+    // reparenting NSGlassEffectView grows AppKit's window observer list.
+    let material = NSVisualEffectView(frame: bounds)
+    material.material = .popover
+    material.blendingMode = .withinWindow
+    material.autoresizingMask = [.width, .height]
+    material.wantsLayer = true
+    material.layer?.cornerRadius = radius
+    material.layer?.masksToBounds = true
+    addSubview(material)
   }
 
   required init?(coder: NSCoder) { nil }
@@ -1061,6 +1066,14 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         return
       }
       result(videoTexture(tid)?.syncSurface(viewID: viewID) ?? -1)
+    case "setVideoSource":
+      if let remoteId = args["remoteId"] as? String,
+         let id = (args["textureId"] as? NSNumber)?.int64Value,
+         let fps = (args["fps"] as? NSNumber)?.intValue,
+         let android = args["android"] as? Bool {
+        videoTexture(remoteId: remoteId, textureId: id)?.setSource(android: android, fps: fps)
+      }
+      result(nil)
     case "videoPullStats":
       guard let remoteId = args["remoteId"] as? String,
             let id = (args["textureId"] as? NSNumber)?.int64Value else {
@@ -1102,9 +1115,17 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     case "getSessionWindowFrame":
       result(sessionWindow.map { framePayload(savedNormalFrame ?? preFullscreenFrame ?? $0.frame) })
 
+    case "setSessionIcon":
+      if let id = (args["viewId"] as? NSNumber)?.int64Value,
+         sessionViewController?.viewIdentifier == id,
+         let png = args["png"] as? FlutterStandardTypedData {
+        sessionDock?.update(icon: png.data)
+      }
+      result(nil)
     case "setSessionWindowTitle":
       if let title = args["title"] as? String {
         sessionWindow?.title = title
+        sessionDock?.update(title: title)
       }
       result(nil)
     case "updateFullscreenNotchBar":
@@ -2045,6 +2066,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
   ) -> Int64? {
     if let win = sessionWindow, let vc = sessionViewController {
       win.title = title
+      sessionDock?.update(title: title)
       focusWindow(win)
       return vc.viewIdentifier
     }
@@ -2072,6 +2094,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
           if win.attachedSheet == nil { win.performClose(nil) }
         }
       )
+      sessionDock?.update(title: title)
     }
     focusWindow(win)
     return vc.viewIdentifier

@@ -17,11 +17,13 @@ class DeviceWakeButton extends StatefulWidget {
   const DeviceWakeButton({
     super.key,
     required this.seconds,
+    required this.delivery,
     required this.onWake,
     required this.windows,
   });
 
   final int seconds;
+  final WakeDelivery delivery;
   final VoidCallback onWake;
   final bool windows;
 
@@ -142,9 +144,13 @@ class _DeviceWakeButtonState extends State<DeviceWakeButton> {
                     borderRadius: BorderRadius.circular(12),
                     color: const Color(0x66000000),
                   ),
-                  child: const Text(
-                    '正在开机',
-                    style: TextStyle(
+                  child: Text(
+                    switch (widget.delivery) {
+                      WakeDelivery.lan => '已在本地广播',
+                      WakeDelivery.router => '路由端已发送',
+                      _ => '正在开机',
+                    },
+                    style: const TextStyle(
                       color: Color(0xffffffff),
                       fontSize: 12,
                       height: 16 / 12,
@@ -255,9 +261,12 @@ class WakeTroubleshooting extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    progress.sendFailed
-                        ? '开机指令发送失败，请检查网络和设备绑定'
-                        : '无法开机，请排查以下原因',
+                    switch (progress.delivery) {
+                      WakeDelivery.failed => '开机指令发送失败，请检查网络和设备绑定',
+                      WakeDelivery.lan => '已在当前局域网广播，设备仍未上线',
+                      WakeDelivery.router => '路由端已发送唤醒包，设备仍未上线',
+                      WakeDelivery.pending => '无法开机，请排查以下原因',
+                    },
                     style: TextStyle(
                       fontSize: 14,
                       color: tokens.textPrimary,
@@ -265,11 +274,13 @@ class WakeTroubleshooting extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  Text(
-                    progress.sendFailed
-                        ? '1. 路由端未联网，或尚未绑定这台设备。\n2. 唤醒地址缺失或网卡地址已变更。'
-                        : '1. 网卡未正确设置相关唤醒选项。\n2. 主板 BIOS 未开启 Wake On LAN。',
-                  ),
+                  Text(switch (progress.delivery) {
+                    WakeDelivery.lan =>
+                      '本地广播只能到达当前局域网。跨网络开机时，请检查目标路由是否在线，并在 LuCI 核对这张网卡的远程开机账号。',
+                    WakeDelivery.failed =>
+                      '1. 检查路由连接和当前账号的远程开机授权。\n2. 核对目标电脑的有线网卡 MAC 地址。',
+                    _ => '1. 网卡未正确设置相关唤醒选项。\n2. 主板 BIOS 未开启 Wake On LAN。',
+                  }),
                   Wrap(
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
@@ -335,7 +346,8 @@ class WakeTroubleshooting extends StatelessWidget {
           '1. 保留电脑供电并连接有线网络。关机后请确认网口仍有供电。\n\n'
           '2. 在 BIOS 中开启 Wake On LAN 或 PCI-E 设备唤醒。Windows 设备管理器中，'
           '为有线网卡开启魔术包唤醒，并允许此设备唤醒计算机。\n\n'
-          '3. 跨网络开机时，请确认 Farlink 路由端在线，且已绑定目标电脑的有线网卡 MAC 地址。\n\n'
+          '3. 跨网络开机时，请在 LuCI 的「服务 → Farlink」中核对目标路由状态和有线 MAC。'
+          '如果使用其他账号，还需确认该网卡的远程开机账号显示「已生效」。\n\n'
           '4. 如果电脑已经开机，请确认 Farlink 随系统启动且网络连接正常。',
         ),
       ),

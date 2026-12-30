@@ -8,7 +8,23 @@ final class SessionDock {
   private let lifetime = Pipe()
   private let requests = Pipe()
 
+  private let writer = DispatchQueue(label: "cn.farlink.control.dock")
   var isRunning: Bool { process.isRunning }
+
+  // The child has no access to the Flutter asset bundle. Send only the
+  // already composited task icon and the same public title as the window.
+  func update(title: String? = nil, icon: Data? = nil) {
+    guard isRunning else { return }
+    let output = lifetime.fileHandleForWriting
+    writer.async {
+      var fields = [String: String]()
+      if let title { fields["title"] = String(title.prefix(256)) }
+      if let icon, icon.count <= 256 * 1024 { fields["image"] = icon.base64EncodedString() }
+      guard var bytes = try? JSONSerialization.data(withJSONObject: fields) else { return }
+      bytes.append(0x0a)
+      try? output.write(contentsOf: bytes)
+    }
+  }
 
   /// Restore the workspace behind the shared session without giving the
   /// main view a temporary key event or dropping captured input.
@@ -34,6 +50,7 @@ final class SessionDock {
     process.executableURL = executable
     process.arguments = ["--session-dock"]
     process.standardInput = lifetime
+    _ = fcntl(lifetime.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
     process.standardOutput = requests
     process.standardError = FileHandle.nullDevice
     requests.fileHandleForReading.readabilityHandler = { [weak self] pipe in
@@ -62,6 +79,7 @@ final class SessionDock {
 
   deinit {
     requests.fileHandleForReading.readabilityHandler = nil
-    try? lifetime.fileHandleForWriting.close()
+    let output = lifetime.fileHandleForWriting
+    writer.async { try? output.close() }
   }
 }

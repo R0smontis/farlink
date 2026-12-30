@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 #include "remote_action.h"
+#include "preview_subscription.h"
 #include "stream_names.h"
 
 namespace crossdesk::android_host {
@@ -37,11 +38,15 @@ class Gate {
     int value;
     std::string text{};
   };
+  struct VideoRequest : VideoSettings {
+    int version = 0, width = 0, height = 0, bitrate = 0;
+    bool paused = false;
+  };
   struct State {
     Peer peer;
     bool ready = false, watch = false, closed = false;
     std::vector<Input> events;
-    std::optional<VideoSettings> video;
+    std::optional<VideoRequest> video;
   };
 
   bool Connect(bool lan, uint64_t token, const std::string& label) {
@@ -129,11 +134,34 @@ class Gate {
                  *type == static_cast<int>(audio_capture) && msg.contains("audio_capture") &&
                  msg["audio_capture"].is_boolean()) {
         audio_ = msg["audio_capture"].get<bool>();
-      } else if (streaming_ && data.size() <= 1024 && type->is_number_integer() &&
+      } else if (streaming_ && data.size() <= 2048 && *type == "deskhub_preview") {
+        // Only an already approved, streaming peer may change its demand.
+        const auto next = PreviewSubscription::Parse(msg);
+        if (!next || (last_subscription_ && !next->IsNewerThan(*last_subscription_) &&
+            (next->request_id != last_subscription_->request_id ||
+             !next->SameSettings(*last_subscription_)))) return;
+        if (msg.value("watch_only", json{}) == true) {
+          state_.watch = true;
+          input_ = false;
+          state_.events.clear();
+        }
+        last_subscription_ = next;
+        audio_ = next->audio;
+        VideoRequest request{};
+        request.quality = next->quality;
+        request.request_id = next->request_id;
+        request.frame_rate = next->EffectiveFrameRate();
+        request.version = next->version;
+        request.width = next->width;
+        request.height = next->height;
+        request.bitrate = next->max_bitrate_bps.value_or(0);
+        request.paused = next->fps == 0;
+        state_.video = request;
+      } else if (streaming_ && !last_subscription_ && data.size() <= 1024 && type->is_number_integer() &&
                  *type == static_cast<int>(video_settings)) {
         RemoteAction request{};
         if (request.from_json(std::string(data)) && request.type == video_settings) {
-          state_.video = request.vs;
+          state_.video = VideoRequest{request.vs};
         }
       } else if (*type == static_cast<int>(host_infomation)) {
         const auto info = msg.find("host_info");
@@ -208,6 +236,7 @@ class Gate {
   }
   std::mutex mutex_;
   State state_;
+  std::optional<PreviewSubscription> last_subscription_;
   bool input_ = false, audio_ = true;
   bool control_permitted_ = false;
   bool streaming_ = false;

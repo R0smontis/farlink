@@ -45,6 +45,9 @@ final class NativeSession implements AutoCloseable {
         default void hostDisconnected() { ended(L10n.tr("远端已关闭连接")); }
         void data(JSONObject message);
         void videoSize(int width, int height, boolean hdr);
+        default void videoSize(int width, int height, boolean hdr, int display) {
+            videoSize(width, height, hdr);
+        }
         default void wallpaperPreview(byte[] jpeg) { }
         void clipboard(String text);
         void statistics(RemoteNetworkStatistics.Snapshot value);
@@ -83,6 +86,8 @@ final class NativeSession implements AutoCloseable {
     private volatile boolean signalReady;
     private boolean joining, started;
     private String connectionMode = "auto";
+    private int ipFamily;
+    void setIpFamily(int value) { ipFamily = value; }
     void setConnectionMode(String mode) { connectionMode = mode; }
     private volatile boolean connected, supportsTextInput;
     private volatile boolean watchOnly;
@@ -401,7 +406,7 @@ final class NativeSession implements AutoCloseable {
         if (handle == 0 || joining) return;
         joining = true;
         refreshLocalInterfaces(context);
-        if (!nConnect(handle, deviceId, remote, password, connectionMode, accountTrustOnly)) fail(L10n.tr("无法发起远程连接"));
+        if (!nConnect(handle, deviceId, remote, password, connectionMode, accountTrustOnly, ipFamily)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -538,8 +543,9 @@ final class NativeSession implements AutoCloseable {
                 else if (type == 5) {
                     int width = event.getInt("width"), height = event.getInt("height");
                     boolean hdr = event.optBoolean("hdr");
+                    int display = event.optInt("frame_display", -1);
                     ui(() -> {
-                        if (renderGeneration == surfaceGeneration) listener.videoSize(width, height, hdr);
+                        if (renderGeneration == surfaceGeneration) listener.videoSize(width, height, hdr, display);
                     });
                 } else if (type == 7) {
                     RemoteNetworkStatistics.Report report = new RemoteNetworkStatistics.Report(event);
@@ -807,7 +813,7 @@ final class NativeSession implements AutoCloseable {
     private static native byte[] nSignAccountBind(String seed, byte[] username, byte[] deviceId, long timestamp);
     static native String directEndpoint(String input);
     private static native int nResumeSignal(long handle);
-    private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode, boolean accountTrustOnly);
+    private static native boolean nConnect(long handle, String identity, String remote, String password, String connectionMode, boolean accountTrustOnly, int ipFamily);
     private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel);
     private static native void nGamepad(long handle, long ticket, int slot, boolean attached,

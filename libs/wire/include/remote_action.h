@@ -290,6 +290,7 @@ struct HostInfo {
   // Optional capability; absent in legacy desktop and web host information.
   bool supports_privacy_screen;
   bool supports_session_virtual_display;
+  bool supports_native_virtual_mode;
   uint8_t session_virtual_display_limit;
   bool supports_display_mode_restore;
   bool supports_video_settings;

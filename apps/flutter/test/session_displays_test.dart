@@ -11,6 +11,21 @@ void main() {
 
   const binding = {'display_binding': 2, 'display_revision': 1};
 
+  test('mobile panel pixels are landscape, even, bounded and negotiated', () {
+    final displays = SessionDisplays.parse({
+      ...binding,
+      'display_sources': rows,
+      'can_create_virtual_display': true,
+      'supports_native_virtual_mode': true,
+    });
+    expect(displays.panelMode(1440, 3200, 120, 'windows')?.values, [3200, 1440, 120]);
+    expect(displays.panelMode(3200, 2136, 144, 'windows')?.values, [3200, 2136, 144]);
+    expect(displays.panelMode(2556, 1179, 90, 'macos')?.values, [2556, 1178, 120]);
+    expect(displays.panelMode(0, 0, 0, 'windows'), isNull);
+    expect(displays.panelMode(8192, 4096, 120, 'windows'), isNull);
+    expect(SessionDisplays.unavailable.panelMode(1440, 3200, 120, 'windows'), isNull);
+  });
+
   test('Mac host capabilities survive partial updates and keep native slot numbers', () {
     final json = {
       ...binding, 'platform': 'macos', 'can_create_virtual_display': true,

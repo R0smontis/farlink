@@ -22,6 +22,15 @@ struct Mode {
   }
 };
 
+// Bounded landscape timings for session-local extended outputs. A phone
+// requests physical pixels, not the desktop's current resolution or DPI.
+inline constexpr bool ValidSessionTiming(Mode mode) {
+  return mode.width >= 800 && mode.width <= 5120 && mode.height >= 600 &&
+         mode.height <= 2880 && mode.width >= mode.height &&
+         mode.width <= 3 * mode.height && !(mode.width & 1) && !(mode.height & 1) &&
+         mode.refresh_hz >= 30 && mode.refresh_hz <= 144;
+}
+
 inline bool SupportsMode(const std::vector<Mode>& supported, Mode requested) {
   return std::find(supported.begin(), supported.end(), requested) != supported.end();
 }

@@ -96,11 +96,14 @@ final class FarlinkSurfaceStats {
 private let traceTexturePulls = ProcessInfo.processInfo.environment["FARLINK_TRACE_PULLS"] == "1"
 
 /// No timer or prefill. The consumer's next draw is the presentation clock.
-/// Save a second frame only across a short burst, never a standing FIFO.
+/// Keep at most two pictures across a burst, or three for a high-rate
+/// Android stream. Always accept a lone picture on the next draw.
 /// Call under the owner's texture lock.
 struct FarlinkFramePacer<Frame> {
   private(set) var latest: Frame?
   private var earlier: Frame?
+  private var burstHead: Frame?
+  private var burstAt: TimeInterval = 0
   private var layout: FarlinkFrameLayout?
   private var enqueuedAt: TimeInterval = 0
   private var earlierAt: TimeInterval = 0
@@ -116,6 +119,32 @@ struct FarlinkFramePacer<Frame> {
   private var tracePublishGap: TimeInterval = 0
   private var retried = false
 
+  // Only high-rate Android streams opt in. A mobile Surface encoder can
+  // deliver the tail of a delayed burst and the next picture in one draw.
+  private var androidFps: Int?
+  private var androidPeriod: TimeInterval? { androidFps.map { 1 / Double($0) } }
+
+  mutating func setSource(android: Bool, fps: Int) {
+    let next = android && (90...120).contains(fps) ? fps : nil
+    guard next != androidFps else { return }
+    androidFps = next
+    // Preserve the visible frame, but the first draw at a new rate must
+    // not pair it with a picture from the previous cadence.
+    lastPull = nil
+    fastArrivals = 0
+    regular = 0
+    lastGap = 0
+    retried = false
+    earlier = nil
+    burstHead = nil
+  }
+
+  mutating func reset() {
+    let fps = androidFps
+    self = Self()
+    androidFps = fps
+  }
+
   var hasPending: Bool { unread != 0 || redraw }
   var hasFreshPicture: Bool { unread != 0 && !redraw }
 
@@ -128,16 +157,18 @@ struct FarlinkFramePacer<Frame> {
   // pull. Allow one additional wake after an uneven stream narrowly misses
   // the deadline. This must stop even if two consumes have the same timestamp.
   mutating func shouldAnticipate(at now: TimeInterval, fresh: Bool) -> Bool {
-    guard fastArrivals >= 4, now >= enqueuedAt else { return false }
-    if fresh { return now - enqueuedAt < 0.016 }
-    guard !retried, regular < 3, now - enqueuedAt < 0.012 else { return false }
+    let at90 = androidFps == 90
+    guard fastArrivals >= (at90 ? 3 : 4), now >= enqueuedAt else { return false }
+    let age = now - enqueuedAt
+    if fresh { return age < (at90 ? 0.020 : 0.016) }
+    guard !retried, regular < 3, age < (at90 ? 1.75 / 90 : 0.012) else { return false }
     retried = true
     return true
   }
 
   mutating func push(_ frame: Frame, layout next: FarlinkFrameLayout?, at now: TimeInterval) {
     if layout != next {
-      self = Self()
+      reset()
       layout = next
     }
     if stats.start == nil { stats.start = now }
@@ -147,15 +178,29 @@ struct FarlinkFramePacer<Frame> {
     let gap = now - enqueuedAt
     retried = false
     if traceTexturePulls, latest != nil { tracePublishGap = max(tracePublishGap, gap) }
-    if latest != nil && gap > 0 && gap < 0.013 {
+    // A 90 fps capture on a 120 Hz panel regularly spans two refreshes.
+    // Do not cancel anticipation on every 16.7 ms gap in that cadence.
+    let at90 = androidFps == 90
+    if latest != nil && gap > 0 && gap < (at90 ? 1.45 / 90 : 0.013) {
       fastArrivals = min(9, fastArrivals + 1)
     } else {
-      fastArrivals = gap < 0.022 && gap > 0 ? max(0, fastArrivals - 3) : 0
+      let brief = gap > 0 && gap < (at90 ? 3.0 / 90 : 0.022)
+      fastArrivals = brief ? max(0, fastArrivals - (at90 ? 1 : 3)) : 0
     }
     regular = abs(lastGap - gap) < 0.0008 ? min(regular + 1, 6) : 0
     lastGap = gap
     let uneven = regular < (fastArrivals >= 4 ? 6 : 3)
-    earlier = unread == 1 && uneven && gap >= 0 && gap < pairWindow ? latest : nil
+    if let period = androidPeriod {
+      // Wi-Fi and a mobile Surface encoder can bunch three real pictures
+      // around one draw deadline. Keep a third only across a short burst,
+      // never on a regular stream or a near-simultaneous decoder flush.
+      let pair = unread >= 1 && regular < 6 && gap >= 0 && gap < period * 1.8
+      burstHead = pair && unread >= 2 && now - earlierAt >= period * 0.36 ? earlier : nil
+      burstAt = earlierAt
+      earlier = pair ? latest : nil
+    } else {
+      earlier = unread == 1 && uneven && gap >= 0 && gap < pairWindow ? latest : nil
+    }
     earlierAt = enqueuedAt
     enqueuedAt = now
     latest = frame
@@ -170,15 +215,24 @@ struct FarlinkFramePacer<Frame> {
     }
     guard unread > 0 else { return nil }
     let gap = lastPull.map { now - $0 } ?? 0
+    // A delayed draw can recover up to two extra refreshes. On Android
+    // cap recovery at 22 ms at 120 Hz and 24 ms at 90 Hz. Even then never
+    // show history older than 20 ms. Always allow the newest picture.
+    let maxAge = androidPeriod == nil ? max(0.012, pairWindow) : 0.020
+    let maxGap = androidPeriod.map { min(0.024, $0 * 2.64) } ?? 0.018
+    let canDrain = lastPull != nil && gap < maxGap && now >= enqueuedAt
     defer {
       lastPull = now
-      earlier = nil
+      burstHead = nil
+      if unread < 2 { earlier = nil }
     }
-    // Drop straight to the live edge on a missed draw, an idle window or
-    // a third arrival. The age limit applies to the older frame only.
-    if let earlier, let lastPull, now - lastPull < 0.018,
-       now >= enqueuedAt, now - earlierAt <= max(0.012, pairWindow) {
-      record(at: now, gap: gap, wait: now - earlierAt, skipped: 0)
+    if canDrain, let burstHead, now - burstAt <= maxAge {
+      record(at: now, gap: gap, wait: now - burstAt, skipped: unread - 3)
+      unread = 2
+      return burstHead
+    }
+    if canDrain, let earlier, now - earlierAt <= maxAge {
+      record(at: now, gap: gap, wait: now - earlierAt, skipped: max(0, unread - 2))
       unread = 1
       return earlier
     }
@@ -217,7 +271,7 @@ struct FarlinkFramePacer<Frame> {
 
   mutating func discardPending() {
     let keep = latest
-    self = Self()
+    reset()
     latest = keep
   }
 }
@@ -284,6 +338,12 @@ final class FarlinkTextureMailbox<Frame> {
     if wake { wakeQueued = true }
     // Even on an irregular stream, an empty pull can only retry once.
     return (fresh ?? frames.latest, wake)
+  }
+
+  func setSource(android: Bool, fps: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    frames.setSource(android: android, fps: fps)
   }
 
   func clearPending() {

@@ -75,6 +75,7 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     private boolean framePending;
     private long nextFrameUs;
     private int quality = 2, requestedFps = 60, frameRate = 30;
+    private int requestedWidth, requestedHeight;
     private boolean profileChanged;
     private final java.util.List<MediaCodecInfo.VideoCapabilities> encoders = new java.util.ArrayList<>();
 
@@ -279,6 +280,11 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
     }
 
     private void configureEncoder(int w, int h, int dpi, int turn) {
+        // Keep physical display geometry for input and rotation. Only resize
+        // the mirror feeding the encoder, before applying hardware limits.
+        HostCapturePlan bound = HostCapturePlan.bound(w, h, requestedWidth, requestedHeight);
+        w = bound.width;
+        h = bound.height;
         int target = Math.min(maximumFps, requestedFps);
         int tier = pressure.limited() ? Math.min(quality, 1) : quality;
         if (pressure.limited()) target = Math.min(target, 60);
@@ -359,9 +365,12 @@ final class HostProjectionCapture implements DisplayManager.DisplayListener, Hos
         return false;
     }
 
-    void settings(int nextQuality, int fps, long requestId) {
+    void settings(int nextQuality, int fps, long requestId, int width, int height) {
         if (stopping.getAsBoolean() || (encoder == null && reader == null)) return;
-        if (nextQuality != quality || requestedFps != fps) {
+        if (nextQuality != quality || requestedFps != fps ||
+                requestedWidth != width || requestedHeight != height) {
+            requestedWidth = width;
+            requestedHeight = height;
             quality = nextQuality;
             requestedFps = fps;
             profileChanged = true;

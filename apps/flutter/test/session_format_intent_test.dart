@@ -2,9 +2,12 @@ import 'dart:async';
 
 import 'package:farlink_app/core/farlink_controller.dart';
 import 'package:farlink_app/core/farlink_models.dart';
+import 'package:farlink_app/core/route_preferences.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/theme/farlink_theme.dart';
 import 'package:farlink_app/ui/session/control_center_menu.dart';
+import 'package:fluent_ui/fluent_ui.dart' as fluent;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,11 +18,11 @@ const _id = 'format-test-peer';
 class _FormatController extends FarlinkController {
   _FormatController({SessionMediaState media = const SessionMediaState(binding: 17,
       hdrUnavailable: 'hdr_output_unavailable', turnUnavailable: 'signaling_unavailable')})
-      : super(autoStartCore: false) {
+      : super(autoStartCore: false, persistLocalUiPrefs: false) {
     publish(media);
   }
 
-  void publish(SessionMediaState media) {
+  void publish(SessionMediaState media, {String route = 'direct', bool resolution = true}) {
     state = FarlinkAppState(
       activeSessionId: _id,
       snapshot: CoreSnapshot(
@@ -30,6 +33,10 @@ class _FormatController extends FarlinkController {
             remoteId: _id,
             displayName: 'Test host',
             status: 'connected',
+            traversal: route,
+            supportsResolutionCap: resolution,
+            bitrateCapBps: 60000000,
+            targetFps: 120,
             media: media,
           ),
         ],
@@ -37,6 +44,13 @@ class _FormatController extends FarlinkController {
     );
   }
 
+  void refreshRoute() => syncRouteQuality(state.activeSession);
+  @override
+  int sendSessionQualityRequest({required String remoteId, required int qualityPreset,
+      required int targetFps, required int bitrateCapBps}) => 0;
+
+
+  bool rejectSwitch = false;
   final requests = <Map<String, dynamic>>[];
   final permission = Completer<bool>();
   FarlinkAppState get current => state;
@@ -47,6 +61,7 @@ class _FormatController extends FarlinkController {
   @override
   Map<String, dynamic> sendSessionMediaRequest(String id, Map<String, dynamic> request) {
     requests.add(request);
+    if (rejectSwitch) return {'ok': false, 'error': 'signaling_unavailable'};
     return {'ok': true, 'reconnecting': request['op'] != 'set_microphone', 'remote_id': id};
   }
 }
@@ -82,7 +97,7 @@ void main() {
     }
   });
 
-  test('grant after window blur cannot start microphone uplink', () async {
+  test('grant after explicit suspension cannot start microphone uplink', () async {
     final ctrl = _FormatController();
     addTearDown(ctrl.dispose);
     final enable = ctrl.toggleSessionMicrophone(_id, 17);
@@ -145,13 +160,145 @@ void main() {
     });
     expect(pq.videoFormatLabel, startsWith('HDR 4:4:4'));
   });
-  testWidgets('desktop requests true color and toggles HDR', (
-    tester,
-  ) async {
+  test('a DXGI texture does not turn a 4:2:0 frame into true color', () {
+    final fallback = SessionMediaState.fromCore({
+      'binding': 17, 'true_color_requested': true, 'chroma': '420',
+      'true_color_result': 'host_sent_420', 'texture': 'dxgi_bgra8', 'decoded_bits': 8,
+    });
+    expect(fallback.videoFormatLabel, '常规色彩 4:2:0 · 解码 8 位 · BGRA 8 位 · DXGI');
+    expect(fallback.trueColorDetail, contains('回落'));
+    expect(fallback.canSelectTrueColor, isTrue);
+    expect(fallback.canSelectStandardColor, isTrue);
+    const waiting = SessionMediaState(binding: 17, trueColorRequested: true);
+    expect(waiting.canSelectTrueColor, isFalse);
+    expect(waiting.trueColorDetail, contains('等待'));
+    const blocked = SessionMediaState(
+      binding: 17, trueColorRequested: true, trueColorUnavailable: 'host_true_color_unavailable',
+    );
+    expect(blocked.canSelectTrueColor, isFalse);
+    expect(blocked.trueColorDetail, contains('被控端'));
+    expect(blocked.canSelectStandardColor, isTrue);
+    const busy = SessionMediaState(
+      binding: 17, trueColorRequested: true, colorSwitchUnavailable: 'authentication_throttled',
+    );
+    expect(busy.canSelectStandardColor, isFalse);
+    expect(busy.canSelectTrueColor, isFalse);
+    expect(const SessionMediaState().canSelectTrueColor, isFalse);
+  });
+
+  test('a stale color menu cannot change the replacement session', () {
+    final ctrl = _FormatController();
+    addTearDown(ctrl.dispose);
+    final old = ctrl.current.activeSession!;
+    ctrl.publish(const SessionMediaState(binding: 18, chroma: '420'));
+    ctrl.setSessionTrueColor(old, true);
+    expect(ctrl.requests, isEmpty);
+    expect(ctrl.current.latestToast?.title, contains('会话已更换'));
+  });
+
+  const device = DeviceEntry(id: _id, displayName: 'Test host');
+  const other = DeviceEntry(id: 'other', displayName: 'Other host');
+  test('saved custom size follows late host capabilities exactly once', () {
+    const media = SessionMediaState(binding: 28);
+    final ctrl = _FormatController();
+    addTearDown(ctrl.dispose);
+    ctrl.saveRouteProfiles(device, const {
+      'direct': RouteQuality(1, 75, customBps: 22000000, size: (2560, 1440)),
+    });
+    ctrl.publish(media, resolution: false);
+    ctrl.refreshRoute();
+    expect(ctrl.requests.single.containsKey('width'), isFalse);
+    ctrl.publish(media);
+    ctrl.refreshRoute();
+    ctrl.refreshRoute();
+    expect(ctrl.requests, hasLength(2));
+    expect(ctrl.requests.last, {
+      'op': 'set_bitrate', 'bps': 22000000, 'custom': true,
+      'width': 2560, 'height': 1440, 'media_binding': 28,
+    });
+  });
+
+  test('address family and resolution requests are bound to the live session', () {
+    final ctrl = _FormatController();
+    addTearDown(ctrl.dispose);
+    ctrl.refreshRoute();
+    final session = ctrl.current.activeSession!;
+    ctrl.setSessionIpFamily(session, 3);
+    ctrl.setSessionIpFamily(session, 0);
+    ctrl.setSessionResolution((2001, 900), mbps: 21);
+    expect(ctrl.requests, isEmpty);
+    ctrl.setSessionResolution((1920, 1080), mbps: 21);
+    ctrl.setSessionIpFamily(session, 6);
+    ctrl.publish(const SessionMediaState(binding: 18));
+    ctrl.setSessionIpFamily(session, 4);
+    expect(ctrl.requests, [
+      {'op':'set_bitrate','custom':true,'bps':21000000,'width':1920,'height':1080,'media_binding':17},
+      {'op':'set_ip_family','ip_family':6,'media_binding':17},
+    ]);
+    expect(ctrl.deviceIpFamily(device), 0);
+  });
+
+  test('negotiated LAN restores the saved color once and ignores a stale peer', () async {
+    final ctrl = _FormatController();
+    addTearDown(ctrl.dispose);
+    ctrl.saveRouteProfiles(device, const {'lan': RouteQuality(0,120,trueColor:false)});
+    ctrl.publish(const SessionMediaState(binding: 17,trueColorRequested:true), route:'lan');
+    ctrl.refreshRoute();
+    ctrl.publish(const SessionMediaState(binding: 18,trueColorRequested:true), route:'lan');
+    ctrl.refreshRoute();
+    await Future<void>.delayed(Duration.zero);
+    ctrl.publish(const SessionMediaState(binding: 19,trueColorRequested:true), route:'lan');
+    ctrl.refreshRoute();
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.requests, [{'op':'set_true_color','enabled':false,'media_binding':18}]);
+  });
+
+
+  test('only an accepted 4:2:0 request clears the current route HDR preference', () async {
+    final ctrl = _FormatController(media: const SessionMediaState(
+      binding: 17, chroma: '444', trueColorRequested: true, hdrRequested: true,
+    ));
+    addTearDown(ctrl.dispose);
+    const profiles = {
+      'direct': RouteQuality(0, 120, hdr: true),
+      'lan': RouteQuality(1, 60, hdr: true),
+    };
+    ctrl.saveRouteProfiles(device, profiles);
+    ctrl.saveRouteProfiles(other, profiles);
+    ctrl.refreshRoute();
+    final session = ctrl.current.activeSession!;
+    ctrl.rejectSwitch = true;
+    ctrl.setSessionTrueColor(session, false);
+    expect(ctrl.deviceQuality(device, 'direct').hdr, isTrue);
+    ctrl.rejectSwitch = false;
+    ctrl.setSessionTrueColor(session, false);
+    final saved = ctrl.deviceQuality(device, 'direct');
+    expect((saved.preset, saved.fps, saved.hdr), (0, 120, false));
+    expect(ctrl.deviceQuality(device, 'lan').hdr, isTrue);
+    expect(ctrl.deviceQuality(other, 'direct').hdr, isTrue);
+    ctrl.publish(const SessionMediaState(binding: 18, chroma: '420'));
+    ctrl.refreshRoute();
+    await Future<void>.delayed(Duration.zero);
+    expect(ctrl.requests.map((r) => r['op']), ['set_true_color', 'set_true_color']);
+    expect(ctrl.current.activeSessionId, _id);
+  });
+
+  test('choosing 4:2:0 without saved HDR leaves the route profile unset', () {
+    final ctrl = _FormatController(media: const SessionMediaState(
+      binding: 17, chroma: '444', trueColorRequested: true,
+    ));
+    addTearDown(ctrl.dispose);
+    ctrl.refreshRoute();
+    ctrl.setSessionTrueColor(ctrl.current.activeSession!, false);
+    final saved = ctrl.deviceQuality(device, 'direct');
+    expect(saved.hdr, isNull);
+    expect(saved.fps, device.preferredFps);
+  });
+
+  Future<void> mount(WidgetTester tester, _FormatController ctrl) async {
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    final ctrl = _FormatController();
     await tester.pumpWidget(
       ProviderScope(
         overrides: [farlinkControllerProvider.overrideWith((_) => ctrl)],
@@ -172,21 +319,99 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+  }
+
+  testWidgets('bitrate drag previews locally and commits once on release',
+      variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.linux}),
+      (tester) async {
+    final ctrl = _FormatController();
+    await mount(tester, ctrl);
     await tester.tap(find.text('画质'));
     await tester.pumpAndSettle();
-    expect(find.text('4:4:4'), findsNothing);
-    expect(find.text('真彩'), findsNothing);
-    expect(find.text('常规色彩'), findsNothing);
+    await tester.tap(find.text('自定义码率'));
+    await tester.pumpAndSettle();
+    final slider = find.byWidgetPredicate((w) => w is fluent.Slider || w is ShadSlider);
+    final rect = tester.getRect(slider);
+    final gesture = await tester.startGesture(rect.centerLeft + Offset(rect.width * .3, 0));
+    await tester.pump(const Duration(milliseconds: 150));
+    for (final factor in [.5, .6, .7, .8]) {
+      await gesture.moveTo(rect.centerLeft + Offset(rect.width * factor, 0));
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    expect(ctrl.requests, isEmpty);
+    final label = tester.widget<Text>(find.textContaining(RegExp(r'^\d+ Mbps$')));
+    final mbps = int.parse(label.data!.split(' ').first);
+    expect(mbps, greaterThan(250));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(ctrl.requests.single['op'], 'set_bitrate');
+    expect(ctrl.requests.single['bps'], mbps * 1000000);
+  });
 
+  testWidgets('desktop switches chroma in the current session and preserves HDR controls',
+      variant: const TargetPlatformVariant({TargetPlatform.windows, TargetPlatform.linux}),
+      (tester) async {
+    final ctrl = _FormatController();
+    await mount(tester, ctrl);
+    await tester.tap(find.text('画质'));
+    await tester.pumpAndSettle();
+    expect(find.text('4:4:4'), findsOneWidget);
+    expect(find.text('4:2:0'), findsOneWidget);
+    expect(find.text('常规色彩'), findsOneWidget);
+    await tester.ensureVisible(find.text('真彩'));
+    await tester.tap(find.text('真彩'));
+    await tester.pumpAndSettle();
+    expect(ctrl.requests, [
+      {'op': 'set_true_color', 'enabled': true, 'media_binding': 17},
+    ]);
+    expect(ctrl.current.activeSession?.media.chroma, 'unknown');
+    expect(ctrl.current.activeSession?.media.trueColorRequested, isFalse);
+    ctrl.publish(const SessionMediaState(
+      binding: 18, trueColorRequested: true, chroma: '444', hdrRequested: true, hdrActive: true,
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('切换将关闭 HDR'), findsOneWidget);
+    await tester.ensureVisible(find.text('常规色彩'));
+    await tester.tap(find.text('常规色彩'));
+    await tester.pumpAndSettle();
+    expect(ctrl.requests.last, {'op': 'set_true_color', 'enabled': false, 'media_binding': 18});
+    ctrl.publish(const SessionMediaState(binding: 19, chroma: '420'));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('HDR'));
     await tester.tap(find.text('HDR'));
     await tester.pumpAndSettle();
-    expect(ctrl.requests, [
-      {'op': 'set_hdr', 'enabled': true, 'media_binding': 17},
-    ]);
-    expect(ctrl.current.activeSession?.media.chroma, 'unknown');
-
-    expect(ctrl.current.activeSession?.media.trueColorRequested, isFalse);
+    expect(ctrl.requests.last, {'op': 'set_hdr', 'enabled': true, 'media_binding': 19});
+    expect(ctrl.requests, hasLength(3));
     expect(ctrl.current.sessionOverrides, isEmpty);
+  });
+
+  testWidgets('AppKit receives the actual format and can retry a downgraded offer',
+      variant: const TargetPlatformVariant({TargetPlatform.macOS}), (tester) async {
+    const channel = MethodChannel('cn.farlink.app/control-menu');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final ctrl = _FormatController(media: const SessionMediaState(
+      binding: 21, chroma: '420', trueColorRequested: true, trueColorResult: 'host_sent_420',
+    ));
+    final rows = <String, Map<dynamic, dynamic>>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'available') return true;
+      if (call.method != 'show') return null;
+      final args = call.arguments as Map;
+      final quality = (args['items'] as List).whereType<Map>().singleWhere((r) => r['label'] == '画质');
+      for (final row in (quality['children'] as List).whereType<Map>()) {
+        if (row['label'] is String) rows[row['label'] as String] = row;
+      }
+      return {'token': args['token'], 'selected': rows['真彩']?['id']};
+    });
+    await mount(tester, ctrl);
+    expect(rows['真彩']?['checked'], isFalse);
+    expect(rows['真彩']?['tag'], '4:4:4');
+    expect(rows['真彩']?['enabled'], isTrue);
+    expect(rows['常规色彩']?['checked'], isTrue);
+    expect(rows['常规色彩']?['tag'], '4:2:0');
+    expect(ctrl.requests, [
+      {'op': 'set_true_color', 'enabled': true, 'media_binding': 21},
+    ]);
   });
 }

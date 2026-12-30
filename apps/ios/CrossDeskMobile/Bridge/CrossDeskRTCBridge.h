@@ -76,6 +76,8 @@ typedef struct {
 @protocol CrossDeskRTCBridgeDelegate <NSObject>
 @optional
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveVideoSubscription:(uint32_t)requestID accepted:(BOOL)accepted;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didChangeSignalState:(CrossDeskSignalState)state;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didChangeIdentityStorageError:(BOOL)hasError;
@@ -145,6 +147,8 @@ typedef struct {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveWallpaperPreview:(NSDictionary<NSString *, id> *)preview;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didReceiveHostLifecycle:(NSDictionary<NSString *, id> *)notice;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didSendPrivacyRequest:(uint32_t)requestID success:(BOOL)success;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didUpdateFileTransfer:(NSString *)fileName
@@ -212,6 +216,16 @@ typedef struct {
 - (void)requestKeyFrame;
 // Defaults to NO for the existing native UI. Releases are sent before teardown.
 - (void)setWatchOnly:(BOOL)enabled;
+- (void)setControllerIPFamily:(NSInteger)family mode:(NSString *)mode;
+- (void)sendVideoSubscription:(NSInteger)preset
+                    frameRate:(NSInteger)fps
+                      bitrate:(NSInteger)bitrate
+                  customWidth:(NSInteger)width
+                 customHeight:(NSInteger)height
+                   sourceSize:(CGSize)source
+                     highRate:(BOOL)highRate
+                        audio:(BOOL)audio
+                    requestID:(uint32_t)requestID;
 - (void)releaseInput;
 - (void)sendControllerReport:(NSData *)packet;
 

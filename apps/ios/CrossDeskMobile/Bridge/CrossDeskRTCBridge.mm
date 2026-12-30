@@ -24,6 +24,7 @@
 #include <app_version.h>
 #include <file_transfer_format.h>
 #include <gamepad_wire.h>
+#include <video_quality_limits.h>
 #include <remote_action.h>
 #include <stream_names.h>
 #include "minirtc.h"
@@ -89,6 +90,8 @@ struct RTCState {
   std::unique_ptr<DeviceTrustIdentity> trust;
   MiniRtcPeerPtr *identity_peer = nullptr;
   MiniRtcPeerPtr *controller_peer = nullptr;
+  int controller_ip_family = 0;
+  MiniRtcTurnMode controller_turn_mode = MiniRtcTurnAutoUdpTcp;
   CallbackContext identity_context;
   CallbackContext controller_context;
   std::string signal_host;
@@ -850,6 +853,36 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   _presenceGeneration.fetch_add(1);
 }
 
+- (void)setControllerIPFamily:(NSInteger)family mode:(NSString *)mode {
+  if (family != 0 && family != 4 && family != 6) return;
+  const auto turn = [mode isEqualToString:@"relay"] ? MiniRtcTurnForceUdp :
+      ([mode isEqualToString:@"p2p"] || [mode isEqualToString:@"direct"])
+          ? MiniRtcTurnDisabled : MiniRtcTurnAutoUdpTcp;
+  dispatch_async(_rtcQueue, ^{
+    self->_state->controller_ip_family = static_cast<int>(family);
+    self->_state->controller_turn_mode = turn;
+  });
+}
+
+- (void)sendVideoSubscription:(NSInteger)preset
+                    frameRate:(NSInteger)fps
+                      bitrate:(NSInteger)bitrate
+                  customWidth:(NSInteger)width
+                 customHeight:(NSInteger)height
+                   sourceSize:(CGSize)source
+                     highRate:(BOOL)highRate
+                        audio:(BOOL)audio
+                    requestID:(uint32_t)requestID {
+  if (preset < 0 || preset >= crossdesk::kVideoQualityPresetCount ||
+      fps < 15 || fps > 240 || bitrate < 0 || bitrate > 500000000 ||
+      width < 0 || width > 16384 || height < 0 || height > 16384) return;
+  const auto message = crossdesk::BuildViewerSubscription(
+      {int(preset), int(fps), int(bitrate), int(width), int(height),
+       int(source.width), int(source.height), bool(highRate), bool(audio), _watchOnly.load()},
+      requestID);
+  if (!message.empty()) [self sendMessage:message reliable:YES stream:kControlStream];
+}
+
 - (void)sendVideoSettingsWithQuality:(NSInteger)quality
                           frameRate:(NSInteger)frameRate
                          preference:(NSInteger)preference
@@ -1491,8 +1524,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   _state->controller_login = "C-" + _state->identity_base;
   MiniRtcParams params = MakeParams(*_state, _state->controller_login,
                              &_state->controller_context);
+  params.turn_mode = direct ? MiniRtcTurnDisabled : _state->controller_turn_mode;
   _state->controller_peer = MiniRtcCreatePeer(&params);
-  if (!_state->controller_peer) {
+  if (!_state->controller_peer ||
+      MiniRtcSetIceIpFamily(_state->controller_peer, _state->controller_ip_family) != 0) {
+    if (_state->controller_peer) MiniRtcDestroyPeer(&_state->controller_peer);
     _activeControllerGeneration.store(0);
     [self handleConnectionState:CrossDeskConnectionStateFailed
                         remoteID:_state->pending_remote_id
@@ -1839,6 +1875,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       action.i.platform = crossdesk::HostPlatform::IOS;
       action.i.supports_privacy_screen = true;
       action.i.supports_video_codec_status = true;
+      action.i.supports_high_fps = true;
       CopyCString(action.i.host_name, sizeof(action.i.host_name),
                   controller_name);
       action.i.host_name_size = std::strlen(action.i.host_name);
@@ -2146,6 +2183,33 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   if (source == kControlStream) {
     NSData *payload = [NSData dataWithBytesNoCopy:const_cast<char *>(data) length:size freeWhenDone:NO];
     id message = [NSJSONSerialization JSONObjectWithData:payload options:0 error:nil];
+    if ([message isKindOfClass:NSDictionary.class] &&
+        [message[@"type"] isEqual:@"deskhub_preview_status"]) {
+      NSNumber *request = message[@"request_id"], *accepted = message[@"accepted"];
+      if (![request isKindOfClass:NSNumber.class] || request.longLongValue <= 0 ||
+          request.longLongValue > UINT32_MAX || CFNumberIsFloatType((__bridge CFNumberRef)request) ||
+          ![accepted isKindOfClass:NSNumber.class] ||
+          CFGetTypeID((__bridge CFTypeRef)accepted) != CFBooleanGetTypeID()) return;
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveVideoSubscription:accepted:)])
+          [delegate rtcBridge:self didReceiveVideoSubscription:request.unsignedIntValue
+                     accepted:accepted.boolValue];
+      });
+      return;
+    }
+    if (size <= 512 && [message isKindOfClass:NSDictionary.class] &&
+        ([message[@"type"] isEqual:@"host_disconnect"] ||
+         ([message[@"type"] isEqual:@"host_restarting"] && [message[@"reason"] isEqual:@"update"]))) {
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveHostLifecycle:)])
+          [delegate rtcBridge:self didReceiveHostLifecycle:message];
+      });
+      return;
+    }
     if ([message isKindOfClass:NSDictionary.class] &&
         [message[@"type"] isEqual:@"desktop_wallpaper_preview"]) {
       constexpr size_t kMaxWallpaperControlBytes = 2200 * 1024;

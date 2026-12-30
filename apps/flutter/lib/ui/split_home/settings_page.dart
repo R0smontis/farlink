@@ -15,7 +15,6 @@ import '../../core/farlink_models.dart'
     show CaptureSleepProtection, LocalDeviceState;
 import '../../core/local_preferences.dart';
 import '../../core/mcp/desktop_setup.dart';
-import '../../core/session_media.dart';
 import '../../core/server_certificate.dart';
 import '../../core/signaling_binding.dart';
 import '../../theme/farlink_theme.dart';
@@ -1167,9 +1166,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
     final sameAccount = state.configuredSameAccountControl;
     final hostFileTransfer = state.configuredHostFileTransfer;
-    final microphonePlayback = local.microphonePlaybackAllowed;
-    final playbackBlock = local.microphonePlaybackUnavailable;
-    final cable = playbackBlock == null && microphonePlayback == true && local.platform == 'windows'
+    final cable = local.platform == 'windows' && local.microphonePlaybackAllowed == true
         ? local.microphoneCableWarning : null;
     final appLock = ctrl.supportsAppLock ? state.appLock : null;
     final appLockSubtitle = switch (appLock) {
@@ -1282,39 +1279,30 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             ),
           ],
         ),
-        if (microphonePlayback != null) ...[
+        // Voice is negotiated by the controller. Expose only actionable
+        // local cable faults, never a second per-session consent toggle.
+        if (cable != null) ...[
           _cardGap,
           _WinCard(
             isDark: isDark,
             children: [
-              _WinSwitchRow(
+              _SettingsLinkRow(
                 icon: HomeGlyph.mic,
-                title: local.platform == 'windows' ? '允许接收控制端麦克风' : '允许播放控制端麦克风',
-                subtitle: switch (cable) {
-                  'host_cable_input_muted' => 'CABLE Input 已静音，应用无法收到主控端的声音。',
-                  'host_cable_input_silent' => '请在 Windows 声音设置中调高 CABLE Input 的输出音量。',
-                  'host_cable_output_silent' => '请检查 Windows 声音设置中 CABLE Output 的输入音量和静音状态。',
-                  'host_cable_app_silent' => '请在 Windows 音量合成器中恢复 Farlink 的音量。',
-                  _ => playbackBlock != null
-                      ? sessionMediaReason(playbackBlock)
-                      : local.platform == 'windows'
-                          ? '仅本次运行有效。保持扬声器为默认输出，确认 CABLE Input 未静音，在应用中选择 CABLE Output 作为麦克风。'
-                          : '仅在本次运行期间有效。关闭会立即停止播放。',
+                title: switch (cable) {
+                  'host_cable_input_muted' => 'CABLE Input 已静音',
+                  'host_cable_input_silent' => 'CABLE Input 音量过低',
+                  'host_cable_output_silent' => '请检查 CABLE Output 音量',
+                  _ => '请检查 Farlink 音量',
                 },
-                linkLabel: playbackBlock == 'host_virtual_microphone_missing'
-                    ? 'VB-CABLE 官网' : cable == 'host_cable_input_muted'
-                    ? '解除静音' : cable != null ? '声音设置' : null,
-                onLinkTap: () async {
+                detail: cable == 'host_cable_input_muted' ? '解除静音' : '声音设置',
+                onPressed: () async {
                   if (cable == 'host_cable_input_muted') return _restoreCableInput(ctrl);
-                  final url = cable == null ? Uri.https('vb-audio.com', '/Cable/')
-                      : Uri.parse(cable == 'host_cable_app_silent' ? 'ms-settings:apps-volume' : 'ms-settings:sound');
+                  final url = Uri.parse(cable == 'host_cable_app_silent'
+                      ? 'ms-settings:apps-volume' : 'ms-settings:sound');
                   if (!await launchUrl(url, mode: LaunchMode.externalApplication) && mounted) {
                     ctrl.emitToast('无法打开系统页面', isError: true);
                   }
                 },
-                value: microphonePlayback,
-                enabled: microphonePlayback || playbackBlock == null,
-                onChanged: ctrl.setMicrophonePlaybackAllowed,
               ),
             ],
           ),
@@ -1409,10 +1397,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       'failed' => '信令连接失败，请检查代理与服务器。',
       _ => '适用于信令连接和更新检查。',
     };
+    const directHint = '本机直连会绕过 TUN 虚拟网卡。对端需单独设置。';
+    final String proxyHint;
+    if (savedProxy == null) {
+      proxyHint = '当前客户端不提供代理设置。';
+    } else if (mode == NetworkProxyMode.direct) {
+      proxyHint = switch (preferences.signalProxyStatus) {
+        'deferred' || 'managed' || 'pending' || 'unavailable' || 'failed' =>
+          '$proxyDetail\n$directHint',
+        _ => directHint,
+      };
+    } else {
+      proxyHint = proxyDetail;
+    }
     final isMobile = state.mobileViewer;
     final windows = WindowsHome.enabled && !isMobile;
-    final showProxyStatus = !windows || savedProxy == null ||
-        mode != NetworkProxyMode.direct || preferences.signalProxyStatus != 'direct';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1455,16 +1454,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         ),
                     ],
                   ),
-                  if (showProxyStatus) ...[
-                    const SizedBox(height: 8),
-                    Padding(
-                      padding: EdgeInsets.only(left: windows ? 40 : 32),
-                      child: Text(
-                        savedProxy == null ? '当前客户端不提供代理设置。' : proxyDetail,
-                        style: TextStyle(fontSize: 12, color: tokens.textMuted),
-                      ),
+                  const SizedBox(height: 8),
+                  Padding(
+                    padding: EdgeInsets.only(left: windows ? 40 : 32),
+                    child: Text(
+                      proxyHint,
+                      style: TextStyle(fontSize: 12, color: tokens.textMuted),
                     ),
-                  ],
+                  ),
                   if (savedProxy != null)
                     AnimatedSize(
                       duration: MediaQuery.disableAnimationsOf(context)

@@ -635,6 +635,54 @@ void PrintRow(const char* scenario, bool bypass, const ScenarioResult& r) {
   }
 }
 
+// A removed source stops dispatching even if its owner forgot to unref it.
+// Check actual disposal while the connection and its context are still live.
+thread_local int disposed_playout_sources = 0;
+
+bool CheckPlayoutSourceLifetime() {
+  auto clock = std::make_shared<minirtc::SystemClock>();
+  GMainContext* context = g_main_context_new();
+  int fired = 0;
+  guint last_id = 0;
+  disposed_playout_sources = 0;
+  bool released_before_shutdown = false;
+  {
+    RtpAudioReceiver receiver(4242, clock, nullptr);
+    receiver.SetPlayoutContext(context);
+    receiver.SetOnReceiveData([&](const char*, size_t, AudioPlayoutKind) {
+      GSource* timer = g_main_current_source();
+      if (!timer || g_source_get_id(timer) == last_id) return;
+      last_id = g_source_get_id(timer);
+      ++fired;
+      g_source_set_dispose_function(
+          timer, [](GSource*) { ++disposed_playout_sources; });
+    });
+    const gint64 deadline = g_get_monotonic_time() + 3000000;
+    // Supply bursts, leaving room for the wakeup to fire between arrivals.
+    int packet = 0;
+    gint64 next_burst = 0;
+    while (fired < 16 && g_get_monotonic_time() < deadline) {
+      if (g_get_monotonic_time() >= next_burst) {
+        for (int i = 0; i < 4; ++i, ++packet) {
+          auto pkt = MakeRtpPacket(uint16_t(1000 + packet), 5000 + packet * 480,
+                                   4242, {0xf0, 0xff, 0xfe});
+          receiver.InsertRtpPacket(pkt);
+        }
+        next_burst = g_get_monotonic_time() + 40000;
+      }
+      if (!g_main_context_iteration(context, FALSE)) g_usleep(200);
+    }
+    std::printf("playout timers: %d dispatched, %d disposed before shutdown\n",
+                fired, disposed_playout_sources);
+    released_before_shutdown = fired == 16 && disposed_playout_sources == fired;
+    receiver.ShutdownPlayout();
+    receiver.ShutdownPlayout();
+  }
+  const bool pending = g_main_context_pending(context);
+  g_main_context_unref(context);
+  return released_before_shutdown && !pending;
+}
+
 // Teardown stress: create a receiver, arm its playout timer on a real GLib
 // context, feed it packets, then destroy it — repeatedly. Returns the number
 // of clean cycles.
@@ -684,6 +732,8 @@ int RunTeardownStress(int cycles) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (!CheckPlayoutSourceLifetime()) return 1;
+  if (argc > 1 && std::strcmp(argv[1], "timers") == 0) return 0;
   if (argc > 1 && std::strcmp(argv[1], "stress") == 0) {
     const int cycles = argc > 2 ? std::atoi(argv[2]) : 250;
     std::printf("audio_receive_e2e_test: teardown stress, %d cycles\n", cycles);

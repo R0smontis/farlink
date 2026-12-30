@@ -8,6 +8,7 @@ import 'package:farlink_app/core/foreground_shortcuts.dart';
 import 'package:farlink_app/core/incoming_session.dart';
 import 'package:farlink_app/core/local_preferences.dart';
 import 'package:farlink_app/core/native_bridge.dart';
+import 'package:farlink_app/core/route_preferences.dart';
 import 'package:farlink_app/core/session_media.dart';
 import 'package:farlink_app/core/session_displays.dart';
 import 'package:farlink_app/ui/split_home/partner_target.dart';
@@ -463,6 +464,8 @@ class PreviewController extends FarlinkController {
     final request = ++_attempt;
     _connecting?.cancel();
     final name = _name(remoteId);
+    final newWindowIndependent =
+        state.sessionViewId == null ? state.independentSessionIcon : null;
     final id = await FarlinkNativeBridge.openSessionWindow(
       title: name,
       independentIcon: state.independentSessionIcon,
@@ -491,11 +494,16 @@ class PreviewController extends FarlinkController {
       sessionOverrides: {},
       clearTextureId: true,
     );
+    syncSessionPresentation(newWindowIndependent: newWindowIndependent);
     _connecting = Timer(const Duration(milliseconds: 650), () {
       if (!mounted || _attempt != request) return;
       final prefs = _devices[remoteId];
-      final fps = prefs?['preferred_fps'] as int? ?? 120;
       final mode = prefs?['preferred_connection_mode'] as String? ?? 'auto';
+      final device = _previewPeer(remoteId);
+      final profile = deviceQuality(device, _route(mode));
+      final fps = profile.fps;
+      final color = profile.trueColor ?? true;
+      final hdr = color && profile.hdr == true;
       _desktop = displays.apply(
         RemoteSessionState(
           remoteId: remoteId,
@@ -504,7 +512,12 @@ class PreviewController extends FarlinkController {
           status: 'connected',
           connectionMode: mode,
           traversal: _route(mode),
-          qualityPreset: prefs?['preferred_quality_preset'] as int? ?? 0,
+          qualityPreset: profile.preset,
+          ipFamily: deviceIpFamily(device),
+          customBitrateEnabled: profile.customBps != null,
+          customBitrateMbps: profile.bitrate ~/ 1000000,
+          customWidth: profile.size.$1,
+          customHeight: profile.size.$2,
           watchOnly: viewOnly,
           elapsedSeconds: 0,
           targetFps: fps,
@@ -514,17 +527,22 @@ class PreviewController extends FarlinkController {
           supportsPowerActions: true,
           hostMuteSupported: true,
           privacyAvailable: true,
-          trueColor: true,
-          bitrateCapBps: 60000000,
+          trueColor: color,
+          bitrateCapBps: profile.bitrate,
+          supportsResolutionCap: true,
+          supportsVideoSettings: true,
           ctrlCommandSwap: false,
           superScreen: const SessionSuperScreenState(supported: true),
-          media: const SessionMediaState(
+          media: SessionMediaState(
             binding: 1,
-            chroma: '444',
-            decodedBits: 8,
-            texture: 'bgra8',
+            chroma: color ? '444' : '420',
+            decodedBits: hdr ? 10 : 8,
+            texture: hdr ? 'hdr10' : 'bgra8',
+            hdrActive: hdr,
+            hdrRequested: hdr,
+            hdrInput: hdr,
             audioDataEncrypted: true,
-            trueColorRequested: true,
+            trueColorRequested: color,
           ),
           network: SessionNetworkStats(
             rttMs: 1,
@@ -532,7 +550,7 @@ class PreviewController extends FarlinkController {
             receiveFps: fps,
             rasterFps: fps,
             playoutWaitMs: 0.2,
-            videoBitrateBps: 29600000,
+            videoBitrateBps: (profile.bitrate * .85).round(),
             videoLoss: 0,
             encrypted: true,
             codecName: 'H.265',
@@ -815,12 +833,30 @@ class PreviewController extends FarlinkController {
       _update(
         (s) => s.copyWith(
           trueColor: enabled,
-          media: _mediaState(s, color: enabled),
+          media: _mediaState(s, color: enabled, hdr: enabled && s.media.hdrActive),
         ),
       );
   @override
   void setSessionHdr(RemoteSessionState expected, bool enabled) =>
-      _update((s) => s.copyWith(media: _mediaState(s, hdr: enabled)));
+      _update((s) => s.copyWith(
+          trueColor: enabled || s.trueColor,
+          media: _mediaState(s, color: enabled || s.trueColor, hdr: enabled)));
+
+  @override
+  void setSessionIpFamily(RemoteSessionState expected, int family) =>
+      _update((s) => s.copyWith(ipFamily: family));
+
+  @override
+  void setSessionResolution(VideoSize size, {int? mbps}) {
+    setSessionBitrate(mbps ?? _desktop?.customBitrateMbps ?? 50, custom: true);
+    _update((s) => s.copyWith(customWidth: size.$1, customHeight: size.$2));
+  }
+
+  @override
+  void setSessionBitrate(int mbps, {bool custom = false}) {
+    final cap = custom ? mbps * 1000000 : presetBitrates[_desktop?.qualityPreset ?? 0];
+    setSessionQuality(bitrateCapBps: cap, customBitrate: custom);
+  }
 
   @override
   void setSessionQuality({
@@ -842,12 +878,20 @@ class PreviewController extends FarlinkController {
               : (bitrateCapBps * .85).round(),
       }),
       customBitrateEnabled: customBitrate,
+      customWidth: customBitrate == false ? 0 : null,
+      customHeight: customBitrate == false ? 0 : null,
       bitrateCapBps: bitrateCapBps,
       customBitrateMbps: bitrateCapBps == null
           ? null
           : bitrateCapBps ~/ 1000000,
     ),
   );
+
+  DeviceEntry _previewPeer(String id) => DeviceEntry.fromJson({
+    'preferred_fps': 120,
+    ...?_devices[id],
+    'id': id,
+  });
 
   String _route(String mode) => switch (mode) {
     'p2p' => 'direct',
@@ -865,7 +909,21 @@ class PreviewController extends FarlinkController {
   }) async {
     if (remoteId != _desktop?.remoteId) return '会话已关闭';
     if (persist) _devices[remoteId]?['preferred_connection_mode'] = mode;
-    _update((s) => s.copyWith(connectionMode: mode, traversal: _route(mode)));
+    final profile = deviceQuality(_previewPeer(remoteId), _route(mode));
+    _update((s) {
+      final color = profile.trueColor ?? s.trueColor;
+      return s.copyWith(
+        connectionMode: mode, traversal: _route(mode), trueColor: color,
+        qualityPreset: profile.preset, fps: profile.fps, targetFps: profile.fps,
+        customBitrateEnabled: profile.customBps != null, bitrateCapBps: profile.bitrate,
+        customBitrateMbps: profile.bitrate ~/ 1000000, customWidth: profile.size.$1,
+        customHeight: profile.size.$2, media: _mediaState(s, color: color, hdr: color && profile.hdr == true),
+        network: s.network.mergeFromJson({
+          'receive_fps': profile.fps, 'raster_fps': profile.fps,
+          'video_bitrate_bps': (profile.bitrate * .85).round(),
+        }),
+      );
+    });
     return null;
   }
 

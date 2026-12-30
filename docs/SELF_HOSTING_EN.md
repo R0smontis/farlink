@@ -104,6 +104,12 @@ On both clients, open **Settings → Network** and choose **Paste binding addres
 
 Recheck the device ID after changing servers. Device identities belong to their server; do not assume an old ID carries over.
 
+### Proxy settings and TUN adapters
+
+On desktop, select **Settings → Network → Proxy settings → No proxy** to exclude detected TUN adapters from signaling, account sync, certificate checks, update downloads and device ID connections. Configure the controller and host separately. Existing sessions keep their current route. Select **System proxy** or **Manual proxy** to leave interface selection to the OS.
+
+This setting leaves system routes and DNS configuration unchanged. The device ID connection policy still controls whether TURN relays are allowed. If the server is reachable only through a VPN or DNS returns only synthetic proxy addresses (Fake-IP), check name resolution or use the system proxy. Farlink will not fall back to a detected tunnel when no eligible direct interface is available.
+
 ## 3. Trust the TLS certificate
 
 The signaling certificate must cover the configured hostname/IP and be trusted by the client OS. For a public CA certificate, configure the server's certificate chain as instructed by the server project. For a self-signed deployment, trust the root certificate belonging to your own server.

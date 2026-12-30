@@ -148,10 +148,11 @@ static NSData *WallpaperJPEG(NSDictionary *message) {
   return valid ? jpeg : nil;
 }
 
-static NSData *VideoJPEG(CVPixelBufferRef buffer) {
+static NSData *VideoJPEG(CVPixelBufferRef buffer, bool updateStill = false) {
   CIImage *image = [CIImage imageWithCVPixelBuffer:buffer];
   if (!image || CGRectIsEmpty(image.extent)) return nil;
-  CGFloat scale = MIN(1.0, MIN(640.0 / image.extent.size.width, 360.0 / image.extent.size.height));
+  CGFloat scale = MIN(1.0, MIN((updateStill ? 1280.0 : 640.0) / image.extent.size.width,
+                              (updateStill ? 1280.0 : 360.0) / image.extent.size.height));
   image = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
   static CIContext *context;
   static dispatch_once_t once;
@@ -319,6 +320,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   NSUInteger _slotCount;
   NSArray<NSDictionary *> *_sources;
   BOOL _supported;
+  BOOL _nativeMode;
   NSUInteger _limit;
   NSArray *_modes;
   NSMutableArray<NSString *> *_owned;
@@ -337,6 +339,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
 - (void)updateHost:(NSDictionary *)info {
   _slots = info[@"displays"];
   _supported = [info[@"supports_session_virtual_display"] boolValue];
+  _nativeMode = _supported && [info[@"supports_native_virtual_mode"] isEqual:@YES];
   NSInteger limit = [info[@"virtual_display_limit"] integerValue];
   _limit = limit > 0 && limit <= 4 ? limit : [info[@"platform"] isEqual:@"macos"] ? 1 : 4;
   _modes = [NSOrderedSet orderedSetWithArray:info[@"virtual_display_modes"] ?: @[]].array;
@@ -387,7 +390,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   return @{@"display_sources": _sources, @"displayCount": @(_slotCount),
            @"selectedDisplay": @(_selected), @"displayName": Text([self sourceAt:_selected], @"name"),
            @"can_create_virtual_display": @(_supported), @"virtual_display_limit": @(_limit),
-           @"virtual_display_modes": _modes, @"owned_virtual_keys": [_owned copy],
+           @"virtual_display_modes": _modes, @"supports_native_virtual_mode": @(_nativeMode),
+           @"owned_virtual_keys": [_owned copy],
            @"owned_virtual_key": _owned.lastObject ?: NSNull.null,
            @"virtual_display_pending": @(_pending != 0), @"virtual_display_error": _error};
 }
@@ -397,8 +401,13 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   NSArray *mode = args[@"mode"];
   if (mode) {
     if (!create || ![mode isKindOfClass:NSArray.class] || mode.count != 3 ||
-        !IsInteger(mode[0]) || !IsInteger(mode[1]) || !IsInteger(mode[2]) ||
-        ![_modes containsObject:mode]) return NO;
+        !IsInteger(mode[0]) || !IsInteger(mode[1]) || !IsInteger(mode[2])) return NO;
+    if (![_modes containsObject:mode]) {
+      const NSInteger w = [mode[0] integerValue], h = [mode[1] integerValue];
+      const NSInteger hz = [mode[2] integerValue];
+      if (!_nativeMode || w < 800 || w > 5120 || h < 600 || h > 2880 ||
+          w < h || w > 3 * h || (w & 1) || (h & 1) || hz < 30 || hz > 144) return NO;
+    }
   }
   NSString *key = @"";
   if (create) {
@@ -485,6 +494,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   NSString *_pendingPassword;
   BOOL _remember;
   BOOL _connected;
+  BOOL _updateFrameArmed;
   NSTimer *_padHeartbeat;
   GCController *_pads[4];
   uint64_t _padTicket;
@@ -496,8 +506,12 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   BOOL _privacyAvailable;
   BOOL _privacyActive;
   NSTimeInterval _privacyTime;
-  NSInteger _quality;
-  NSInteger _fps;
+  BOOL _videoSubscription, _videoHighRate;
+  NSInteger _maxBitrateMbps;
+  NSArray<NSValue *> *_sourceSizes;
+  NSDictionary *_videoSelection, *_videoPending;
+  FlutterResult _videoCompletion;
+  uint32_t _videoRequest;
   uint32_t _requestID;
   FarlinkSessionDisplays *_displays;
   BOOL _accountTrustOnly, _awaitingDisplay;
@@ -834,13 +848,18 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   [_bridge disconnect]; // Native teardown releases every successfully sent pressed edge.
   [self stopAudio];
   _attempt = nil;
+  _updateFrameArmed = NO;
   _displays = nil;
   _accountTrustOnly = NO;
   _connected = NO;
   _pendingPassword = nil;
   _credentialAccount = nil;
   _supportsText = NO;
-  _supportsQuality = NO;
+  _supportsQuality = _videoSubscription = _videoHighRate = NO;
+  _maxBitrateMbps = 0;
+  _sourceSizes = nil;
+  [self completeVideoRequest:_videoRequest accepted:NO];
+  _videoSelection = nil;
   _privacyAvailable = NO;
   if (_textureID >= 0) [_textures unregisterTexture:_textureID];
   [_texture update:nil];
@@ -969,8 +988,13 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     if (attempt.longLongValue <= _lastAttempt) {
       result(Failure(@"stale_attempt", @"Connection attempt cancelled or superseded")); return;
     }
+    NSNumber *family = args[@"ipFamily"] ?: @0;
+    NSString *mode = Text(args, @"connectionMode");
+    if (!IsInteger(family) || (family.integerValue != 0 && family.integerValue != 4 && family.integerValue != 6) ||
+        (mode.length && ![@[@"auto", @"p2p", @"relay", @"direct"] containsObject:mode])) {
+      result(Failure(@"arguments", @"Invalid address family or connection mode")); return;
+    }
     if (accountTrustOnly) {
-      NSString *mode = Text(args, @"connectionMode");
       if (!IsTrustedDisplayTarget(host, mode, remote, _deviceID) || ![self canAcceptDisplayInvite]) {
         result(Failure(@"display_unavailable", @"Trusted connection unavailable")); return;
       }
@@ -1021,8 +1045,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     }
     _watchOnly = [Number(args, @"viewOnly") boolValue];
     _viewOnlyLocked = _watchOnly;
-    _quality = 2;
-    _fps = 60;
+    [_bridge setControllerIPFamily:family.integerValue mode:host.length ? @"direct" : mode];
     _displays = [FarlinkSessionDisplays new];
     _width = _height = 0;
     _frames = 0;
@@ -1041,6 +1064,23 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     if (accountTrustOnly) [_bridge connectToTrustedRemoteID:target];
     else [_bridge connectToRemoteID:target password:_pendingPassword displayResolutions:NSData.data];
     result(@(_textureID));
+  } else if ([call.method isEqualToString:@"mobileUpdateFrame"]) {
+    NSNumber *attempt = Number(args, @"attempt");
+    if (!_updateFrameArmed || !_connected || _accountTrustOnly || !IsInteger(attempt) ||
+        ![_attempt isEqual:attempt]) { result(nil); return; }
+    _updateFrameArmed = NO;
+    CVPixelBufferRef frame = [_texture copyPixelBuffer];
+    if (!frame) { result(nil); return; }
+    // Hold exactly one image across native decoder teardown. No preview file.
+    dispatch_async(_previewQueue, ^{
+      @autoreleasepool {
+        NSData *jpeg = VideoJPEG(frame, true);
+        CVPixelBufferRelease(frame);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          result(jpeg.length ? [FlutterStandardTypedData typedDataWithBytes:jpeg] : nil);
+        });
+      }
+    });
   } else if ([call.method isEqualToString:@"mobileDisconnect"]) {
     NSNumber *attempt = Number(args, @"attempt");
     if (IsInteger(attempt)) {
@@ -1065,9 +1105,84 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
       [_bridge disconnectDeviceControls:args completion:^(BOOL sent) { result(@(sent)); }];
     }
   } else if ([call.method isEqualToString:@"mobileCommand"]) {
-    result(@([self command:args]));
+    if ([Text(args, @"action") isEqual:@"quality"]) {
+      [self requestQuality:args completion:result];
+    } else {
+      result(@([self command:args]));
+    }
   } else result(FlutterMethodNotImplemented);
 }
+- (void)completeVideoRequest:(uint32_t)requestID accepted:(BOOL)accepted {
+  if (!_videoPending || !requestID || requestID != _videoRequest) return;
+  FlutterResult completion = _videoCompletion;
+  if (accepted) _videoSelection = _videoPending;
+  _videoPending = nil;
+  _videoCompletion = nil;
+  _videoRequest = 0;
+  if (completion) completion(@(accepted));
+}
+
+- (void)sendVideoRequest {
+  if (!_videoPending) return;
+  if (++_requestID == 0) ++_requestID;
+  const uint32_t request = _videoRequest = _requestID;
+  NSInteger preset = [_videoPending[@"preset"] integerValue];
+  NSInteger fps = [_videoPending[@"fps"] integerValue];
+  if (_videoSubscription) {
+    const NSInteger slot = _displays.selected;
+    CGSize source = slot >= 0 && (NSUInteger)slot < _sourceSizes.count
+        ? _sourceSizes[slot].CGSizeValue : CGSizeZero;
+    if (source.width < 2 || source.height < 2) source = CGSizeMake(_width, _height);
+    [_bridge sendVideoSubscription:preset frameRate:fps bitrate:[_videoPending[@"bitrate"] integerValue]
+        customWidth:[_videoPending[@"width"] integerValue] customHeight:[_videoPending[@"height"] integerValue]
+        sourceSize:source highRate:_videoHighRate audio:_audioEnabled requestID:request];
+  } else {
+    [_bridge sendVideoSettingsWithQuality:preset <= 2 ? 2 : preset == 3 ? 1 : 0
+        frameRate:fps preference:1 requestID:request];
+  }
+  __weak FarlinkMobilePlugin *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    [weakSelf completeVideoRequest:request accepted:NO];
+  });
+}
+
+- (void)refreshVideoSubscription {
+  if (!_connected || !_supportsQuality || !_videoSubscription) return;
+  if (!_videoPending) _videoPending = _videoSelection;
+  [self sendVideoRequest];
+}
+
+- (void)requestQuality:(NSDictionary *)args completion:(FlutterResult)result {
+  if (!_connected || !_supportsQuality || !IsInteger(args[@"attempt"]) ||
+      ![_attempt isEqual:args[@"attempt"]] || args[@"trueColor"]) { result(@NO); return; }
+  NSNumber *preset = args[@"preset"], *fps = args[@"fps"], *bps = args[@"bitrate"] ?: @0;
+  NSNumber *w = args[@"width"] ?: @0, *h = args[@"height"] ?: @0;
+  if (!IsInteger(preset) || !IsInteger(fps) || !IsInteger(bps) || !IsInteger(w) || !IsInteger(h) ||
+      preset.integerValue < 0 || preset.integerValue > 4 || fps.integerValue < 15 || fps.integerValue > 240 ||
+      (!_videoHighRate && fps.integerValue != 30 && fps.integerValue != 60) ||
+      bps.integerValue < 0 || bps.integerValue > _maxBitrateMbps * 1000000 ||
+      ((w.integerValue || h.integerValue) &&
+       (!bps.integerValue || w.integerValue < 2 || h.integerValue < 2 ||
+        w.integerValue > 16384 || h.integerValue > 16384 || ((w.integerValue | h.integerValue) & 1)))) {
+    result(@NO); return;
+  }
+  [self completeVideoRequest:_videoRequest accepted:NO];
+  _videoPending = @{@"preset":preset, @"fps":fps, @"bitrate":bps, @"width":w, @"height":h};
+  _videoCompletion = [result copy];
+  [self sendVideoRequest];
+}
+
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveVideoSubscription:(uint32_t)requestID
+           accepted:(BOOL)accepted {
+  if (bridge == _bridge && _videoSubscription) [self completeVideoRequest:requestID accepted:accepted];
+}
+
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveVideoSettingsQuality:(NSInteger)quality
+        frameRate:(NSInteger)rate preference:(NSInteger)preference requestID:(uint32_t)requestID
+         accepted:(BOOL)accepted {
+  if (bridge == _bridge && !_videoSubscription) [self completeVideoRequest:requestID accepted:accepted];
+}
+
 - (BOOL)command:(NSDictionary *)args {
   if (!_attempt || !IsInteger(args[@"attempt"]) || ![_attempt isEqual:args[@"attempt"]]) return NO;
   NSString *action = Text(args, @"action");
@@ -1077,6 +1192,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     if (!enabled || (_viewOnlyLocked && !enabled.boolValue)) return NO;
     _watchOnly = enabled.boolValue;
     [_bridge setWatchOnly:_watchOnly];
+    [self refreshVideoSubscription];
     [self syncGamepads];
     return YES;
   }
@@ -1139,21 +1255,13 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     });
     return YES;
   }
-  if ([action isEqualToString:@"quality"]) {
-    if (!_supportsQuality || args[@"bitrate"] || args[@"trueColor"]) return NO;
-    NSNumber *preset = Number(args, @"preset"), *fps = Number(args, @"fps");
-    if ((!preset && !fps) || (preset && (preset.integerValue < 0 || preset.integerValue > 4)) || (fps && fps.integerValue != 30 && fps.integerValue != 60)) return NO;
-    if (preset) _quality = preset.integerValue <= 2 ? 2 : preset.integerValue == 3 ? 1 : 0;
-    if (fps) _fps = fps.integerValue;
-    [_bridge sendVideoSettingsWithQuality:_quality frameRate:_fps preference:1 requestID:++_requestID];
-    return YES;
-  }
   if ([action isEqualToString:@"audio"]) {
     NSNumber *enabled = Number(args, @"enabled");
     if (!enabled) return NO;
     if (enabled.boolValue && !_audioEnabled && ![self enableAudio]) return NO;
     if (!enabled.boolValue) [self stopAudio];
     [_bridge setAudioEnabled:enabled.boolValue];
+    [self refreshVideoSubscription];
     return YES;
   }
   if ([action isEqualToString:@"privacy"]) {
@@ -1167,8 +1275,11 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
 - (void)selectDisplay:(NSInteger)slot {
   [self releaseInput];
   _displays.selected = slot;
+  // Equal-size monitors still need a distinct first-frame acknowledgement.
+  _width = _height = 0;
   [_texture update:nil];
   [_bridge switchToDisplay:slot];
+  [self refreshVideoSubscription];
   [self syncGamepads];
 }
 - (BOOL)canAcceptDisplayInvite {
@@ -1280,7 +1391,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   if (_width != width || _height != height) {
     _width = width; _height = height;
     if (!_previewScheduled && ![self useWallpaper]) [self refreshPreview];
-    [self emitSession:@{@"width": @(width), @"height": @(height)}];
+    [self emitSession:@{@"width": @(width), @"height": @(height),
+                        @"frame_display": @(_displays.selected)}];
   }
   _frames++;
   NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -1315,6 +1427,11 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
       ? Text([_displays sourceAt:_displays.selected], @"display_key") : nil;
   NSDictionary *info = envelope[@"host_info"];
   if ([info isKindOfClass:NSDictionary.class]) {
+    _videoSubscription = [Number(info, @"supports_deskhub_preview") boolValue] &&
+        [Number(info, @"supports_deskhub_resolution") boolValue];
+    _videoHighRate = _videoSubscription && [Number(info, @"supports_high_fps") boolValue];
+    _maxBitrateMbps = !_videoSubscription ? 0 :
+        [Number(info, @"supports_high_bitrate") boolValue] ? 500 : 100;
     NSString *mac = Text(info, @"mac_address");
     if (mac.length) _previewDevice[@"wake_mac"] = mac;
     const auto ticket = [Number(info, @"gamepad_ticket") unsignedLongLongValue];
@@ -1353,12 +1470,32 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   if (platform.length) _previewDevice[@"platform"] = platform;
   if (_connected && _previewDevice) [self publishPreviews];
   _supportsQuality = supportsVideoSettings;
+  const NSInteger slot = _displays.selected;
+  const BOOL geometryChanged = slot >= 0 && (NSUInteger)slot < displaySizes.count &&
+      ((NSUInteger)slot >= _sourceSizes.count || ![_sourceSizes[slot] isEqual:displaySizes[slot]]);
+  _sourceSizes = [displaySizes copy];
+  if (geometryChanged) [self refreshVideoSubscription];
   _supportsText = supportsTextInput;
   NSMutableDictionary *values = [[_displays snapshot] mutableCopy];
   [values addEntriesFromDictionary:@{@"platform": platform, @"remote_version": appVersion,
-                                     @"capture_method": captureMethod}];
+                                     @"capture_method": captureMethod,
+                                     @"supportsVideoSettings": @(_supportsQuality),
+                                     @"supportsHighFps": @(_videoHighRate),
+                                     @"maxFps": @(_videoHighRate ? 144 : 60),
+                                     @"supportsResolutionCap": @(_supportsQuality && _videoSubscription),
+                                     @"maxCustomBitrateMbps": @(_supportsQuality ? _maxBitrateMbps : 0)}];
   [self emitSession:values];
 }
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveHostLifecycle:(NSDictionary<NSString *, id> *)notice {
+  if (bridge != _bridge || !_attempt || !_connected) return;
+  if ([notice[@"type"] isEqual:@"host_disconnect"]) {
+    [self emitSession:@{@"host_update_cancelled": @YES, @"host_disconnected": @YES}];
+  } else if (!_accountTrustOnly) {
+    _updateFrameArmed = YES;
+    [self emitSession:@{@"host_update": notice}];
+  }
+}
+
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveWallpaperPreview:(NSDictionary<NSString *, id> *)preview {
   if (bridge != _bridge || !_attempt || !_previewDevice || !_savePreviews || _wallpaper) return;
   _wallpaper = WallpaperJPEG(preview);

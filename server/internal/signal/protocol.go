@@ -156,7 +156,7 @@ func splitIDPassword(raw string) (id, password string, hasAt bool) {
 }
 
 func serverCapabilities() []string {
-	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "display_invite_v1", "control_activity_v1"}
+	return []string{"presence_v2", "account_sync_v1", "auto_mesh_v1", "router_wol_v1", "router_wake_assignment_v1", "display_invite_v1", "control_activity_v1"}
 }
 
 func (h *Hub) handleLogin(c *Client, msg map[string]any) {

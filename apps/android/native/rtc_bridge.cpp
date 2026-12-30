@@ -288,7 +288,15 @@ void Data(const char* data, size_t size, const char* id, size_t id_size,
   }
   if (name == kControlStream) {
     const auto message = json::parse(data, data + size, nullptr, false);
+    if (message.is_object() && size <= 512 &&
+        message.value("type", json{}) == "host_restarting" &&
+        message.value("reason", json{}) == "update") {
+      ctx->owner->Event(4, data, size);
+      return;
+    }
     if (message.is_object() && message.value("type", json{}) == "host_disconnect") {
+      // Distinguish an explicit removal from the transport bye after an update.
+      ctx->owner->Event(4, json{{"type", "host_disconnect"}});
       ctx->owner->Event(2, {{"status", MiniRtcConnectionClosed}, {"reason", "RemoteClosed"}});
       return;
     }
@@ -439,7 +447,8 @@ void RenderVideo(Session* s, VideoPicture picture) {
   if (size_changed || s->surface_hdr != hdr) {
     s->width = w; s->height = h;
     s->surface_hdr = hdr;
-    s->Event(5, {{"width", w}, {"height", h}, {"hdr", hdr}});
+    s->Event(5, {{"width", w}, {"height", h}, {"hdr", hdr},
+                 {"frame_display", s->display.load()}});
   }
   // Measure through display submission, using MiniRTC's calibrated capture clock.
   const auto now = MiniRtcGetSystemTimeMicros(s->controller);
@@ -642,7 +651,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_METHOD(nResumeSignal)(JNIEnv*, jclass, jlo
 
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
     JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password,
-    jstring connection_mode, jboolean account_trust_only) {
+    jstring connection_mode, jboolean account_trust_only, jint ip_family) {
   auto* s = From(handle);
   if (!s || s->stopping || s->controller) return false;
   s->controller_login = "C-" + String(env, identity);
@@ -662,7 +671,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   // The default factory only considers the legacy AV1 flag. Explicitly
   // prefer HEVC; SDP still falls back when either end lacks a decoder/encoder.
   s->controller = MiniRtcCreatePeerWithVideoCodec(&params, nullptr, MiniRtcVideoCodec::H265);
-  if (!s->controller) return false;
+  if (!s->controller || MiniRtcSetIceIpFamily(s->controller, ip_family) != 0) return false;
   MiniRtcAddAudioStream(s->controller, kAudioStream);
   MiniRtcAddDataStream(s->controller, kDataStream, false);
   for (const char* name : {kMouseStream, kKeyboardStream, kControlStream,
@@ -996,6 +1005,13 @@ extern "C" JNIEXPORT jstring JNICALL HOST_METHOD(nPassword)(
     JNIEnv* env, jclass, jlong host) {
   const auto password = reinterpret_cast<AndroidHost*>(host)->Password();
   return env->NewStringUTF(password.c_str());
+}
+extern "C" JNIEXPORT void JNICALL HOST_METHOD(nAnnounceUpdate)(
+    JNIEnv*, jclass, jlong host, jlong handle) {
+  try {
+    auto* s = From(handle);
+    if (host) reinterpret_cast<AndroidHost*>(host)->AnnounceUpdate(s ? s->identity : nullptr);
+  } catch (...) {}
 }
 extern "C" JNIEXPORT jboolean JNICALL HOST_METHOD(nAnnounceStop)(
     JNIEnv*, jclass, jlong host, jlong handle) {

@@ -28,11 +28,12 @@ type RouterWakeResult struct {
 }
 
 type routerMessage struct {
-	Type        string                `json:"type"`
-	Hosts       []store.RouterLANHost `json:"hosts"`
-	RequestID   string                `json:"request_id"`
-	Status      string                `json:"status"`
-	PacketsSent int                   `json:"packets_sent"`
+	Type        string                 `json:"type"`
+	Hosts       []store.RouterLANHost  `json:"hosts"`
+	Assignments []store.WakeAssignment `json:"wake_assignments"`
+	RequestID   string                 `json:"request_id"`
+	Status      string                 `json:"status"`
+	PacketsSent int                    `json:"packets_sent"`
 }
 
 // Pending acknowledgements belong to one socket, even across reconnects.
@@ -42,6 +43,7 @@ type routerClient struct {
 	writeMu       sync.Mutex
 	mu            sync.Mutex
 	pending       map[string]chan routerMessage
+	reserved      map[string]string // request ID to MAC, for this connection only
 	done          chan struct{}
 }
 
@@ -118,7 +120,15 @@ func (h *Hub) ServeRouterWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.Type {
 		case "lan_hosts":
-			err := h.store.SyncRouterLANHosts(id, hash, msg.Hosts, time.Now())
+			// A superseded socket with the same credential must not replace
+			// the new connection's reservations with an older snapshot.
+			h.routerMu.RLock()
+			if h.routers[id] != c {
+				h.routerMu.RUnlock()
+				return
+			}
+			active, err := h.store.SyncRouterReport(id, hash, msg.Hosts, msg.Assignments, time.Now())
+			h.routerMu.RUnlock()
 			if errors.Is(err, store.ErrNotFound) {
 				return
 			}
@@ -126,7 +136,16 @@ func (h *Hub) ServeRouterWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				status = "failed"
 			}
-			if err := c.send(map[string]any{"type": "lan_hosts_ack", "status": status, "count": len(msg.Hosts)}); err != nil {
+			current := make(map[string]string)
+			if err == nil {
+				for _, a := range msg.Assignments {
+					current[a.RequestID] = store.RouterMAC(a.MAC)
+				}
+			}
+			c.mu.Lock()
+			c.reserved = current
+			c.mu.Unlock()
+			if err := c.send(map[string]any{"type": "lan_hosts_ack", "status": status, "count": len(msg.Hosts), "active_wake_assignments": active}); err != nil {
 				return
 			}
 		case "wol_result":
@@ -164,14 +183,24 @@ func (h *Hub) IsRouterOnline(id string) bool {
 	return h.routers[id] != nil
 }
 
-func (c *routerClient) wake(ctx context.Context, mac string) (RouterWakeResult, error) {
+func (c *routerClient) wake(ctx context.Context, mac, assignmentID string) (RouterWakeResult, error) {
 	var result RouterWakeResult
 	id, err := auth.RandomHex(16)
 	if err != nil {
 		return result, err
 	}
 	waiter := make(chan routerMessage, 1)
+	msg := map[string]string{"type": "wol_request", "request_id": id, "mac": mac}
 	c.mu.Lock()
+	if assignmentID != "" {
+		// A reconnect or downgrade must never turn an old grant into an
+		// ordinary wake request on a new socket.
+		if c.reserved[assignmentID] != mac {
+			c.mu.Unlock()
+			return result, ErrRouterOffline
+		}
+		msg["assignment_id"] = assignmentID
+	}
 	c.pending[id] = waiter
 	c.mu.Unlock()
 	defer func() {
@@ -179,7 +208,7 @@ func (c *routerClient) wake(ctx context.Context, mac string) (RouterWakeResult, 
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}()
-	if err := c.send(map[string]string{"type": "wol_request", "request_id": id, "mac": mac}); err != nil {
+	if err := c.send(msg); err != nil {
 		_ = c.conn.Close()
 		return result, ErrRouterOffline
 	}
@@ -203,11 +232,15 @@ func (h *Hub) WakeRouters(ctx context.Context, candidates map[string]store.WakeC
 	var clients []*routerClient
 	for id, candidate := range candidates {
 		if c := h.routers[id]; c != nil {
-			if candidate.Known {
+			if candidate.AssignmentID != "" {
 				clients = []*routerClient{c}
 				break
 			}
-			clients = append(clients, c)
+			if candidate.Known {
+				clients = []*routerClient{c}
+			} else if len(clients) == 0 || !candidates[clients[0].id].Known {
+				clients = append(clients, c)
+			}
 		}
 	}
 	h.routerMu.RUnlock()
@@ -215,7 +248,7 @@ func (h *Hub) WakeRouters(ctx context.Context, candidates map[string]store.WakeC
 		return RouterWakeResult{}, ErrRouterOffline
 	}
 	if len(clients) == 1 {
-		return clients[0].wake(ctx, mac)
+		return clients[0].wake(ctx, mac, candidates[clients[0].id].AssignmentID)
 	}
 	type response struct {
 		result RouterWakeResult
@@ -226,7 +259,7 @@ func (h *Hub) WakeRouters(ctx context.Context, candidates map[string]store.WakeC
 	responses := make(chan response, len(clients))
 	for _, client := range clients {
 		go func() {
-			result, err := client.wake(ctx, mac)
+			result, err := client.wake(ctx, mac, "")
 			responses <- response{result, err}
 		}()
 	}

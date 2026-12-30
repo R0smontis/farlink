@@ -215,10 +215,16 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
                             std::string password, bool remember_password,
                             std::string_view saved_device_id,
                             std::optional<bool> true_color,
-                            const std::string& expected_certificate, bool data_only) {
+                            const std::string& expected_certificate, bool data_only,
+                            int ip_family) {
   if (!LanAvailable() || (lan_connecting_ && !lan_connecting_->closing))
     return;
   try {
+    if (!lan::MatchesIpFamily(address, port, ip_family)) {
+      lan_error_ = "ip_family_mismatch";
+      lan_view_only_pending_ = false;
+      return;
+    }
     bool used_saved_password = false;
     if (password.empty() && !saved_device_id.empty()) {
       const auto lan_key = Thumbnail::LanRecordId(std::string(saved_device_id));
@@ -233,7 +239,8 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     auto props = std::make_shared<RemoteSession>();
     props->remember_password_ = remember_password || used_saved_password;
     props->media_paused_for_file_only_ = data_only;
-    props->true_color_444_ = true_color ? *true_color : config_center_->IsVideoTrueColor444();
+    props->true_color_444_ = true_color.value_or(true);
+    props->ice_ip_family_ = ip_family;
     if (lan::ValidPassword(password))
       std::memcpy(props->remote_password_, password.data(), password.size());
     // Consume the one-shot view-only launch flag regardless of how this
@@ -247,7 +254,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
       props->enable_mouse_control_ = false;
     }
     lan_view_only_pending_ = false;
-    const auto route_hint = config_center_->PreferFastLanRoute() ? saved_device_id : std::string_view{};
+    const auto route_hint = ip_family != 6 && config_center_->PreferFastLanRoute() ? saved_device_id : std::string_view{};
     auto session = lan_->Connect(address, port, std::move(password), route_hint, expected_certificate);
     lan_connecting_ = session;
     props->lan_session_ = session;
@@ -338,7 +345,17 @@ bool GuiRuntime::ControllerWantsVideo(const std::string& id) {
   std::shared_lock lock(connection_status_mutex_);
   return incoming_sessions_.WantsVideo(id);
 }
-std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand) {
+int GuiRuntime::ControllerDisplay(const std::string& id) {
+#if defined(_WIN32) || defined(__APPLE__)
+  std::shared_lock lock(connection_status_mutex_);
+  return incoming_sessions_.Display(id);
+#else
+  (void)id;
+  return selected_display_.load();
+#endif
+}
+
+std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand, int display) {
   if (!IncomingAssistanceAllowed()) return {};
   std::vector<std::string> ids;
   {
@@ -346,7 +363,7 @@ std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand) {
     ids.reserve(connection_status_.size());
     for (const auto& [id, status] : connection_status_) {
       if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) continue;
-      if (demand == Demand::video && !incoming_sessions_.WantsVideo(id)) continue;
+      if (demand == Demand::video && !incoming_sessions_.AcceptsDisplay(id, display)) continue;
       if (demand == Demand::audio && !incoming_sessions_.WantsAudio(id)) continue;
       ids.push_back(id);
     }

@@ -132,7 +132,8 @@ class WindowsPixelWheelAccumulator {
 
   static bool NeedsWholeNotches(std::wstring_view name) {
     return name == L"SysTreeView32" || name == L"SysListView32" ||
-           name == L"ListBox" || name == L"ComboLBox" || name == L"MMCMainFrame";
+           name == L"ListBox" || name == L"ComboLBox" || name == L"MMCMainFrame" ||
+           name == L"CabinetWClass" || name == L"ExploreWClass";
   }
 
  private:

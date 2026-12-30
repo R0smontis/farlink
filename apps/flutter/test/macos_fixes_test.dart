@@ -17,7 +17,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 class _FixesTestController extends FarlinkController {
-  _FixesTestController(FarlinkAppState initial) : super(autoStartCore: false) {
+  _FixesTestController(FarlinkAppState initial) : super(autoStartCore: false, persistLocalUiPrefs: false) {
     state = initial;
   }
 
@@ -274,7 +274,7 @@ void main() {
 
     await tester.tap(find.text('中继'));
     await tester.pump();
-    const qualities = ['省流', '标清', '高清', '超清', '原画'];
+    const qualities = ['标清', '高清', '超清', '原画', '原画+'];
     final centers = [
       for (final label in qualities) tester.getCenter(find.text(label)).dx,
     ];
@@ -282,6 +282,7 @@ void main() {
       expect(centers[i], greaterThan(centers[i - 1]));
       expect(centers[i] - centers[i - 1], closeTo(centers[1] - centers[0], 1));
     }
+    await tester.ensureVisible(find.text('超清'));
     await tester.tap(find.text('超清'));
     await tester.pump();
     final hdrSwitch = find.byKey(const ValueKey('route-hdr'));
@@ -296,14 +297,65 @@ void main() {
     expect(ctrl.prefUpdates.single.deviceId, '300000003');
     expect(ctrl.prefUpdates.single.connectionMode, 'relay');
     expect(ctrl.deviceQuality(device, 'relay').fps, 120);
-    expect(ctrl.deviceQuality(device, 'relay').preset, 1);
-    expect(ctrl.deviceQuality(device, 'relay').bitrate, 30000000);
+    expect(ctrl.deviceQuality(device, 'relay').preset, 2);
+    expect(ctrl.deviceQuality(device, 'relay').bitrate, 14000000);
     expect(ctrl.deviceQuality(device, 'relay').hdr, isTrue);
     expect(ctrl.deviceQuality(device, 'lan').hdr, isNot(isTrue));
     expect(ctrl.deviceQuality(device, 'direct').hdr, isNot(isTrue));
     expect(ctrl.deviceQuality(device, 'direct').fps, 60);
     expect(ctrl.deviceQuality(device, 'lan').fps, 60);
   });
+  testWidgets('device IP and custom rate, size and color survive route tab swaps', (tester) async {
+    tester.view.physicalSize = const Size(420, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    const device = DeviceEntry(id: 'profile', displayName: 'Room', platform: 'windows');
+    final ctrl = _FixesTestController(const FarlinkAppState());
+    await tester.pumpWidget(_wrap(const DevicePreferencesDialog(device: device), ctrl));
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.text('IPv6'));
+    await tap(find.text('局域网画质'));
+    await tap(find.byKey(const ValueKey('route-bitrate')));
+    final rate = find.descendant(of: find.byKey(const ValueKey('route-custom-mbps')),
+        matching: find.byType(EditableText));
+    await tester.ensureVisible(rate);
+    await tester.enterText(rate, '512');
+    await tap(find.text('P2P画质'));
+    expect(find.textContaining('自定义码率请输入'), findsOneWidget);
+    await tester.enterText(rate, '67');
+    await tap(find.text('2K'));
+    await tap(find.text('自定义分辨率…'));
+    Future<void> dimension(String name, String value) async {
+      final field = find.descendant(of: find.byKey(ValueKey('size-$name')),
+          matching: find.byType(EditableText));
+      await tester.enterText(field, value);
+      await tester.pumpAndSettle();
+    }
+    await dimension('宽', '1921');
+    expect(tester.widget<ShadButton>(find.widgetWithText(ShadButton,'确定')).onPressed, isNull);
+    await dimension('宽', '3440');
+    await tap(find.text('确定'));
+    expect(find.text('3440 × 1440'), findsOneWidget);
+    await tap(find.text('自定义'));
+    await tap(find.text('165'));
+    await tap(find.byKey(const ValueKey('route-hdr')));
+    await tap(find.text('普通色彩 4:2:0'));
+    await tap(find.text('P2P画质'));
+    await tap(find.text('局域网画质'));
+    await tap(find.text('保存'));
+    final profile = ctrl.deviceQuality(device, 'lan');
+    expect(ctrl.deviceIpFamily(device), 6);
+    expect((profile.fps, profile.customBps, profile.size), (165, 67000000, (3440, 1440)));
+    expect((profile.trueColor, profile.hdr), (false, false));
+    expect(ctrl.deviceQuality(device, 'direct').customBps, isNull);
+  });
+
 
   testWidgets(
     'Trusted device connects without password while untrusted prompts dialog',

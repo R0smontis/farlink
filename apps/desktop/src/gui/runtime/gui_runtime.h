@@ -117,7 +117,8 @@ class GuiRuntime : protected gui_detail::GuiState {
                   std::string password, bool remember_password = false,
                   std::string_view saved_device_id = {},
                   std::optional<bool> true_color = std::nullopt,
-                  const std::string& expected_certificate = {}, bool data_only = false);
+                  const std::string& expected_certificate = {}, bool data_only = false,
+                  int ip_family = 0);
   int WithController(
       const std::string& id,
       const std::function<int(MiniRtcPeerPtr*, const std::string&)>& operation,
@@ -131,7 +132,9 @@ class GuiRuntime : protected gui_detail::GuiState {
                                    size_t size, const char* label);
   std::shared_ptr<PeerEventHandler> ControllerEvents(const std::string& id);
   enum class Demand { any, video, audio };
-  std::vector<std::string> ConnectedControllers(Demand demand = Demand::any);
+  std::vector<std::string> ConnectedControllers(Demand demand = Demand::any,
+                                                int display = -1);
+  int ControllerDisplay(const std::string& id);
   bool ControllerWantsVideo(const std::string& id);
   void UpdateControllerMedia(const std::string& id, bool video, bool audio);
   bool per_session_clipboard_ = false;
@@ -882,7 +885,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool UnmuteCableInputFromSettings();
 #endif
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
-  std::atomic<bool> microphone_playback_allowed_{false};
+  std::atomic<bool> microphone_playback_allowed_{true};
   std::atomic<uint64_t> suppress_system_audio_until_ms_{0};
   PortForwardController port_forward_;
   ClipboardController clipboard_;

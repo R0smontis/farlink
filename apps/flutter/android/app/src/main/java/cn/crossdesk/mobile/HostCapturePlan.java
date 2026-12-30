@@ -24,10 +24,17 @@ final class HostCapturePlan {
 
     // Keep the requested pixel tier before trying lower resolutions. Surface
     // encoding uses the highest eligible rate at that size, including 90 Hz.
+    static HostCapturePlan bound(int w, int h, int width, int height) {
+        if (width <= 0 || height <= 0) return new HostCapturePlan(w, h, 0);
+        return fit(w, h, Math.max(width, height), Math.min(width, height), 0);
+    }
+
     static HostCapturePlan surface(int w, int h, int quality, int requestedFps, Encoder codec) {
         for (int tier = quality; tier >= 0; --tier) {
-            for (int fps : new int[]{120, 90, 60, 30}) {
-                if (fps > requestedFps) continue;
+            int previous = 0;
+            for (int fps : new int[]{Math.min(requestedFps, 120), 120, 90, 60, 30}) {
+                if (fps > requestedFps || fps == previous || fps < 15) continue;
+                previous = fps;
                 HostCapturePlan plan = tier(w, h, tier, fps);
                 if (codec.supports(plan.width, plan.height, fps)) return plan;
             }

@@ -13,20 +13,29 @@ final class RemoteVideoSettings {
     }
     static int savedFps(SharedPreferences settings) {
         int fps = settings.getInt(FPS_KEY, 60);
-        return validFrameRate(fps) ? fps : 60;
+        return fps >= 15 && fps <= 240 ? fps : 60;
     }
     static boolean validFrameRate(int frameRate){return frameRate==30||frameRate==60||frameRate==90||frameRate==120||frameRate==144;}
-    static int wireQualityForPreset(int preset){return preset<=1?2:preset==2?1:0;}
-    static int presetForWireQuality(int quality){return quality>=2?0:quality==1?2:3;}
-    private static final int[] SHORT_EDGE = {0, 1440, 1080, 720, 480};
-    private static final int[] CAP_MBPS = {60, 30, 16, 6, 3};
+    static int wireQualityForPreset(int preset){return preset<=2?2:preset==3?1:0;}
+    static int wireFps(int requested) {
+        int best = 30;
+        for (int rate : new int[]{60, 90, 120, 144}) {
+            if (Math.abs(rate - requested) <= Math.abs(best - requested)) best = rate;
+        }
+        return best;
+    }
+    static int presetForWireQuality(int quality){return quality>=2?0:quality==1?3:4;}
+    private static final int[] SHORT_EDGE = {0, 0, 1440, 1080, 720};
+    private static final int[] CAP_MBPS = {60, 30, 14, 8, 1};
 
     static JSONObject subscription(int preset, int fps, long id, int width, int height,
                                    boolean audio, boolean watchOnly) throws org.json.JSONException {
         int edge = SHORT_EDGE[preset];
         if (width < 2 || height < 2) { width = 3840; height = 2160; }
-        double scale = edge == 0 || Math.min(width, height) <= edge
-                ? 0 : (double) edge / Math.min(width, height);
+        // A mirror may advertise its previous encoded size. Always send the
+        // ceiling so a step up never becomes an accidental native request.
+        double scale = Math.min((double) edge / Math.min(width, height),
+                16384.0 / Math.max(width, height));
         return new JSONObject().put("type", "deskhub_preview").put("version", 2)
                 .put("request_id", id).put("fps", 60).put("frame_rate", fps)
                 .put("quality", wireQualityForPreset(preset)).put("preference", 1)
@@ -59,40 +68,59 @@ final class RemoteVideoSettings {
     int requestedPreset, requestedFps;
     private int pendingPreset = -1, pendingFps;
     // Only the Flutter client persists caps, keyed by device and route.
-    private int customBps, pendingBps;
+    private int customBps, pendingBps, customWidth, customHeight, pendingWidth, pendingHeight;
+    private boolean editing() { return pending && pendingPreset >= 0; }
+    int selectedWidth() { return editing() ? pendingWidth : customWidth; }
+    int selectedHeight() { return editing() ? pendingHeight : customHeight; }
     int selectedCustomBps() { return pending && pendingPreset >= 0 ? pendingBps : customBps; }
     JSONObject subscriptionForSelection(int fps, long id, int width, int height,
             boolean audio, boolean watchOnly) throws org.json.JSONException {
         JSONObject request = subscription(selectedPreset(), fps, id, width, height, audio, watchOnly);
         int cap = selectedCustomBps();
-        if (cap > 0) request.put("max_bitrate_bps", cap);
+        int desired = editing() ? pendingFps : requestedFps;
+        if (supportsHighFps && desired != fps && !validFrameRate(desired))
+            request.put("custom_fps", desired);
+        if (cap > 0) {
+            int w = selectedWidth(), h = selectedHeight();
+            boolean rotate = width > 0 && height > 0 && (width > height) != (w > h);
+            request.put("max_bitrate_bps", cap).put("quality", 2)
+                    .put("width", rotate ? h : w).put("height", rotate ? w : h);
+        }
         return request;
     }
     int selectedPreset() { return pending && pendingPreset >= 0 ? pendingPreset : requestedPreset; }
 
     RemoteVideoSettings(SharedPreferences settings) { this(1, 1920, settings); }
     Values requestedTarget() {
-        return new Values(wireQualityForPreset(requestedPreset), Math.min(requestedFps, maxFps()), 1);
+        return new Values(wireQualityForPreset(requestedPreset), Math.min(wireFps(requestedFps), maxFps()), 1);
     }
     int reportedPreset() {
-        return !observed || applied.quality == wireQualityForPreset(requestedPreset)
+        return !observed || customBps > 0 || applied.quality == wireQualityForPreset(requestedPreset)
                 ? requestedPreset : presetForWireQuality(applied.quality);
     }
     long beginSelection(Integer preset, Integer fps) {
         return beginSelection(preset, fps, preset == null ? selectedCustomBps() : 0);
     }
     long beginSelection(Integer preset, Integer fps, int bitrateBps) {
+        return beginSelection(preset, fps, bitrateBps, bitrateBps == 0 ? 0 : selectedWidth(),
+                bitrateBps == 0 ? 0 : selectedHeight());
+    }
+    long beginSelection(Integer preset, Integer fps, int bitrateBps, int width, int height) {
         if (bitrateBps != 0 && (bitrateBps < 1000000 || bitrateBps > 500000000)) return -1;
+        if ((width != 0 || height != 0) && (bitrateBps == 0 || width < 2 || height < 2 ||
+                width > 16384 || height > 16384 || ((width | height) & 1) != 0)) return -1;
         // A second tap may update the other field before the first reply arrives.
         boolean editing = pending && pendingPreset >= 0;
         int nextPreset = preset != null ? preset : editing ? pendingPreset : requestedPreset;
         int nextFps = fps != null ? fps : editing ? pendingFps : requestedFps;
-        if (nextPreset < 0 || nextPreset > 4 || !validFrameRate(nextFps)) return -1;
-        long id = begin(new Values(wireQualityForPreset(nextPreset), Math.min(nextFps, maxFps()), 1));
+        if (nextPreset < 0 || nextPreset > 4 || nextFps < 15 || nextFps > 240) return -1;
+        long id = begin(new Values(wireQualityForPreset(nextPreset), Math.min(wireFps(nextFps), maxFps()), 1));
         if (id >= 0) {
             pendingPreset = nextPreset;
             pendingFps = nextFps;
             pendingBps = bitrateBps;
+            pendingWidth = width;
+            pendingHeight = height;
         }
         return id;
     }
@@ -110,7 +138,7 @@ final class RemoteVideoSettings {
         applied=new Values(quality,30,validPreference);
         requestedPreset = settings == null ? presetForWireQuality(quality) : savedPreset(settings);
         requestedFps = settings == null ? 60 : savedFps(settings);
-        selection = new Values(wireQualityForPreset(requestedPreset), requestedFps, validPreference);
+        selection = new Values(wireQualityForPreset(requestedPreset), wireFps(requestedFps), validPreference);
     }
     void setSupported(boolean value){setSupported(value,false);}
     void setSupported(boolean value,boolean highFps){
@@ -140,6 +168,8 @@ final class RemoteVideoSettings {
         if(responseId!=requestId)return;
         if (accepted && pending && pendingPreset >= 0) {
             customBps = pendingBps;
+            customWidth = pendingWidth;
+            customHeight = pendingHeight;
             requestedPreset = pendingPreset;
             requestedFps = pendingFps;
             if (settings != null) settings.edit().putInt(PRESET_KEY, requestedPreset).putInt(FPS_KEY, requestedFps).apply();

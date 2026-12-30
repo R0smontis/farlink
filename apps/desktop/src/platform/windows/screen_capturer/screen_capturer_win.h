@@ -108,6 +108,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Returns true if removing the selected session output reset capture to 0.
   bool UnbindSessionVirtualDisplay(const std::string& display_key = {});
   bool HasCapturedCurrentOutput() const { return frame_generation_.Ready(); }
+  bool AllowsAdditionalOutput(int slot, void* monitor);
   // Query synchronously inside the frame callback, on the delivering thread.
   // This describes the actual frame, independently of service status polling.
   static bool CurrentFrameIsFromSecureDesktop();

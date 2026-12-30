@@ -83,6 +83,71 @@ int main() {
   if (TestIncomingConfirmation() != EXIT_SUCCESS) return EXIT_FAILURE;
 
   {
+    crossdesk::IncomingSessions s;
+    const auto mac = s.Connected("lan/mac", 1);
+    const auto phone = s.Connected("phone", 2);
+    s.SetMedia("lan/mac", true, false);
+    s.SetMedia("phone", true, false);
+    using Delivery = crossdesk::IncomingSessions::VideoDelivery;
+    if (s.PrepareVideoFrame("lan/mac", 0) != Delivery::keyframe ||
+        s.PrepareVideoFrame("phone", 0) != Delivery::keyframe) return EXIT_FAILURE;
+    int primary = 1, virtual_panel = 2, other = 3;
+    if (!s.SelectDisplay("phone", phone, 1, &virtual_panel) ||
+        s.Display("lan/mac") != 0 || s.Display("phone") != 1) return EXIT_FAILURE;
+    if (s.PrepareVideoFrame("phone", 0) != Delivery::skip ||
+        s.PrepareVideoFrame("lan/mac", 0) != Delivery::normal ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::keyframe ||
+        !s.SelectDisplay("phone", phone, 1, &virtual_panel) ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::normal) return EXIT_FAILURE;
+    for (int frame = 0; frame < 1200; ++frame) {
+      if (!s.AcceptsDisplay("lan/mac", 0) || s.AcceptsDisplay("lan/mac", 1) ||
+          s.AcceptsDisplay("phone", 0) || !s.AcceptsDisplay("phone", 1))
+        return EXIT_FAILURE;
+    }
+    if (!s.SelectDisplay("lan/mac", mac, 2, &other) ||
+        s.Display("phone") != 1) return EXIT_FAILURE;
+    if (!s.SelectDisplay("phone", phone, 0, &primary) ||
+        s.Display("lan/mac") != 2) return EXIT_FAILURE;
+    if (!s.SelectDisplay("phone", phone, 2, &other) ||
+        !s.AcceptsDisplay("lan/mac", 2) || !s.AcceptsDisplay("phone", 2))
+      return EXIT_FAILURE;
+    if (s.PrepareVideoFrame("lan/mac", 2) != Delivery::keyframe ||
+        s.PrepareVideoFrame("phone", 2) != Delivery::keyframe ||
+        s.PrepareVideoFrame("lan/mac", 2) != Delivery::normal) return EXIT_FAILURE;
+    const std::vector<std::string> viewers{"lan/mac", "phone"};
+    const auto shared = s.VideoRoutes(viewers);
+    if (shared.size() != 1 || shared.at(2) != viewers) return EXIT_FAILURE;
+    if (!s.SelectDisplay("phone", phone, 1, &virtual_panel)) return EXIT_FAILURE;
+    const auto parallel = s.VideoRoutes(viewers);
+    if (parallel.size() != 2 || parallel.at(1) != std::vector<std::string>{"phone"} ||
+        parallel.at(2) != std::vector<std::string>{"lan/mac"}) return EXIT_FAILURE;
+    s.SetMedia("phone", false, true);
+    if (s.PrepareVideoFrame("phone", 1) != Delivery::skip) return EXIT_FAILURE;
+    const auto solo = s.VideoRoutes(viewers);
+    if (solo.size() != 1 || solo.at(2) != parallel.at(2)) return EXIT_FAILURE;
+    s.SetMedia("phone", true, false);
+    struct Output { void* handle; int width = 1920, height = 1080; };
+    std::vector<Output> displays{{&primary}, {&virtual_panel}, {&other}};
+    s.ReconcileDisplays(displays);
+    if (s.Display("phone") != 1 || s.Display("lan/mac") != 2) return EXIT_FAILURE;
+    if (s.PrepareVideoFrame("phone", 1) != Delivery::keyframe) return EXIT_FAILURE;
+    displays[1].handle = nullptr;
+    s.ReconcileDisplays(displays);
+    if (s.Display("phone") || s.Display("lan/mac") != 2) return EXIT_FAILURE;
+    if (s.PrepareVideoFrame("phone", 1) != Delivery::skip ||
+        s.PrepareVideoFrame("phone", 0) != Delivery::keyframe ||
+        s.PrepareVideoFrame("lan/mac", 2) != Delivery::normal) return EXIT_FAILURE;
+    s.Remove("lan/mac");
+    if (s.PrepareVideoFrame("lan/mac", 2) != Delivery::skip ||
+        s.Display("lan/mac") >= 0) return EXIT_FAILURE;
+    const auto after_disconnect = s.VideoRoutes(viewers);
+    if (after_disconnect.size() != 1 || after_disconnect.at(0) != parallel.at(1))
+      return EXIT_FAILURE;
+    s.Connected("lan/mac", 3);
+    if (s.SelectDisplay("lan/mac", mac, 2, &other) || s.Display("lan/mac")) return EXIT_FAILURE;
+  }
+
+  {
     using Sessions = crossdesk::IncomingSessions;
     Sessions s;
     s.SetAllowMultiControl(false);

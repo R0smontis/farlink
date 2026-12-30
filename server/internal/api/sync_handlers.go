@@ -38,16 +38,10 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	for i := range devices {
 		devices[i].Online = s.hub.IsOnline(devices[i].DeviceID)
 	}
-	ids, err := s.store.RouterIDs(user.ID)
+	ids, online, err := s.onlineWakeRouters(user.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "db_error", "Failed to query routers")
 		return
-	}
-	online := 0
-	for _, id := range ids {
-		if s.hub.IsRouterOnline(id) {
-			online++
-		}
 	}
 	if len(ids) > 0 {
 		// The authenticated roster remains usable if a LAN snapshot is unavailable.

@@ -118,7 +118,9 @@ const char* GuiRuntime::MicrophonePlaybackUnavailable() const {
 }
 
 const char* GuiRuntime::MicrophoneInputUnavailable([[maybe_unused]] bool may_request) {
-  if (const auto* reason = CaptureForegroundUnavailable()) return reason;
+  if (may_request) {
+    if (const auto* reason = CaptureForegroundUnavailable()) return reason;
+  }
 #ifdef __APPLE__
   // Only the visible UI requests permission; FFI calls and delayed readiness
   // must never open an unapproved recording device.
@@ -167,6 +169,9 @@ const char* GuiRuntime::SetSessionMicrophone(const std::shared_ptr<RemoteSession
   if (!CanSendMicrophone(*session)) return "microphone_not_allowed";
   if (!session->supports_microphone_playback_) return "host_playback_unavailable";
   if (!session->host_microphone_allowed_) return "host_microphone_disabled";
+  // Require foreground for the explicit opt-in, not for an ongoing
+  // encrypted stream. Opening the device still rechecks OS permission.
+  if (const auto* error = CaptureForegroundUnavailable()) return error;
   if (const auto* error = MicrophoneInputUnavailable()) return error;
   uint32_t request;
   {
@@ -258,8 +263,8 @@ void GuiRuntime::PollSessionMicrophone() {
   {
     std::unique_lock lock(microphone_mutex_);
     auto& playback = microphone_playback_;
-    if (microphone_playback_allowed_ && (playback.stream || !microphone_cable_.Checked() ||
-                                       microphone_cable_warning_.load() != voice::CableBlock::none)) {
+    if (microphone_playback_allowed_ && !unattended_host_ &&
+        (playback.stream || microphone_cable_warning_.load() != voice::CableBlock::none)) {
       const auto block = microphone_cable_.Poll(SDL_GetTicks(), voice::CheckCableLevels);
       if (microphone_cable_.Checked()) {
         const auto latest = microphone_cable_.Last();
@@ -299,9 +304,7 @@ void GuiRuntime::PollSessionMicrophone() {
       capture = {};
       return;
     }
-    if (const auto* reason = CaptureForegroundUnavailable()) {
-      error = reason;
-    } else if (!CanSendMicrophone(*session)) {
+    if (!CanSendMicrophone(*session)) {
       error = "microphone_not_allowed";
     } else if (!session->host_microphone_allowed_) {
       error = "host_microphone_disabled";

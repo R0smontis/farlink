@@ -205,7 +205,7 @@ bool GuiRuntime::ShellDragScreenPoint(const std::string& remote, int display, fl
            mirrored_drag_bounds_.Resolve(x, y, point);
   }
 #endif
-  return display == selected_display_.load() && devices_.DisplayBoundsAt(display).Resolve(x, y, point);
+  return display == ControllerDisplay(remote) && devices_.DisplayBoundsAt(display).Resolve(x, y, point);
 }
 
 bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
@@ -248,7 +248,10 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
 // Caller holds video_settings_mutex_. Use the same wire tier for initial
 // negotiation and live changes. The stored preference remains unconstrained.
 void GuiRuntime::SyncLiveVideoSettingsLocked(RemoteSession& props, MiniRtcPeerPtr* peer) {
-  if (!peer || !props.video_settings_supported_ || props.media_paused_for_file_only_) return;
+  // A legacy settings request racing the first v2 subscription can
+  // overwrite its custom frame rate or resolution with a fixed tier.
+  if (!peer || props.preview_subscription_supported_ || !props.video_settings_supported_ ||
+      props.media_paused_for_file_only_) return;
   const bool throttled = RelayQuality::Throttled(props);
   const auto preset = throttled ? RelayQuality::kPreset
       : ClampVideoQualityPreset(props.video_quality_preset_.load());
@@ -463,6 +466,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (viewer && source_id == viewer->control_data_label_) {
       const auto msg = nlohmann::json::parse(json_str, nullptr, false);
       if (msg.is_object() && msg.value("type", nlohmann::json{}) == "host_disconnect") {
+        viewer->host_restarting_.store(false, std::memory_order_release);
         viewer->host_disconnected_.store(true, std::memory_order_release);
         LOG_INFO("Remote host explicitly disconnected controller: id={}", remote_id);
         return;
@@ -470,12 +474,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
   }
   if (json_str.find("\"host_restarting\"") != std::string::npos) {
-    if (viewer && source_id == viewer->control_data_label_) {
+    if (viewer && source_id == viewer->control_data_label_ &&
+        !viewer->closing_ && viewer->connection_established_ && !viewer->host_disconnected_ &&
+        !viewer->host_restarting_ && json_str.size() <= 512) {
       if (const auto notice = updates::ParseHostRestartingMessage(json_str)) {
         viewer->host_restart_retry_after_ms_.store(notice->retry_after_ms,
                                                    std::memory_order_relaxed);
         viewer->host_restart_window_ms_.store(notice->window_ms,
                                               std::memory_order_relaxed);
+        viewer->host_restart_notice_ns_.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(),
+            std::memory_order_relaxed);
         viewer->host_restarting_.store(true, std::memory_order_release);
         LOG_INFO("Remote host announced update restart: id={}, retry_after_ms={}, window_ms={}",
                  remote_id, notice->retry_after_ms, notice->window_ms);
@@ -702,15 +712,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const double delta = gesture.value("delta", 0.0);
         const double dx = gesture.value("dx", 0.0);
         const double dy = gesture.value("dy", 0.0);
-        int display_id = runtime->selected_display_.load();
-        if (gesture.contains("display_id") &&
-            gesture["display_id"].is_number_integer()) {
-          display_id = gesture["display_id"].get<int>();
-        }
-        auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
-        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
-          bounds = runtime->devices_.DisplayBoundsAt(0);
-        }
+        const int display_id = runtime->ControllerDisplay(remote_id);
+        if (gesture.contains("display_id") && gesture["display_id"] != display_id) return;
+        const auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
+        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
         const int sx = bounds.left +
             static_cast<int>(std::lround(nx * (std::max)(1, bounds.right - bounds.left - 1)));
         const int sy = bounds.top +
@@ -796,7 +801,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
               if (bounds.right <= bounds.left ||
                   bounds.bottom <= bounds.top) {
                 bounds = runtime->devices_.DisplayBoundsAt(
-                    runtime->selected_display_.load());
+                    runtime->ControllerDisplay(remote_id));
               }
               if (bounds.right <= bounds.left ||
                   bounds.bottom <= bounds.top) {
@@ -1517,7 +1522,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     return InputOutcome::ignored;
   }
 
-  const int display = selected_display_.load();
+  const int display = ControllerDisplay(remote_id);
   if (is_server_mode_ && remote_action.type == ControlType::mouse) {
     std::lock_guard lock(remote_pointer_input_mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -1540,8 +1545,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     const bool keyed = remote_action.type == ControlType::select_display_source;
     const int slot = keyed ? remote_action.resolution_change.display_id : remote_action.d;
     const int ret = devices_.SwitchDisplay(
-        slot, keyed ? &remote_action.resolution_change.display_key : nullptr);
-    if (ret == 0) selected_display_ = slot;
+        remote_id, slot, keyed ? &remote_action.resolution_change.display_key : nullptr);
     if (keyed) {
       RemoteAction reply{};
       reply.type = ControlType::display_source_status;

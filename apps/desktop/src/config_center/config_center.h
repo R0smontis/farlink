@@ -187,9 +187,14 @@ class ConfigCenter {
     Mode mode = Mode::direct;
     std::string host;
     int port = 0;
+    // An unattended Windows host gets only the route choice. Never publish
+    // a user's HTTP/SOCKS endpoint or PAC to the machine account.
+    bool service_system_routes = false;
+    bool BypassTunnels() const { return mode == Mode::direct && !service_system_routes; }
     bool IsValid() const;
     bool operator==(const NetworkProxy& other) const {
-      return mode == other.mode && host == other.host && port == other.port;
+      return mode == other.mode && host == other.host && port == other.port &&
+             service_system_routes == other.service_system_routes;
     }
   };
   NetworkProxy GetNetworkProxy() const;

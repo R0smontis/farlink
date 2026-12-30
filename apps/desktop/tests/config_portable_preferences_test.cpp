@@ -166,6 +166,32 @@ void TestHeadlessVirtualDisplay(const fs::path& dir) {
          "failed config save enabled headless provisioning");
 }
 
+void TestProxyRouteHandoff(const fs::path& dir) {
+  fs::create_directories(dir);
+  ConfigCenter gui((dir / "gui.ini").string());
+  const auto service = dir / "machine.ini";
+  using Proxy = ConfigCenter::NetworkProxy;
+  for (const Proxy& proxy : {Proxy{}, Proxy{Proxy::Mode::system, {}, 0},
+          Proxy{Proxy::Mode::http, "local-proxy.example", 8118},
+          Proxy{Proxy::Mode::socks5, "local-proxy.example", 1080}, Proxy{}}) {
+    Expect(gui.SetNetworkProxy(proxy) == 0, "could not change network route");
+    const auto shared = gui.ExportSharedHostConfig();
+    Expect(shared.find("local-proxy.example") == std::string::npos &&
+           shared.find("network_proxy_host") == std::string::npos,
+           "shared a per-user proxy endpoint");
+    Write(service, shared);
+    const auto machine = ConfigCenter(service.string()).GetNetworkProxy();
+    Expect(machine.host.empty() && machine.port == 0 &&
+           machine.BypassTunnels() == (proxy.mode == Proxy::Mode::direct),
+           "machine lost the local direct-route choice");
+    Expect(gui.ApplySharedHostConfig(shared) == 0 && gui.GetNetworkProxy() == proxy,
+           "machine config overwrote user proxy");
+  }
+  Write(service, "[Settings]\nshared_identity_config_version=1\n");
+  Expect(ConfigCenter(service.string()).GetNetworkProxy().BypassTunnels(),
+         "old unattended profile did not inherit the direct mode default");
+}
+
 void TestHostedFilePermission(const fs::path& dir) {
   fs::create_directories(dir);
   const auto path = dir / "config.ini";
@@ -548,6 +574,7 @@ int main() {
     TestLanWakeMacSharing(temp.path / "wake-sharing");
     TestLocalDesktopPreferences(temp.path / "local-preferences");
     TestHeadlessVirtualDisplay(temp.path / "headless-display");
+    TestProxyRouteHandoff(temp.path / "network-route");
     TestHostedFilePermission(temp.path / "host-file-permission");
     TestMigrationAndFiles(temp.path / "migrate");
     TestInvalidAndAtomic(temp.path / "invalid");

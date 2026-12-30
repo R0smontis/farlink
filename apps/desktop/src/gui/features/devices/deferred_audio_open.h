@@ -13,7 +13,7 @@
 
 namespace crossdesk {
 
-// Only the first device open runs off the receive loop. Once open, PCM goes
+// Slow device open/retirement runs off the receive loop. Once open, PCM goes
 // straight to the existing SDL streams. Enqueue, Forget and completion all
 // use the caller's audio delivery lock, so muting a peer also revokes any
 // audio it submitted while the driver was starting.
@@ -21,7 +21,7 @@ class DeferredAudioOpen {
  public:
   using Frames = std::unordered_map<std::string, std::deque<std::string>>;
 
-  ~DeferredAudioOpen() { Join(); }
+  ~DeferredAudioOpen() { Join(); JoinClose(); }
   bool pending() const { return pending_; }
 
   template <class Open, class Ready>
@@ -32,6 +32,9 @@ class DeferredAudioOpen {
     pending_ = true;
     try {
       worker_ = std::thread([this, &delivery, open, ready] {
+        // At most one retiring device: wait for its driver here, never
+        // from Start() while the receive thread holds the delivery lock.
+        JoinClose();
         const auto device = open();
         std::lock_guard guard(delivery);
         pending_ = false;
@@ -42,6 +45,19 @@ class DeferredAudioOpen {
       return false;
     }
     return true;
+  }
+
+  // The device has already been detached under the delivery lock. The
+  // closer owns only its handles and must never reenter the session manager.
+  template <class Close>
+  void Retire(Close close) {
+    if (!pending_ && !closer_.joinable()) {
+      try {
+        closer_ = std::thread(close);
+        return;
+      } catch (const std::system_error&) {}
+    }
+    close();
   }
 
   void Enqueue(const std::string& peer, const char* pcm, size_t bytes) {
@@ -64,15 +80,20 @@ class DeferredAudioOpen {
       frames_.clear();
     }
     Join();
+    JoinClose();
   }
 
  private:
+  void JoinClose() {
+    if (closer_.joinable()) closer_.join();
+  }
   void Join() {
     if (worker_.joinable()) worker_.join();
   }
   bool pending_ = false;
   Frames frames_;
   std::thread worker_;
+  std::thread closer_;
 };
 
 }  // namespace crossdesk

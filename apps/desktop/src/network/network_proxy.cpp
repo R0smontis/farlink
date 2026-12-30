@@ -236,9 +236,14 @@ ProxyRoute ResolveProxy(const ConfigCenter::NetworkProxy& proxy, std::string_vie
 
 MiniRtcProxyMode ApplySignalingProxy(MiniRtcPeerPtr* peer, const ConfigCenter::NetworkProxy& proxy,
                                      std::string_view address, int port) {
-  if (proxy.mode == Mode::direct) return MiniRtcProxyDirect;
+  // A PAC returning DIRECT still follows the system's interface policy.
+  // Only the user's explicit "no proxy" selection excludes tunnel adapters.
+  if (MiniRtcSetBypassTunnels(peer, proxy.BypassTunnels()) != 0)
+    return kUnavailable;
   ProxyRoute route{kUnavailable};
-  if (proxy.mode != Mode::system) {
+  if (proxy.mode == Mode::direct) {
+    route = {};
+  } else if (proxy.mode != Mode::system) {
     route = Endpoint(proxy.host, proxy.port, proxy.mode);
   } else {
     MiniRtcSignalServerAddress parsed{};

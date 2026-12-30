@@ -223,6 +223,10 @@ void main() {
       expect(popup.item('120 帧', quality)['checked'], true);
       final custom = popup.item('自定义帧率', quality);
       expect(popup.item('自定义帧率', custom)['type'], 'slider');
+      expect(popup.item('自定义帧率', custom)['commitOnRelease'], isTrue);
+      final bitrate = popup.item('自定义码率', quality);
+      expect(popup.item('码率', bitrate)['commitOnRelease'], isTrue);
+      expect(popup.item('小窗不透明度', smallWindow)['commitOnRelease'], isNull);
       expect(find.text('画质'), findsNothing);
       await popup.finish(tester, selected: popup.item('165', custom)['id']);
       expect(popup.controller.fps, [165]);

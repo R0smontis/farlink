@@ -30,6 +30,15 @@ std::pair<std::string, unsigned> ParseEndpoint(const std::string& value,
                                                unsigned default_port);
 bool IsIpAddress(const std::string& value);
 std::string NormalizeAddress(const std::string& value);
+inline bool MatchesIpFamily(const std::string& address, unsigned port, int family) {
+  if (!family) return true;
+  try {
+    const auto ip = ParseEndpoint(address, port).first;
+    return family == (ip.find(':') == std::string::npos ? 4 : 6);
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 std::string FormatEndpoint(const std::string& address, unsigned port);
 inline constexpr char kAllInterfaces[] = "::";
 #ifndef _WIN32

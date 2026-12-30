@@ -112,7 +112,7 @@ class GuiRuntime {
   bool UnmuteCableInputFromSettings();
 #endif
   std::map<std::string, std::weak_ptr<PeerEventHandler>> microphone_secure_routes_;
-  std::atomic<bool> microphone_playback_allowed_{false};
+  std::atomic<bool> microphone_playback_allowed_{true};
   std::atomic<uint64_t> suppress_system_audio_until_ms_{0};
   std::string control_data_label_ = "control";
 };

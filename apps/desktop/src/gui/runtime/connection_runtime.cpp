@@ -81,9 +81,8 @@ bool GuiRuntime::HasActiveSession() {
 
 void GuiRuntime::ApplyTrueColorToSession(RemoteSession& props, bool enabled) {
   props.true_color_444_ = enabled;
-  devices_.SetTrueColorEnabled(enabled);  // Shared capture source for outgoing encoders.
-  // Controller intent belongs to this peer. Shared host capture follows the
-  // host preference, even when a different outgoing session requests 4:2:0.
+  // Do not change this computer's capture mode when it is also a host.
+  // The local viewer's choice applies only to the new outgoing peer.
   if (!props.peer_) {
     props.params_.video_chroma_format = enabled && LocalTrueColorPlaybackAvailable()
         ? MiniRtcVideoChromaFormat::Yuv444 : MiniRtcVideoChromaFormat::Yuv420;
@@ -91,7 +90,7 @@ void GuiRuntime::ApplyTrueColorToSession(RemoteSession& props, bool enabled) {
 }
 
 bool GuiRuntime::HostTrueColorReady() const {
-  return config_center_ && config_center_->IsVideoTrueColor444() && MiniRtcCanEncodeHevc444();
+  return MiniRtcCanEncodeHevc444();
 }
 
 bool GuiRuntime::LocalTrueColorPlaybackAvailable() const {
@@ -236,7 +235,10 @@ void GuiRuntime::HandlePendingRejoins() {
     // cache (for example, a newly added DeskHub device). A failed presence
     // probe has no auth callback and would leave the prompt validating forever.
     ConnectTo(props->remote_id_, props->remote_password_,
-              props->remember_password_, true, props->wall_managed_.load());
+              props->remember_password_, true, props->wall_managed_.load(),
+              {props->true_color_444_, std::nullopt, props->watch_only_.load(),
+               props->view_only_locked_.load(), props->media_paused_for_file_only_.load(),
+               props->hdr_enabled_.load(), props->ice_ip_family_});
   }
 }
 
@@ -290,7 +292,7 @@ void GuiRuntime::HandleP2pRetries() {
               session->wall_managed_.load(),
               {session->true_color_444_, std::nullopt, session->watch_only_.load(),
                session->view_only_locked_.load(), session->media_paused_for_file_only_.load(),
-               session->hdr_enabled_.load()});
+               session->hdr_enabled_.load(), session->ice_ip_family_});
   }
 }
 
@@ -597,6 +599,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   props->streaming_ = false;
   props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionClosed);
   std::shared_ptr<std::vector<unsigned char>> frame_snapshot;
+  VideoRenderer::Snapshot read_snapshot;
   int video_width = 0;
   int video_height = 0;
   const auto preview_mode = config_center_->GetRemotePreviewMode();
@@ -615,15 +618,12 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
       video_width = props->thumbnail_width_;
       video_height = props->thumbnail_height_;
     }
+    read_snapshot = std::move(props->thumbnail_snapshot_);
   }
   auto native_renderer = props->GetVideoRenderer();
-  if (preview_mode == RemotePreviewMode::Screenshot && !frame_snapshot && native_renderer) {
-    auto native_snapshot = std::make_shared<std::vector<unsigned char>>();
-    if (native_renderer->CopyLatestNv12(props->remote_id_,
-                                        native_snapshot.get(), &video_width,
-                                        &video_height)) {
-      frame_snapshot = std::move(native_snapshot);
-    }
+  if (preview_mode == RemotePreviewMode::Screenshot && !frame_snapshot && !read_snapshot &&
+      native_renderer) {
+    read_snapshot = native_renderer->PinLatestNv12(props->remote_id_);
   }
 
   if (native_renderer) {
@@ -652,9 +652,21 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   props->remember_password_ = false;
   const auto queued_at = std::chrono::steady_clock::now();
   session_cleanup_tasks_[props->remote_id_] = session_cleanup_queue_.PostTask(
-      [props, peer, frame_snapshot, wallpaper, video_width, video_height, platform,
+      [props, peer, frame_snapshot, read_snapshot = std::move(read_snapshot), wallpaper,
+       video_width, video_height, platform,
        wake_mac_address, remember_password, password, thumbnail = thumbnail_, queued_at]() mutable {
         if (props->peer_events_) props->peer_events_->Deactivate();
+        // GPU readback may wait for a driver fence; CPU conversion is also
+        // expensive at 4K. Neither belongs on the UI or ICE callback thread.
+        if (read_snapshot && !frame_snapshot && thumbnail && props->was_connected_) {
+          auto pixels = std::make_shared<std::vector<unsigned char>>();
+          if (read_snapshot(pixels.get(), &video_width, &video_height)) {
+            frame_snapshot = std::move(pixels);
+          } else {
+            video_width = video_height = 0;
+          }
+        }
+        read_snapshot = {};
         if (peer && !props->lan_session_) {
           LOG_INFO("Background leave connection");
           MiniRtcLeaveConnection(peer, props->remote_id_.c_str());
@@ -927,6 +939,7 @@ void GuiRuntime::ResetRemoteSessionResources(
     props->front_frame_.reset();
     props->back_frame_.reset();
     props->thumbnail_frame_.reset();
+    props->thumbnail_snapshot_ = {};
     props->wallpaper_preview_.reset();
     props->wallpaper_assembler_.Reset();
     props->thumbnail_width_ = 0;
@@ -1116,8 +1129,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
         props->params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
         props->params_.disable_receiver_padding_probing = config_center_->IsReceiverPaddingProbingDisabled();
-        ApplyTrueColorToSession(*props, media.true_color ? *media.true_color :
-            config_center_->IsVideoTrueColor444());
+        ApplyTrueColorToSession(*props, media.true_color.value_or(true));
+        props->ice_ip_family_ = media.ip_family;
         props->params_.user_id = props->local_id_.c_str();
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();
@@ -1134,6 +1147,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           LOG_INFO("Create peer instance failed");
           return -1;
         }
+        MiniRtcSetIceIpFamily(props->peer_, props->ice_ip_family_);
         network::ApplySignalingProxy(props->peer_, config_center_->GetNetworkProxy(),
                                      props->params_.signal_server_ip, props->params_.signal_server_port);
 

@@ -9,6 +9,15 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class DisplayInviteTest {
+    @Test public void panelModeRetainsPixelsAndRejectsInvalidTimings() {
+        assertTrue(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(3200, 1440, 120)));
+        assertTrue(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(3200, 2136, 144)));
+        assertFalse(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(3200, 1439, 120)));
+        assertFalse(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(10240, 4320, 120)));
+        assertFalse(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(3200, 1440, 0)));
+        assertFalse(FarlinkMobilePlugin.VirtualDisplays.nativeMode(List.of(3200.0, 1440, 120)));
+    }
+
     @Test public void trustOnlyCannotUsePasswordsOrLan() {
         var args = new HashMap<String, Object>();
         args.put("accountTrustOnly", true);

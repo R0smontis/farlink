@@ -48,7 +48,8 @@ class SessionVirtualDisplayWin {
   // The device is the UTF-8 GDI source name (including the \\.\ prefix).
   // The key identifies that source and its single target for SwitchToKeyed.
   bool Create(std::string* out_display_device, std::string* out_display_key,
-              std::string* out_error);
+              std::string* out_error,
+              super_screen_policy::Mode mode = {1920, 1080, 60});
   bool ReleaseKey(const std::string& display_key, std::string* out_error);
   bool Release(std::string* out_error);
   size_t ActiveCount() const { return entries_.size(); }

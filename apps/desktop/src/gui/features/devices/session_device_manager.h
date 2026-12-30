@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,9 +23,10 @@
 #include <vector>
 
 #include <remote_action.h>
+#include "minirtc.h"
 
 #include "common/screen_lock_monitor.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
 #include "deferred_audio_open.h"
 #endif
 #include "device_controller.h"
@@ -74,6 +76,7 @@ public:
     cursor_capture_dirty_.store(true, std::memory_order_relaxed);
 #if defined(_WIN32) || defined(__APPLE__)
     capture_chroma_dirty_.store(true, std::memory_order_release);
+    display_routes_dirty_.store(true, std::memory_order_release);
 #endif
   }
   void DestroyDevices();
@@ -177,7 +180,8 @@ public:
   bool SendKeyboardCommand(int key_code, bool is_down, uint32_t scan_code,
                            bool extended);
   bool SendMouseCommand(const RemoteAction &action, int selected_display);
-  int SwitchDisplay(int display_id, const std::string* expected = nullptr);
+  int SwitchDisplay(const std::string& controller, int display_id,
+                    const std::string* expected = nullptr);
   InputOutcome ResetToInitialDisplay();
   size_t HostVideoStreamCount() const;
   uint8_t SessionVirtualLimit() const { return session_virtual_slots_.load(); }
@@ -232,7 +236,7 @@ private:
                                 int fps, bool from_secure_desktop);
 
   GuiRuntime &owner_;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
   DeferredAudioOpen audio_start_;
 #endif
   uint32_t output_device_ = 0;
@@ -245,6 +249,10 @@ private:
   std::chrono::steady_clock::time_point next_audio_output_retry_{};
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
+  uint64_t ForwardDisplayFrame(const std::string& stream_id,
+                               MiniRtcVideoFrame& frame, bool keyframe,
+                               std::chrono::steady_clock::time_point now);
+
   ScreenSharingPower screen_sharing_power_;
   std::string last_announced_capture_backend_;
   std::atomic<bool> cursor_capture_dirty_{true};
@@ -299,6 +307,7 @@ private:
     uint32_t id = 0;
     bool create = false;
     std::string key;
+    super_screen_policy::Mode mode{1920, 1080, 60};
   };
   void EnsureSessionVirtualWorkerLocked();
   void RunSessionVirtualWorker();
@@ -326,7 +335,22 @@ private:
   int service_mouse_x_ = 0, service_mouse_y_ = 0;
 #endif
 #if defined(_WIN32) || defined(__APPLE__)
+  struct AdditionalDisplay;
+  struct CaptureFormat {
+    int short_edge = 0;
+    bool true_color = false;
+    bool hdr = false;
+    bool desktop_mapping = true;
+  };
+  CaptureFormat CaptureFormatFor(const std::vector<std::string>& controllers);
+  void ApplyCaptureFormat(ScreenCapturer* capturer, const CaptureFormat& format);
   void RefreshCaptureChroma(const std::vector<std::string>& controllers);
+  void UpdateAdditionalDisplays(const std::vector<std::string>& controllers);
+  void StopAdditionalDisplays();
+  std::unordered_map<int, std::shared_ptr<AdditionalDisplay>> additional_displays_;
+  std::atomic<bool> display_routes_dirty_{true};
+  std::chrono::steady_clock::time_point next_output_check_{};
+  std::mutex display_selection_mutex_;
   std::atomic<bool> capture_chroma_dirty_{true};
   std::chrono::steady_clock::time_point next_capture_chroma_probe_{};
 #endif

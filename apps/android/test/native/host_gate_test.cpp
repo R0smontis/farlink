@@ -78,6 +78,33 @@ int main() {
       assert(stopped.Stop().token == 42);
     }
 
+    Gate subscribed;
+    assert(subscribed.Connect(lan, 2, "controller"));
+    subscribed.Receive(lan, 2, kControlStream, handshake);
+    auto sub = PreviewSubscription::Interactive(2, 90, 1, true);
+    sub.version = 2;
+    sub.request_id = 42;
+    sub.width = 1920;
+    sub.height = 1080;
+    sub.custom_frame_rate = 75;
+    sub.max_bitrate_bps = 22'000'000;
+    subscribed.Receive(lan, 2, kControlStream, sub.ToJson().dump());
+    assert(!subscribed.Take().video);
+    subscribed.OpenInput(false);
+    subscribed.Receive(lan, 2, kControlStream, sub.ToJson().dump());
+    auto request = subscribed.Take().video;
+    assert(request && request->width == 1920 && request->height == 1080 &&
+           request->frame_rate == 75 && request->bitrate == 22'000'000);
+    --sub.request_id;
+    subscribed.Receive(lan, 2, kControlStream, sub.ToJson().dump());
+    subscribed.Receive(lan, 2, kControlStream, settings);
+    assert(!subscribed.Take().video);
+    sub.request_id = 43;
+    sub.fps = 0;
+    sub.audio = false;
+    subscribed.Receive(lan, 2, kControlStream, sub.ToJson().dump());
+    assert(subscribed.Take().video->paused && !subscribed.AudioPeer().token);
+
     Gate media;
     assert(media.Connect(lan, 1, "controller"));
     media.Receive(lan, 1, kControlStream, handshake);

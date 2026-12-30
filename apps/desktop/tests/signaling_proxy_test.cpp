@@ -5,6 +5,7 @@
 #include <future>
 #include <iostream>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace std::chrono_literals;
@@ -16,7 +17,55 @@ void Await(asio::io_context& io, std::future<T> operation) {
   io.run_for(2s);
   if (operation.wait_for(0s) != std::future_status::ready)
     throw std::runtime_error("loopback proxy timed out");
-  operation.get();
+  (void)operation.get();
+}
+
+void CheckDirect(bool bypass_tunnels) {
+  asio::io_context io;
+  tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+  tcp::socket socket(io);
+  auto client = std::make_shared<minirtc::WsClient>([](const std::string&) {}, [](WsStatus) {});
+  client->SetProxy(MiniRtcProxyDirect, "", 0, bypass_tunnels);
+  const auto port = std::to_string(listener.local_endpoint().port());
+  if (client->Connect("wss://127.0.0.1:" + port + "/session") != 0)
+    throw std::runtime_error("failed to start direct signaling");
+  Await(io, listener.async_accept(socket, asio::use_future));
+  std::array<unsigned char, 2> hello{};
+  Await(io, asio::async_read(socket, asio::buffer(hello), asio::use_future));
+  if (hello[0] != 0x16 || hello[1] != 0x03)
+    throw std::runtime_error("direct signaling lost TLS");
+  client->Shutdown();
+}
+
+void CheckDirectFallback() {
+  asio::io_context io;
+  tcp::socket unavailable(io);
+  asio::error_code error;
+  unavailable.open(tcp::v6(), error);
+  if (error) return;  // IPv4-only test host.
+  unavailable.bind({asio::ip::address_v6::loopback(), 0}, error);
+  if (error) return;
+  tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+  const auto first = unavailable.local_endpoint();  // Bound, deliberately not listening.
+  const std::vector<tcp::endpoint> addresses{first, first, listener.local_endpoint()};
+  minirtc::route::DirectTargets targets(tcp::resolver::results_type::create(
+      addresses.begin(), addresses.end(), "example.invalid", "443"));
+  tcp::socket socket(io);
+  tcp::endpoint endpoint;
+  if (!targets.OpenNext(socket, endpoint, error) || endpoint != first || !targets.HasNext())
+    throw std::runtime_error("unexpected direct address order");
+  unsigned callbacks = 0;
+  targets.Connect(socket, endpoint, [&](asio::error_code result) {
+    if (!result || ++callbacks != 1 || !targets.OpenNext(socket, endpoint, result) ||
+        endpoint != listener.local_endpoint())
+      throw std::runtime_error("direct connection failed to switch address families");
+    targets.Connect(socket, endpoint, [&](asio::error_code retry) {
+      if (retry || ++callbacks != 2 || socket.remote_endpoint() != listener.local_endpoint())
+        throw std::runtime_error("direct connection did not recover");
+    });
+  });
+  io.run_for(4s);
+  if (callbacks != 2) throw std::runtime_error("direct connection fallback timed out");
 }
 
 void CheckTunnel(MiniRtcProxyMode mode) {
@@ -56,9 +105,12 @@ void CheckTunnel(MiniRtcProxyMode mode) {
 int main() {
   MiniRtcConfigureLogging(MiniRtcLogOff, [](const MiniRtcLogRecord*, void*) {}, nullptr);
   try {
+    CheckDirect(false);
+    CheckDirect(true);
+    CheckDirectFallback();
     CheckTunnel(MiniRtcProxyHttp);
     CheckTunnel(MiniRtcProxySocks5);
-    std::cout << "HTTP CONNECT and SOCKS5 signaling handshakes passed on loopback\n";
+    std::cout << "Direct, HTTP CONNECT and SOCKS5 signaling handshakes passed on loopback\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

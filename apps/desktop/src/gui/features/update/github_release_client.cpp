@@ -9,9 +9,14 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <curl/curl.h>
 #include <openssl/evp.h>
 
+#include "direct_route.h"
 #include "network/network_proxy.h"
 
 namespace crossdesk::updates {
@@ -86,12 +91,37 @@ bool RateLimitReached(CURL* client) {
 
 size_t CurlHeaderLocation(char* data, size_t size, size_t count, void* context);
 
+// Apply the same per-destination policy on every download redirect and
+// IPv4/IPv6 attempt. CURL_SOCKET_BAD lets curl try another resolved address.
+curl_socket_t OpenDirectSocket(void*, curlsocktype purpose, curl_sockaddr* address) {
+  if (!address || purpose != CURLSOCKTYPE_IPCXN) return CURL_SOCKET_BAD;
+  const auto fd = ::socket(address->family, address->socktype, address->protocol);
+  if (fd == CURL_SOCKET_BAD) return CURL_SOCKET_BAD;
+  try {
+    if (minirtc::route::PrepareTcp(minirtc::route::Enumerate(), fd,
+                                   &address->addr, address->addrlen))
+      return fd;
+  } catch (...) {
+    // Don't unwind through the libcurl callback.
+  }
+#ifdef _WIN32
+  closesocket(fd);
+#else
+  close(fd);
+#endif
+  return CURL_SOCKET_BAD;
+}
+
 bool ConfigureRoute(CURL* client, std::string_view url, const ConfigCenter::NetworkProxy& proxy) {
   const auto route = network::ResolveProxy(proxy, url);
   if (route.mode == MiniRtcProxyUnavailable) return false;
   // Do not let process environment bypass an explicit route or implicitly
   // override the in-app choice to connect directly.
-  if (route.mode == MiniRtcProxyDirect) return curl_easy_setopt(client, CURLOPT_PROXY, "") == CURLE_OK;
+  if (route.mode == MiniRtcProxyDirect) {
+    if (curl_easy_setopt(client, CURLOPT_PROXY, "") != CURLE_OK) return false;
+    return !proxy.BypassTunnels() ||
+           curl_easy_setopt(client, CURLOPT_OPENSOCKETFUNCTION, OpenDirectSocket) == CURLE_OK;
+  }
   const std::string endpoint = route.host + ':' + std::to_string(route.port);
   return curl_easy_setopt(client, CURLOPT_PROXY, endpoint.c_str()) == CURLE_OK &&
          curl_easy_setopt(client, CURLOPT_PROXYTYPE, route.mode == MiniRtcProxySocks5

@@ -176,6 +176,22 @@ CREATE TABLE IF NOT EXISTS routers (
 	UNIQUE (user_id, identity)
 );
 
+-- A router reserves one MAC. Only the matching account (or the local
+-- server administrator) can approve the exact request. Deleting the device
+-- invalidates approval without giving its MAC back to the primary account.
+CREATE TABLE IF NOT EXISTS router_wake_assignments (
+	router_id TEXT NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
+	mac TEXT NOT NULL,
+	request_id TEXT NOT NULL UNIQUE,
+	account TEXT NOT NULL,
+	user_id INTEGER,
+	device_id TEXT,
+	public_key TEXT,
+	PRIMARY KEY (router_id, mac),
+	FOREIGN KEY (user_id, device_id) REFERENCES account_devices(user_id, device_id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_router_wake_user ON router_wake_assignments(user_id,device_id);
+
 CREATE TABLE IF NOT EXISTS router_lan_hosts (
 	router_id TEXT NOT NULL REFERENCES routers(id) ON DELETE CASCADE,
 	mac TEXT NOT NULL,

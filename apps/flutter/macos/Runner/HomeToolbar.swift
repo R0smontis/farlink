@@ -109,11 +109,16 @@ private final class HomeToolbarButton: NSButton {
 private final class HomeToolbar: NSView, NSPopoverDelegate {
   private let channel: FlutterMethodChannel
   private let model = HomeToolbarModel()
+  private let material = NSVisualEffectView(frame: .zero)
   private let controls = NSView(frame: NSRect(x: 0, y: 0, width: 168, height: 36))
   private var buttons = [HomeToolbarButton]()
   private var popover: NSPopover?
   private var trackingMenu: NSMenu?
   private var selectedTool: HomeTool?
+  private weak var observedWindow: NSWindow?
+  private static let keyChanges = [
+    NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+  ]
   private var trackingPress = false
   private var hoveredTool: HomeTool?
   private var selection: String?
@@ -161,31 +166,28 @@ private final class HomeToolbar: NSView, NSPopoverDelegate {
   }
 
   private func installMaterial() {
-    #if compiler(>=6.2)
-    if #available(macOS 26.0, *) {
-      let glass = NSGlassEffectView(frame: bounds)
-      glass.cornerRadius = bounds.height / 2
-      glass.style = .regular
-      glass.contentView = controls
-      addSubview(glass)
-      return
-    }
-    #endif
-    let effect = NSVisualEffectView(frame: bounds)
-    effect.material = .headerView
-    effect.blendingMode = .withinWindow
-    effect.wantsLayer = true
-    effect.layer?.cornerRadius = bounds.height / 2
-    effect.layer?.masksToBounds = true
-    effect.layer?.borderWidth = 0.5
-    effect.layer?.borderColor = NSColor.separatorColor.cgColor
-    effect.addSubview(controls)
-    addSubview(effect)
+    // Flutter reorders the container for every frame in every window.
+    // NSGlassEffectView registers more AppKit observers on each same-window
+    // move, even when the button strip itself is unchanged. NSVisualEffectView
+    // keeps a stable registration set under the same lifecycle.
+    material.frame = bounds
+    material.autoresizingMask = [.width, .height]
+    material.material = .headerView
+    material.blendingMode = .withinWindow
+    material.wantsLayer = true
+    material.layer?.cornerRadius = bounds.height / 2
+    material.layer?.masksToBounds = true
+    material.layer?.borderWidth = 0.5
+    material.addSubview(controls)
+    addSubview(material)
   }
 
   override func viewWillMove(toWindow newWindow: NSWindow?) {
-    if window !== newWindow {
-      NotificationCenter.default.removeObserver(self)
+    if let previous = observedWindow, previous !== newWindow {
+      for name in Self.keyChanges {
+        NotificationCenter.default.removeObserver(self, name: name, object: previous)
+      }
+      observedWindow = nil
       dismiss()
       setHover(nil)
     }
@@ -194,8 +196,12 @@ private final class HomeToolbar: NSView, NSPopoverDelegate {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    guard let window else { return }
-    for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+    // Flutter can reinsert the platform-view container into the same
+    // window on every presentation. Register once per window, otherwise
+    // NotificationCenter grows with every frame and stalls the main thread.
+    guard let window, observedWindow !== window else { return }
+    observedWindow = window
+    for name in Self.keyChanges {
       NotificationCenter.default.addObserver(self, selector: #selector(tint),
                                              name: name, object: window)
     }
@@ -266,6 +272,7 @@ private final class HomeToolbar: NSView, NSPopoverDelegate {
     // The artwork already carries the active 60% ink. A transient popover
     // can take key focus without the user leaving the main window.
     let ink: NSColor = model.state.dark ? .white : .black
+    material.layer?.borderColor = ink.withAlphaComponent(model.state.dark ? 0.21 : 0.13).cgColor
     let active = window?.isKeyWindow == true || selectedTool != nil
     for button in buttons {
       button.isEnabled = interactive

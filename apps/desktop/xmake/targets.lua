@@ -930,7 +930,7 @@ function setup_targets()
         add_includedirs("deps/submodules/minirtc/src/api", "deps/submodules/minirtc/src/ws")
         add_files("apps/desktop/tests/signaling_proxy_test.cpp")
         if is_os("windows") then
-            add_syslinks("ws2_32", "crypt32")
+            add_syslinks("ws2_32", "crypt32", "iphlpapi")
         elseif is_os("macosx") then
             add_frameworks("Security", "CoreFoundation")
         end
@@ -942,11 +942,11 @@ function setup_targets()
         add_defines("ASIO_STANDALONE")
         add_packages("asio", "openssl3", "cpp-httplib", "nlohmann_json")
         add_deps("config_center", "minirtc")
-        add_includedirs("apps/desktop/src", "apps/desktop/src/gui")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "deps/submodules/minirtc/src/ws")
         add_files("apps/desktop/tests/server_tls_trust_test.cpp",
             "apps/desktop/src/gui/runtime/account_sync_client.cpp")
         if is_os("windows") then
-            add_syslinks("ws2_32", "crypt32")
+            add_syslinks("ws2_32", "crypt32", "iphlpapi")
         elseif is_os("macosx") then
             add_frameworks("Security", "CoreFoundation")
         end
@@ -1299,6 +1299,17 @@ function setup_targets()
         add_files("apps/desktop/tests/super_screen_test.cpp")
 
     if is_os("windows") then
+        target("core_video_bridge_test")
+            set_kind("binary")
+            set_default(false)
+            set_languages("c++20")
+            add_defines("NOMINMAX")
+            add_includedirs("apps/desktop/src", "apps/desktop/src/gui",
+                "core/farlink_core/include", "core/farlink_core/src",
+                "deps/submodules/minirtc/src/api")
+            add_files("core/farlink_core/tests/core_video_bridge_test.cpp")
+            add_syslinks("d3d11")
+
         target("windows_dxgi_color_probe_test")
             set_kind("binary")
             set_default(false)
@@ -1745,6 +1756,7 @@ function setup_targets()
         add_packages("nlohmann_json", "openssl3")
         add_includedirs("libs/update/include")
         add_includedirs("apps/desktop/src/gui/features/update", {public = true})
+        add_includedirs("deps/submodules/minirtc/src/ws")
         add_files("apps/desktop/src/gui/features/update/release_check.cpp",
             "apps/desktop/src/gui/features/update/github_release_client.cpp",
             "apps/desktop/src/gui/features/update/update_session_recovery.cpp",

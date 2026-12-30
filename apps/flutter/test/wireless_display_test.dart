@@ -155,6 +155,8 @@ void main() {
         await invite('0');
         expect(of('mobileConnect'), isEmpty);
         ctrl.trusted = true;
+        tester.view.display.size = const Size(1440, 3200);
+        addTearDown(tester.view.display.resetSize);
         for (var i = 1; i <= 2; ++i) {
           await invite('$i');
           expect(of('mobileConnect'), hasLength(i));
@@ -187,10 +189,15 @@ void main() {
           await session({
             'can_create_virtual_display': true,
             'virtual_display_limit': 4,
+            if (i == 2) 'supports_native_virtual_mode': true,
           });
           expect(creates, hasLength(i));
           expect(creates.last.arguments['create'], isTrue);
-          expect(creates.last.arguments.containsKey('mode'), isFalse);
+          if (i == 1) {
+            expect(creates.last.arguments.containsKey('mode'), isFalse);
+          } else {
+            expect(creates.last.arguments['mode'], [3200, 1440, isPositive]);
+          }
           expect(commands.last.arguments['action'], 'virtualDisplay');
           await session({
             'owned_virtual_keys': ['restored'],
@@ -221,6 +228,10 @@ void main() {
           expect(commands.last.arguments['display_key'], 'new');
           expect(ctrl.current.preparingDisplay, isTrue);
           await session({'selectedDisplay': 7, 'width': 1920, 'height': 1080});
+          expect(ctrl.current.preparingDisplay, isTrue);
+          await session({'frame_display': 0, 'width': 1920, 'height': 1080});
+          expect(ctrl.current.preparingDisplay, isTrue);
+          await session({'frame_display': 7, 'width': 1920, 'height': 1080});
           expect(ctrl.current.preparingDisplay, isFalse);
           await emit('mobileSession', {'attempt': i - 1, 'status': 'closed'});
           expect(ctrl.current.activeSessionId, _host);

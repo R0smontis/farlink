@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <thread>
 #include <type_traits>
@@ -202,7 +203,13 @@ void TestNativeDeliveryAndSnapshot() {
         "software playback resumes after discarding the Apple stream");
 #endif
   CheckLatest(test, 50);
+  auto deferred = test.bridge.PinLatestNv12({});
   test.bridge.SetSelectedStream("selected");
+  std::vector<uint8_t> pixels;
+  int w = 0, h = 0;
+  Check(deferred && deferred(&pixels, &w, &h) && w == 4 && h == 4 &&
+            PackedMatches(pixels.data(), pixels.size(), 50),
+        "pinned preview is immutable across stream replacement");
   Check(std::string_view(test.bridge.MediaOutput().chroma) == "unknown", "discard retired format");
   Check(!test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
         "previous stream can't become the new stream snapshot");
@@ -268,6 +275,114 @@ void TestDiscardDuringReadback() {
             !test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
         "native work cannot resurrect a discarded snapshot");
 }
+
+#ifdef _WIN32
+void TestWindowsSharedBgra() {
+  // WARP supplies a real, readable texture on headless Windows CI. The sink
+  // models the engine's successful import and cross-adapter rejection.
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> device;
+  Check(SUCCEEDED(D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)),
+        "create headless D3D11 device");
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = desc.Height = 4;
+  desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+  std::array<uint32_t, 16> pixels{};
+  pixels.fill(0xff112233);
+  const D3D11_SUBRESOURCE_DATA data{pixels.data(), 4 * 4, 0};
+  ComPtr<ID3D11Texture2D> texture;
+  Check(SUCCEEDED(device->CreateTexture2D(&desc, &data, &texture)),
+        "create BGRA source texture");
+
+  struct Source : NativeSource {
+    Source() : NativeSource(60) {}
+    int refs = 1;
+    int offers = 0;
+    bool accept = true;
+  } source;
+  Harness test;
+  auto sink = std::make_shared<FarlinkWindowsVideoSink>();
+  sink->submit = [](void*, const char* id, const FarlinkD3D11Frame* gpu) -> int32_t {
+    auto* owner = static_cast<Source*>(gpu->owner);
+    ++owner->offers;
+    Check(std::string_view(id) == "session" && gpu->shared_handle == owner &&
+              gpu->width == 4 && gpu->height == 4 && !gpu->hdr10_texture,
+          "offer the same borrowed handle and geometry to the Windows sink");
+    return owner->accept;
+  };
+  test.bridge.SetWindowsSink(sink);
+  int packed = 0;
+  test.callback = [&](void*, const char*, int32_t, int32_t, const uint8_t* bytes,
+                      size_t size, void*, uint64_t) {
+    Check(size == sizeof(pixels) && std::memcmp(bytes, pixels.data(), size) == 0,
+          "failed import publishes the original BGRA pixels");
+    ++packed;
+  };
+  auto frame = source.Descriptor(MiniRtcNativeVideoFrameD3D11Bgra);
+  frame.owner = &source;
+  frame.retain = [](void* p) { ++static_cast<Source*>(p)->refs; };
+  frame.release = [](void* p) { --static_cast<Source*>(p)->refs; };
+  frame.copy_to_nv12 = [](void* p, uint8_t* dst, size_t len) {
+    return NativeSource::Copy(static_cast<Source*>(p), dst, len);
+  };
+  // The stub sink uses the owner address as an opaque handle.
+  auto& gpu = frame.payload.d3d11_bgra;
+  gpu = {texture.Get(), device.Get(), &source, 0, nullptr};
+  for (int bits : {0, 8, 10, 0}) {
+    gpu.source_444_bits = static_cast<uint8_t>(bits);
+    Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::submitted,
+          "publish both 4:2:0 and 4:4:4 over DXGI");
+    const auto media = test.bridge.MediaOutput();
+    Check(std::string_view(media.chroma) == (bits ? "444" : "420") &&
+              media.decoded_bits == (bits ? bits : 8) &&
+              std::string_view(media.texture) == "dxgi_bgra8" &&
+              source.refs == 2 && !packed && !source.copies,
+          "shared presentation retains one frame and performs no CPU readback");
+  }
+  Check(source.offers == 4, "all four source formats were offered");
+  CheckLatest(test, 60);
+  Check(source.copies == 1, "only the explicit snapshot reads the GPU frame");
+  {
+    auto pending = test.bridge.PinLatestNv12("session");
+    test.bridge.DiscardStream("session");
+    Check(pending && source.copies == 1 && source.refs == 2,
+          "closing pins a slot without UI or ICE thread readback");
+    std::vector<uint8_t> pixels;
+    int w = 0, h = 0;
+    std::thread worker([&] {
+      Check(pending(&pixels, &w, &h), "deferred readback succeeds on cleanup queue");
+    });
+    worker.join();
+    Check(source.copies == 2 && w == 4 && h == 4 &&
+              PackedMatches(pixels.data(), pixels.size(), 60), "read pinned surface after discard");
+  }
+  Check(source.refs == 1, "cleanup releases the last decoder lease");
+  source.accept = false;
+  Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::submitted &&
+            packed == 1 && source.offers == 5 && source.refs == 1,
+        "rejected import falls back and releases previous owner");
+  const auto fallback = test.bridge.MediaOutput();
+  Check(std::string_view(fallback.chroma) == "420" && fallback.decoded_bits == 8 &&
+            std::string_view(fallback.texture) == "bgra8" && !fallback.hdr_input,
+        "packed 4:2:0 fallback reports BGRA without DXGI or HDR");
+  gpu.shared_handle = nullptr;
+  Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::submitted &&
+            packed == 2 && source.offers == 5,
+        "non-shareable BGRA is never offered to the sink");
+  gpu.shared_handle = &source;
+  source.accept = true;
+  Check(test.bridge.SubmitNativeFrame("session", frame, {}) == SubmitResult::submitted &&
+            source.refs == 2 && packed == 2,
+        "return to DXGI after CPU fallback");
+  test.bridge.DiscardStream("session");
+  Check(source.refs == 1 && !test.bridge.CopyLatestNv12({}, nullptr, nullptr, nullptr),
+        "discard releases the borrowed GPU frame");
+}
+#endif
 
 void TestPlanarCheckerboard() {
   Harness test;
@@ -396,6 +511,9 @@ void TestTrueColorTexture() {
 int main() {
   TestNativeDeliveryAndSnapshot();
   TestPlanarCheckerboard();
+#ifdef _WIN32
+  TestWindowsSharedBgra();
+#endif
 #ifdef __APPLE__
   TestTrueColorTexture();
 #endif

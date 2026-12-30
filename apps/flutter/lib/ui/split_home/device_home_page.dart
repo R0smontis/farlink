@@ -537,13 +537,15 @@ class _DesktopPreviewAreaState extends State<_DesktopPreviewArea> {
           ListenableBuilder(
             listenable: widget.wake,
             builder: (_, _) {
-              final seconds = widget.wake[widget.device.id]?.seconds ?? 0;
+              final progress = widget.wake[widget.device.id];
+              final seconds = progress?.seconds ?? 0;
               if (widget.onWake == null && seconds == 0) {
                 return const SizedBox.shrink();
               }
               return DeviceWakeButton(
                 key: ValueKey(widget.device.id),
                 seconds: seconds,
+                delivery: progress?.delivery ?? WakeDelivery.pending,
                 windows: windows,
                 onWake: () => widget.onWake?.call(),
               );

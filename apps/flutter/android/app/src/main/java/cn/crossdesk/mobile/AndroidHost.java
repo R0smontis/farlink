@@ -50,6 +50,10 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
     private int permissionRequest, captureRequest;
     private final HostConsentPrompt prompt;
     private HostTransport live;
+
+    void announceUpdate() {
+        if (live != null) live.announceUpdate();
+    }
     private final Runnable timeout = () -> stop("本次等待已超时，请重新开启被控");
 
     AndroidHost(Context context, BinaryMessenger messenger, BooleanSupplier available) {
@@ -295,8 +299,9 @@ final class AndroidHost implements PluginRegistry.ActivityResultListener,
         }
         if (event.has("lan") || event.has("peer") || event.has("control") || event.has("watch")) changed();
         JSONArray settings = event.optJSONArray("video");
-        if (settings != null && settings.length() == 3 && (phase.equals("viewing") || phase.equals("controlling")))
-            HostProjectionService.settings(ticket, settings.optInt(0), settings.optInt(1), settings.optLong(2));
+        if (settings != null && settings.length() == 5 && (phase.equals("viewing") || phase.equals("controlling")))
+            HostProjectionService.settings(ticket, settings.optInt(0), settings.optInt(1), settings.optLong(2),
+                    settings.optInt(3), settings.optInt(4));
         JSONArray inputs = event.optJSONArray("input");
         if (!control || inputs == null || !phase.equals("controlling")) return;
         if (!unlocked()) { stop("", true); return; }

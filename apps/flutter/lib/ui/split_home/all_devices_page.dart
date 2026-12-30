@@ -10,8 +10,8 @@ import '../../core/farlink_models.dart';
 import '../../theme/farlink_theme.dart';
 import '../widgets/home_icon.dart';
 import '../widgets/windows_home_svg.dart';
-import 'device_sessions.dart';
 import 'android_widgets.dart';
+import 'device_sessions.dart' show ControlledBadge;
 import 'home_devices_provider.dart';
 import 'partner_target.dart';
 import 'split_home_sidebar.dart';
@@ -41,7 +41,6 @@ class AllDevicesPage extends ConsumerStatefulWidget {
 class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
   bool _computersExpanded = true;
   bool _mobileExpanded = true;
-  bool _showGuide = true;
 
   // Phone rows must not select a computer from homeDeviceListProvider.
   void _openDevice(DeviceEntry device) {
@@ -192,13 +191,6 @@ class _AllDevicesPageState extends ConsumerState<AllDevicesPage> {
               ),
               sliver: SliverMainAxisGroup(
                 slivers: [
-                  const SliverToBoxAdapter(child: DeviceSessions()),
-                  if (WindowsHome.enabled && _showGuide)
-                    SliverToBoxAdapter(
-                      child: WindowsDeviceGuide(
-                        onDismiss: () => setState(() => _showGuide = false),
-                      ),
-                    ),
                   SliverToBoxAdapter(
                     key: const ValueKey('computers-header'),
                     child: _CollapsibleGroupHeader(

@@ -56,7 +56,7 @@ public class VideoSettingsTest {
             RemoteVideoSettings capped = new RemoteVideoSettings(settings);
             capped.setSupported(true, false);
             RemoteVideoSettings.Values target = capped.requestedTarget();
-            same(new RemoteVideoSettings.Values(1, 60, 1), target);
+            same(new RemoteVideoSettings.Values(2, 60, 1), target);
             capped.receive(target, capped.begin(target), true);
             assertEquals(2, capped.reportedPreset());
             assertEquals(144, capped.requestedFps);
@@ -75,18 +75,39 @@ public class VideoSettingsTest {
     }
 
     @Test public void anchoredPresetsPreserveAspectAndNeverAdapt() throws Exception {
-        int[] shortEdges = {0, 1440, 1080, 720, 480};
+        int[] shortEdges = {0, 0, 1440, 1080, 720};
+        int[] mbps = {60, 30, 14, 8, 1};
         for (int i = 0; i < shortEdges.length; ++i) {
             var request = RemoteVideoSettings.subscription(i, 144, 7, 2400, 3840, true, false);
             assertFalse(request.getBoolean("adaptive_resolution"));
             assertEquals(shortEdges[i], request.getInt("width"));
+            assertEquals(mbps[i] * 1000000, request.getInt("max_bitrate_bps"));
             assertEquals(shortEdges[i] * 8 / 5, request.getInt("height"));
             assertEquals(144, request.getInt("frame_rate"));
         }
         var small = RemoteVideoSettings.subscription(2, 120, 1, 1280, 720, false, true);
-        assertEquals(0, small.getInt("width"));
-        assertEquals(0, small.getInt("height"));
+        // Do not uncap a mirror reporting its previous 720p encoder size.
+        assertEquals(2560, small.getInt("width"));
+        assertEquals(1440, small.getInt("height"));
     }
+    @Test public void customBoundsCadenceAndRollback() throws Exception {
+        RemoteVideoSettings model = new RemoteVideoSettings(1);
+        model.setSupported(true, true);
+        long id = model.beginSelection(4, 75, 22000000, 2560, 1440);
+        var request = model.subscriptionForSelection(model.selection.frameRate, id, 1600, 3200, true, false);
+        assertEquals(75, request.getInt("custom_fps"));
+        assertEquals(90, request.getInt("frame_rate"));
+        assertEquals(1440, request.getInt("width"));
+        assertEquals(2560, request.getInt("height"));
+        assertEquals(2, request.getInt("quality"));
+        model.receive(model.selection, id, true);
+        assertEquals(-1, model.beginSelection(1, 60, 22000000, 1, 1080));
+        long reset = model.beginSelection(1, 60, 0);
+        model.receive(model.selection, reset, false);
+        assertEquals(2560, model.selectedWidth());
+        assertEquals(1440, model.selectedHeight());
+    }
+
     @Test public void subscriptionCapFollowsAcceptedRequestOnly() throws Exception {
         RemoteVideoSettings model = new RemoteVideoSettings(1);
         model.setSupported(true, true);
@@ -97,7 +118,7 @@ public class VideoSettingsTest {
         long old = model.beginSelection(1, 90, 48000000);
         long latest = model.beginSelection(3, 60, 0);
         model.receive(model.selection, old, true);
-        assertEquals(6000000, model.subscriptionForSelection(60, latest, 3840, 2160, true, false)
+        assertEquals(8000000, model.subscriptionForSelection(60, latest, 3840, 2160, true, false)
                 .getInt("max_bitrate_bps"));
         model.receive(model.selection, latest, false);
         assertEquals(33000000, model.selectedCustomBps());

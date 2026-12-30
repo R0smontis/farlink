@@ -120,14 +120,14 @@ public final class HostProjectionService extends Service {
             current.owner.capture.noteInput();
     }
 
-    static void settings(long ticket, int quality, int fps, long requestId) {
+    static void settings(long ticket, int quality, int fps, long requestId, int width, int height) {
         Request current = ACTIVE.get();
         if (current == null || current.ticket != ticket || current.reason.get() != null ||
                 current.owner == null || quality < 0 || quality > 2
-                || (fps != 30 && fps != 60 && fps != 90 && fps != 120 && fps != 144)) return;
+                || fps < 15 || fps > 240 || width < 0 || height < 0 || width > 16384 || height > 16384) return;
         HostProjectionService service = current.owner;
         HostProjectionCapture capture = service.capture;
-        if (capture != null) service.worker.post(() -> capture.settings(quality, fps, requestId));
+        if (capture != null) service.worker.post(() -> capture.settings(quality, fps, requestId, width, height));
     }
 
     // Only called from the main thread after the peer gate granted control.

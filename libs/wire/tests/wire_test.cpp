@@ -201,16 +201,20 @@ int main() {
 
   host.i.supports_session_virtual_display = true;
   host.i.session_virtual_display_limit = 4;
+  host.i.supports_native_virtual_mode = true;
   host.session_virtual_modes = {{1920, 1080, 60}, {3840, 2160, 120}};
   ok &= Expect(parsed_host.from_json(host.to_json()) &&
                    parsed_host.i.session_virtual_display_limit == 4 &&
+                   parsed_host.i.supports_native_virtual_mode &&
                    parsed_host.session_virtual_modes == host.session_virtual_modes,
                "Mac virtual display cap or creation modes were dropped");
   crossdesk::FreeRemoteAction(parsed_host);
   host.i.session_virtual_display_limit = 0;
+  host.i.supports_native_virtual_mode = false;
   host.session_virtual_modes.clear();
   ok &= Expect(parsed_host.from_json(host.to_json()) &&
                    parsed_host.i.supports_session_virtual_display &&
+                   !parsed_host.i.supports_native_virtual_mode &&
                    !parsed_host.i.session_virtual_display_limit && parsed_host.session_virtual_modes.empty(),
                "legacy Mac inherited a previous host's virtual display capabilities");
   crossdesk::FreeRemoteAction(parsed_host);

@@ -11,6 +11,7 @@
 #include <preview_subscription.h>
 #include <remote_action.h>
 #include <video_frame_rate.h>
+#include <video_quality_limits.h>
 
 namespace {
 
@@ -44,6 +45,27 @@ crossdesk::RemoteAction VideoSettingsJson(int frame_rate) {
 
 int main() {
   bool ok = true;
+  {
+    using crossdesk::BuildViewerSubscription;
+    crossdesk::ViewerVideoLimits v{4, 75, 21'000'000, 1920, 1080, 1600, 3200, true, true, true};
+    const auto fields = nlohmann::json::parse(BuildViewerSubscription(v, 77));
+    const auto demand = crossdesk::PreviewSubscription::Parse(fields);
+    ok &= Expect(demand && demand->width == 1080 && demand->height == 1920 &&
+                     demand->EffectiveFrameRate() == 75 && demand->frame_rate == 90 &&
+                     demand->quality == 2 && demand->max_bitrate_bps == 21'000'000 &&
+                     demand->request_id == 77 && demand->audio && fields.at("watch_only") == true,
+                 "custom portrait demand is independent of the previous SD tier");
+    v.custom_width = 1921;
+    ok &= Expect(BuildViewerSubscription(v, 78).empty(), "reject odd custom width");
+    v = {2, 144, 0, 0, 0, 1280, 720, false, false, false};
+    const auto step = crossdesk::PreviewSubscription::Parse(
+        nlohmann::json::parse(BuildViewerSubscription(v, 79)));
+    ok &= Expect(step && step->width == 2560 && step->height == 1440 &&
+                     step->EffectiveFrameRate() == 60 && step->max_bitrate_bps == 14'000'000,
+                 "restore 1440p after a 720p mirror without lifting the bound");
+    ok &= Expect(BuildViewerSubscription(v, 0).empty(), "request ID must be nonzero");
+  }
+
 
   // Tier table and membership.
   ok &= Expect(crossdesk::kVideoFrameRateTierCount == 5,

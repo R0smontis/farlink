@@ -152,6 +152,12 @@ final class HostTransport implements AutoCloseable {
         close(false);
     }
 
+    void announceUpdate() {
+        NativeSession.RTC.execute(() -> {
+            if (!closed && handle != 0) nAnnounceUpdate(handle, identity());
+        });
+    }
+
     void close(boolean localStop) {
         if (closed) return;
         closed = true;
@@ -179,6 +185,7 @@ final class HostTransport implements AutoCloseable {
     private static native int nEncoded(long host, ByteBuffer data, int width, int height, int fps,
             boolean enhanced, long pts, int kind, long generation);
     private static native void nConfigured(long host, long requestId, int fps);
+    private static native void nAnnounceUpdate(long host, long identity);
     private static native boolean nAnnounceStop(long host, long identity);
     private static native void nStop(long host, long identity);
 }

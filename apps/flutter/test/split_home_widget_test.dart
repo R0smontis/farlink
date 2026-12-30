@@ -326,7 +326,7 @@ void main() {
       expect(tester.getRect(find.text('HDR')).bottom, lessThan(680));
       await tester.tap(find.text('高清'));
       await tester.pump();
-      expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: 16000000));
+      expect(ctrl.qualityRequests.last, (preset: 3, fps: -1, bps: 8000000));
 
       // Level 3 custom bitrate flyout: single 1-500 Mbps slider, no chip grid
       await tester.tap(find.text('自定义码率'));
@@ -338,7 +338,7 @@ void main() {
 
       await tester.tap(find.text('超清'));
       await tester.pump(const Duration(milliseconds: 120));
-      expect(ctrl.qualityRequests.last, (preset: 1, fps: -1, bps: 30000000));
+      expect(ctrl.qualityRequests.last, (preset: 2, fps: -1, bps: 14000000));
 
       await tester.tap(find.text('更多'));
       await tester.pump(const Duration(milliseconds: 120));
@@ -695,7 +695,7 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pump(const Duration(milliseconds: 120));
       final qualityParent = tester.getRect(find.text('画质'));
-      final qualityFirstChild = tester.getRect(find.text('原画'));
+      final qualityFirstChild = tester.getRect(find.text('原画+'));
       expect((qualityFirstChild.top - qualityParent.top).abs(), lessThan(3.0));
       expect(qualityFirstChild.right, lessThan(qualityParent.left));
 
@@ -757,8 +757,8 @@ void main() {
       await tester.tap(find.text('画质'));
       await tester.pumpAndSettle();
       final ballQuality = tester.getRect(find.text('画质'));
-      final ballQualityChild = tester.getRect(find.text('原画'));
-      final qualityPanel = find.ancestor(of: find.text('原画'), matching: find.byType(SingleChildScrollView)).first;
+      final ballQualityChild = tester.getRect(find.text('原画+'));
+      final qualityPanel = find.ancestor(of: find.text('原画+'), matching: find.byType(SingleChildScrollView)).first;
       final qualityScroll = tester.state<ScrollableState>(find.descendant(of: qualityPanel, matching: find.byType(Scrollable)).first);
       final qualityRect = tester.getRect(qualityPanel);
       final screenHeight = tester.view.physicalSize.height / tester.view.devicePixelRatio;
