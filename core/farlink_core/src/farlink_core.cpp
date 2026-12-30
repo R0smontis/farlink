@@ -707,6 +707,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     ClearShellViewports();
 #endif
     StopGamepads();
+    gamepad_sender_.Shutdown();  // Before peer teardown and SDL_Quit.
     RetireInputTarget();
     started_ = false;
     BeginShutdown();
@@ -775,10 +776,12 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef _WIN32
     if (microphone_cable_dirty_.exchange(false)) BumpVersion();
 #endif
-    timing.Stage("gamepad/host");
+    timing.Stage("gamepad/sender");
     SyncGamepads();
+    timing.Stage("gamepad/host-release");
     if (devices_.IsHostScreenLocked() || !IncomingAssistanceAllowed() || remote_input_.InputPaused())
       gamepad_host_.Release();
+    timing.Stage("host/mute");
     PollHostMuteStatus();
     timing.Stage("connections");
     HandleRecentConnections();

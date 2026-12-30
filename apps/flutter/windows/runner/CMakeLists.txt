@@ -46,9 +46,9 @@ target_include_directories(${BINARY_NAME} PRIVATE "${FARLINK_CORE_INCLUDE_DIR}")
 target_link_libraries(${BINARY_NAME} PRIVATE "${FARLINK_CORE_LIBRARY}")
 
 # Local core-only builds remain portable. The release job builds and verifies
-# all three helpers. Install-time copies also pick up rebuilt service binaries
+# all Windows helpers. Install-time copies also pick up rebuilt service binaries
 # when the Flutter executable itself did not need relinking.
-foreach(FARLINK_HELPER IN ITEMS farlink_service.exe farlink_session_helper.exe farlink_privacy_cursor_helper.exe)
+foreach(FARLINK_HELPER IN ITEMS farlink_service.exe farlink_session_helper.exe farlink_privacy_cursor_helper.exe farlink_gamepad_reader.exe)
   install(FILES "${FARLINK_CORE_DIR}/${FARLINK_HELPER}"
     DESTINATION "$<TARGET_FILE_DIR:${BINARY_NAME}>" COMPONENT Runtime OPTIONAL)
 endforeach()

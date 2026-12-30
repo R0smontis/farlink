@@ -492,6 +492,7 @@ jobs:
             'farlink_service.exe',
             'farlink_session_helper.exe',
             'farlink_privacy_cursor_helper.exe',
+            'farlink_gamepad_reader.exe',
             'wgc_plugin.dll',
             'flutter_windows.dll',
             'data/app.so',
@@ -535,7 +536,7 @@ jobs:
               machine = struct.unpack_from('<H', data, pe_offset + 4)[0]
               if machine != 0x8664:
                   raise SystemExit(f'{path} has unexpected PE machine 0x{machine:04x}, expected 0x8664')
-          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll" "$app/farlink_service.exe" "$app/farlink_session_helper.exe" "$app/farlink_privacy_cursor_helper.exe" "$app/wgc_plugin.dll" "$app/virtual_keyboard/FarlinkKeyboard.dll"
+          '@ | python - "$app/farlink_app.exe" "$app/farlink_core.dll" "$app/farlink_service.exe" "$app/farlink_session_helper.exe" "$app/farlink_privacy_cursor_helper.exe" "$app/farlink_gamepad_reader.exe" "$app/wgc_plugin.dll" "$app/virtual_keyboard/FarlinkKeyboard.dll"
 
           $version = $env:ASSET_VERSION
           $versionMatch = [regex]::Match($version, '^(?<major>[0-9]+)\.(?<minor>[0-9]+)\.(?<patch>[0-9]+)(?:\.(?<build>[0-9]+))?(?:-(?<pre>[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*))?$')

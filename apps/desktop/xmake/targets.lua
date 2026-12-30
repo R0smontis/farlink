@@ -192,8 +192,11 @@ function setup_targets()
         set_kind("binary")
         set_languages("c++20")
         add_packages("libsdl3")
-        add_includedirs("apps/desktop/src/gui", "libs/wire/include")
+        add_includedirs("apps/desktop/src", "apps/desktop/src/gui", "libs/wire/include")
         add_files("apps/desktop/tests/gamepad_test.cpp")
+        if is_os("windows") then
+            add_deps("farlink_gamepad_reader", {inherit = false})
+        end
 
     target("incoming_sessions_test")
         set_kind("binary")
@@ -1451,6 +1454,13 @@ function setup_targets()
                 {defines = windows_resource_defines})
             add_syslinks("user32", "gdi32", "dwmapi", "ole32", "windowscodecs")
 
+        target("farlink_gamepad_reader")
+            set_kind("binary")
+            set_languages("c++20")
+            add_packages("libsdl3")
+            add_includedirs("apps/desktop/src/gui", "libs/wire/include")
+            add_files("apps/desktop/src/platform/windows/input/gamepad_reader_main.cpp")
+
         target("farlink_privacy_cursor_helper")
             set_kind("binary")
             add_files("apps/desktop/src/platform/windows/privacy/cursor_helper/main.cpp")
@@ -1902,6 +1912,7 @@ function setup_targets()
         elseif is_os("windows") then
             add_cxxflags("/bigobj")
             add_deps("windows_unattended_config")
+            add_deps("farlink_gamepad_reader", {inherit = false})
             add_files("apps/desktop/src/platform/windows/gui/runtime/local_host_runtime.cpp")
             add_files("apps/desktop/src/platform/windows/service/local_host_channel.cpp",
                 "apps/desktop/src/platform/windows/gui/shell_file_drag.cpp",

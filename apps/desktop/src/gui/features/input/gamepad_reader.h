@@ -5,7 +5,7 @@
 #include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <string_view>
-#include <gamepad_wire.h>
+#include "gamepad_snapshot.h"
 
 namespace crossdesk::pad {
 inline State Sample(SDL_Gamepad* pad) {
@@ -36,61 +36,68 @@ inline State Sample(SDL_Gamepad* pad) {
 
 // Owned by one input pump. A hotplug does not renumber other players.
 class Reader {
-  struct Slot {
-    SDL_Gamepad* pad = nullptr;
-    State last{};
-    uint64_t heartbeat = 0;
-  };
-  std::array<Slot, kSlots> slots_{};
+  const SDL_JoystickID device_;
+  std::array<SDL_Gamepad*, kSlots> slots_{};
   uint64_t scan_at_ = 0;
 
  public:
-  Reader() = default;
+  explicit Reader(SDL_JoystickID device = 0) : device_(device) {}
   Reader(const Reader&) = delete;
   Reader& operator=(const Reader&) = delete;
-  ~Reader() { for (auto& slot : slots_) if (slot.pad) SDL_CloseGamepad(slot.pad); }
-  bool Any() const {
-    return std::any_of(slots_.begin(), slots_.end(), [](auto& s) { return s.pad != nullptr; });
+  ~Reader() { Suspend(); }
+
+  // SDL subsystem lifetime belongs to the main thread, not to viewport focus.
+  bool Initialize() {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return false;
+    SDL_SetGamepadEventsEnabled(false);
+    SDL_SetJoystickEventsEnabled(false);
+    return true;
   }
-  template <class Send>
-  void Poll(uint64_t now, Send send, bool release = false) {
-    if (!release) SDL_UpdateGamepads();
-    for (uint8_t i = 0; i < kSlots; ++i) {
-      auto& s = slots_[i];
-      if (s.pad && (release || !SDL_GamepadConnected(s.pad))) {
-        send(i, false, State{});
-        SDL_CloseGamepad(s.pad);
-        s = {};
+  void Shutdown() { SDL_QuitSubSystem(SDL_INIT_GAMEPAD); }
+  void Suspend() {
+    for (auto& pad : slots_) {
+      if (pad) SDL_CloseGamepad(pad);
+      pad = nullptr;
+    }
+    scan_at_ = 0;
+  }
+
+  template<class Active>
+  bool Read(Snapshot& snapshot, Active active) {
+    SDL_UpdateGamepads();
+    if (!active()) return false;
+    for (auto& pad : slots_) {
+      if (pad && !SDL_GamepadConnected(pad)) {
+        SDL_CloseGamepad(pad);
+        pad = nullptr;
         scan_at_ = 0;
       }
     }
-    if (release) return;
+    const auto now = SDL_GetTicks();
     if (now >= scan_at_) {
       scan_at_ = now + 400;
       int count = 0;
       auto* ids = SDL_GetGamepads(&count);
-      for (int j = 0; j < count; ++j) {
+      for (int j = 0; j < count && active(); ++j) {
+        if (device_ && ids[j] != device_) continue;
         const char* name = SDL_GetGamepadNameForID(ids[j]);
         if (name && std::string_view(name).starts_with("Farlink Gamepad ")) continue;
-        if (std::any_of(slots_.begin(), slots_.end(), [&](auto& s) {
-              return s.pad && SDL_GetGamepadID(s.pad) == ids[j];
+        if (std::any_of(slots_.begin(), slots_.end(), [&](auto* pad) {
+              return pad && SDL_GetGamepadID(pad) == ids[j];
             })) continue;
-        auto empty = std::find_if(slots_.begin(), slots_.end(), [](auto& s) { return !s.pad; });
+        auto empty = std::find(slots_.begin(), slots_.end(), nullptr);
         if (empty == slots_.end()) break;
-        empty->pad = SDL_OpenGamepad(ids[j]);
+        *empty = SDL_OpenGamepad(ids[j]);
       }
       SDL_free(ids);
     }
-    for (uint8_t i = 0; i < kSlots; ++i) {
-      auto& s = slots_[i];
-      if (!s.pad) continue;
-      const auto current = Sample(s.pad);
-      if (now < s.heartbeat && current == s.last) continue;
-      if (send(i, true, current)) {
-        s.last = current;
-        s.heartbeat = now + 150;
-      }
+    snapshot = {};
+    for (unsigned i = 0; i < kSlots; ++i) {
+      if (!slots_[i]) continue;
+      snapshot.attached |= 1u << i;
+      snapshot.states[i] = Sample(slots_[i]);
     }
+    return true;
   }
 };
 }  // namespace crossdesk::pad
