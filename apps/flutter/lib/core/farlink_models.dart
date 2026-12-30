@@ -1263,6 +1263,7 @@ class CoreSnapshot {
     this.canBindSignalingServer = false,
     this.appLock,
     this.coreError = '',
+    this.coreRetryPending = false,
     this.local = const LocalDeviceState(),
     this.permissions = const PermissionState(),
     this.account = const AccountState(),
@@ -1282,6 +1283,7 @@ class CoreSnapshot {
   final bool canBindSignalingServer;
   final AppLockState? appLock;
   final String coreError;
+  final bool coreRetryPending;
   final LocalDeviceState local;
   final PermissionState permissions;
   final AccountState account;

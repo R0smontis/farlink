@@ -26,11 +26,11 @@
 namespace crossdesk {
 namespace {
 
-#if defined(__linux__) && !defined(__OHOS__)
 constexpr const char *kCredentialCacheNames[] = {
     credential_cache::kCacheName,
     "secure_cache_v3.enc", "secure_cache_v2.enc", "secure_cache.enc"};
 
+#if defined(__linux__) && !defined(__OHOS__)
 bool RestrictCachePermissions(const std::filesystem::path &path,
                               bool directory = false) {
   const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
@@ -67,7 +67,7 @@ bool RestrictCachePermissions(const std::filesystem::path &path,
   throw failure;
 }
 
-bool ReadCredentialCache(const std::filesystem::path &path, void *data,
+bool ReadCacheIfPresent(const std::filesystem::path &path, void *data,
                          size_t size) {
   const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) {
@@ -98,18 +98,11 @@ bool ReadCredentialCache(const std::filesystem::path &path, void *data,
     received += static_cast<size_t>(count);
   }
   close(fd);
-  return received == size;
+  if (received != size) CacheReadError(path, EINVAL);
+  return true;
 }
-
-bool HasExistingCredentialCache(const std::filesystem::path &directory) {
-  for (const char *name : kCredentialCacheNames) {
-    const auto path = directory / name;
-    struct stat info {};
-    if (lstat(path.c_str(), &info) == 0) return true;
-    if (errno != ENOENT) CacheReadError(path, errno);
-  }
-  return false;
-}
+#else
+using settings_detail::ReadCacheIfPresent;
 #endif
 
 template <size_t Size>
@@ -247,17 +240,7 @@ int SettingsManager::SaveLocked() {
 bool SettingsManager::ReadV4Locked() {
   const auto path = std::filesystem::path(owner_.cache_path_) / credential_cache::kCacheName;
   CacheV4 loaded{};
-#if defined(__linux__) && !defined(__OHOS__)
-  const bool read = ReadCredentialCache(path, &loaded, sizeof(loaded));
-#else
-  std::ifstream cache_file(path, std::ios::binary);
-  if (!cache_file && !std::filesystem::exists(path)) return false;
-  const bool read = static_cast<bool>(cache_file.read(reinterpret_cast<char*>(&loaded), sizeof(loaded)));
-#endif
-  if (!read) {
-    if (!std::filesystem::exists(path)) return false;
-    throw std::runtime_error("Cannot read the current credential cache");
-  }
+  if (!ReadCacheIfPresent(path, &loaded, sizeof(loaded))) return false;
   // Do not fall back to an older password after a damaged current cache.
   if (!credential_cache::Valid(loaded))
     throw std::runtime_error("Invalid current credential cache");
@@ -272,51 +255,18 @@ bool SettingsManager::ReadV4Locked() {
 
 bool SettingsManager::ReadV3Locked() {
   CacheV3 loaded{};
-#if defined(__linux__) && !defined(__OHOS__)
-  if (!ReadCredentialCache(owner_.cache_path_ + "/secure_cache_v3.enc",
-                           &loaded, sizeof(loaded))) {
-    return false;
-  }
-#else
-  std::ifstream cache_file(owner_.cache_path_ + "/secure_cache_v3.enc",
-                           std::ios::binary);
-  if (!cache_file) {
-    return false;
-  }
-
-  cache_file.read(reinterpret_cast<char *>(&loaded), sizeof(loaded));
-  if (cache_file.gcount() != static_cast<std::streamsize>(sizeof(loaded))) {
-    LOG_WARN("Ignore invalid v3 credential cache");
-    return false;
-  }
-#endif
-  if (!credential_cache::Valid(loaded)) {
-    LOG_WARN("Ignore invalid v3 credential cache");
-    return false;
-  }
-
+  if (!ReadCacheIfPresent(std::filesystem::path(owner_.cache_path_) / "secure_cache_v3.enc",
+                          &loaded, sizeof(loaded))) return false;
+  if (!credential_cache::Valid(loaded))
+    throw std::runtime_error("Invalid v3 credential cache");
   cache_ = credential_cache::Upgrade(loaded);
   return true;
 }
 
 bool SettingsManager::ReadV2Locked() {
   CacheV2 loaded{};
-#if defined(__linux__) && !defined(__OHOS__)
-  if (!ReadCredentialCache(owner_.cache_path_ + "/secure_cache_v2.enc",
-                           &loaded, sizeof(loaded))) {
-    return false;
-  }
-#else
-  std::ifstream cache_v2_file(owner_.cache_path_ + "/secure_cache_v2.enc",
-                              std::ios::binary);
-  if (!cache_v2_file) {
-    return false;
-  }
-  cache_v2_file.read(reinterpret_cast<char*>(&loaded), sizeof(loaded));
-  if (cache_v2_file.gcount() != static_cast<std::streamsize>(sizeof(loaded))) {
-    return false;
-  }
-#endif
+  if (!ReadCacheIfPresent(std::filesystem::path(owner_.cache_path_) / "secure_cache_v2.enc",
+                          &loaded, sizeof(loaded))) return false;
   cache_ = credential_cache::Upgrade(loaded);
   return true;
 }
@@ -362,19 +312,15 @@ int SettingsManager::Load() {
       LOG_WARN("Could not migrate credential cache");
   } else {
     CacheV1 legacy{};
-#if defined(__linux__) && !defined(__OHOS__)
-    const bool loaded_v1 = ReadCredentialCache(
-        owner_.cache_path_ + "/secure_cache.enc", &legacy, sizeof(legacy));
-    if (!loaded_v1) {
-      // Permission/I/O errors throw above. Invalid existing files also must
-      // never trigger first-run identity generation or thumbnail deletion.
-      if (HasExistingCredentialCache(owner_.cache_path_))
-        CacheReadError(owner_.cache_path_, EINVAL);
-#else
-    std::ifstream cache_v1_file(owner_.cache_path_ + "/secure_cache.enc",
-                                std::ios::binary);
-    if (!cache_v1_file) {
-#endif
+    if (!ReadCacheIfPresent(std::filesystem::path(owner_.cache_path_) / "secure_cache.enc",
+                            &legacy, sizeof(legacy))) {
+      // An updater or the old instance may have published a newer cache
+      // since the first read. Do not clear previews or create a replacement.
+      for (const auto* name : kCredentialCacheNames) {
+        const auto path = std::filesystem::path(owner_.cache_path_) / name;
+        if (std::filesystem::symlink_status(path).type() != std::filesystem::file_type::not_found)
+          throw std::runtime_error("Credential cache changed during startup");
+      }
       lock.unlock();
 
       std::memset(owner_.aes128_key_, 0, sizeof(owner_.aes128_key_));
@@ -390,10 +336,6 @@ int SettingsManager::Load() {
       return -1;
     }
 
-#if !defined(__linux__) || defined(__OHOS__)
-    if (!cache_v1_file.read(reinterpret_cast<char*>(&legacy), sizeof(legacy)))
-      throw std::runtime_error("Invalid legacy credential cache");
-#endif
     legacy.client_id_with_password[sizeof(legacy.client_id_with_password) - 1] = '\0';
     CopyString(owner_.client_id_with_password_, legacy.client_id_with_password);
     std::memset(owner_.self_hosted_id_, 0, sizeof(owner_.self_hosted_id_));

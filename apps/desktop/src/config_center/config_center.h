@@ -76,6 +76,12 @@ class ConfigCenter {
   explicit ConfigCenter(const std::string& config_path = "config.ini");
   ~ConfigCenter();
 
+  // A missing profile permits first-run defaults. A present, unreadable one does not.
+  bool ProfileReady() const {
+    std::lock_guard lock(preferences_mutex_);
+    return writable_;
+  }
+
   struct StreamWindowSize {
     int width;
     int height;

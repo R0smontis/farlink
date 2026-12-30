@@ -331,7 +331,8 @@ jobs:
           xmake r audio_output_trim_test
           xmake r keyboard_platform_support_test
           xmake r windows_keyboard_injection_test
-          xmake b -y windows_dxgi_color_probe_test core_video_bridge_test
+          xmake b -y windows_dxgi_color_probe_test core_video_bridge_test windows_unattended_security_test
+          xmake r windows_unattended_security_test
           xmake r core_video_bridge_test
           xmake r windows_dxgi_color_probe_test
           xmake r pixel_scroll_and_dispatcher_test

@@ -39,6 +39,14 @@ typedef void (*FarlinkVideoFrameCallback)(void* user_data,
 
 FARLINK_CORE_API uint32_t farlink_core_abi_version(void);
 FARLINK_CORE_API FarlinkCore* farlink_core_create(const char* app_version);
+// A failed start never exposes a default profile. Destroy the failed handle
+// before retrying. Only START_PROFILE_BUSY warrants automatic retries.
+typedef enum FarlinkCoreStartResult {
+  FARLINK_CORE_START_OK = 0,
+  FARLINK_CORE_START_FAILED = -1,
+  FARLINK_CORE_START_PROFILE_BUSY = -2,
+  FARLINK_CORE_START_PROFILE_UNAVAILABLE = -3
+} FarlinkCoreStartResult;
 FARLINK_CORE_API int32_t farlink_core_start(FarlinkCore* core);
 FARLINK_CORE_API void farlink_core_tick(FarlinkCore* core, int32_t lan_visible);
 // UI thread, only during a requested microphone session. Zero stops the pump.

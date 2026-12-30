@@ -460,6 +460,10 @@ extension FarlinkHostedFileSending on FarlinkFileTransferClient {
 /// Direct `dart:ffi` bridge to `libfarlink_core` across macOS, Windows,
 /// Linux, Android, and iOS.
 class FarlinkCoreFfi {
+  // FarlinkCoreStartResult in farlink_core.h. Only contention is retryable.
+  static const startProfileBusy = -2;
+  static const startProfileUnavailable = -3;
+
   FarlinkCoreFfi._(this._lib)
     : _abiVersion = _lib.lookupFunction<_AbiVersionNative, _AbiVersionDart>(
         'farlink_core_abi_version',

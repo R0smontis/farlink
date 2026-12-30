@@ -440,8 +440,9 @@ void TestInvalidAndAtomic(const fs::path& dir) {
   const auto prior = dir / "original.ini";
   fs::rename(path, prior);
   fs::create_directory(path);
-  Expect(!ConfigCenter(path.string()).IsRemoteAssistAllowed(),
-         "an unreadable existing profile must keep assistance disabled");
+  const ConfigCenter unreadable(path.string());
+  Expect(!unreadable.ProfileReady() && !unreadable.IsRemoteAssistAllowed(),
+         "an unreadable existing profile must block startup and keep assistance disabled");
   Write(file, valid.dump());
   Expect(!config.ImportPortablePreferencesFile(file, error) && !error.empty() &&
          config.GetLanguage() == ConfigCenter::LANGUAGE::JAPANESE &&

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 
 #include "unattended_config.h"
 
@@ -38,6 +39,49 @@ int main() {
       !Check(PreparePrivateDirectory(root, true),
              "idempotent profile validation"))
     return 1;
+  // The old GUI can leave a stale ownership marker during an update. Model
+  // a reader that still denies replacement, without touching a real profile.
+  using crossdesk::unattended_detail::MachineWriteFailure;
+  using crossdesk::unattended_detail::OpenPrivateMachineFile;
+  using crossdesk::unattended_detail::WritePrivateMachineFile;
+  const auto marker = root / L"gui-owner.json";
+  MachineWriteFailure failure;
+  if (!Check(WritePrivateMachineFile(root, marker, "old", &failure), "seed old GUI marker"))
+    return 1;
+  HANDLE reader = OpenPrivateMachineFile(
+      root, marker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING);
+  if (!Check(reader != INVALID_HANDLE_VALUE, "hold a non-delete-sharing reader")) return 1;
+  const bool blocked = !WritePrivateMachineFile(root, marker, "new", &failure);
+  CloseHandle(reader);
+  if (!Check(blocked && failure.Retryable() && std::string_view(failure.stage) == "replace",
+             "surface transient GUI marker contention")) return 1;
+  std::cout << "Blocked marker replacement: " << failure.stage << ", Win32=" << failure.code << '\n';
+  auto marker_contents = [&] {
+    std::ifstream stream(marker);
+    std::string contents;
+    stream >> contents;
+    return contents;
+  };
+  if (!Check(marker_contents() == "old", "retain existing marker after failure")) return 1;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    if (!Check(entry.path() == marker, "remove failed staging file")) return 1;
+  }
+  if (!Check(WritePrivateMachineFile(root, marker, "new", &failure) &&
+                 failure.code == ERROR_SUCCESS && !failure.Retryable() && marker_contents() == "new",
+             "retry after reader releases marker"))
+    return 1;
+  const auto directory = root / L"directory";
+  if (!Check(PreparePrivateDirectory(directory, true) &&
+                 !WritePrivateMachineFile(root, directory, "invalid", &failure) &&
+                 !failure.Retryable() && std::filesystem::is_directory(directory),
+             "do not retry or replace a directory")) return 1;
+  const auto alias = root / L"other-name.json";
+  if (!Check(CreateHardLinkW(alias.c_str(), marker.c_str(), nullptr) != FALSE,
+             "create marker hard link") ||
+      !Check(!WritePrivateMachineFile(root, marker, "bad", &failure) &&
+                 !failure.Retryable() && marker_contents() == "new",
+             "do not replace or retry a multiply linked marker")) return 1;
+  std::filesystem::remove(alias);
   const auto secret = root / L"credential.txt";
   {
     std::ofstream output(secret);
@@ -80,7 +124,9 @@ int main() {
                                  SYMBOLIC_LINK_FLAG_DIRECTORY) != FALSE,
              "create directory link") ||
       !Check(!PreparePrivateDirectory(link, false),
-             "reject directory reparse points"))
+             "reject directory reparse points") ||
+      !Check(!WritePrivateMachineFile(root, link, "bad", &failure) && !failure.Retryable(),
+             "do not replace or retry reparse points"))
     return 1;
   std::filesystem::remove(link);
 
@@ -101,7 +147,10 @@ int main() {
       !Check(!PreparePrivateDirectory(root, false),
              "reject exposed credentials") ||
       !Check(!PreparePrivateDirectory(root, true),
-             "never silently adopt an unsafe profile"))
+             "never silently adopt an unsafe profile") ||
+      !Check(!WritePrivateMachineFile(root, marker, "bad", &failure) &&
+                 !failure.Retryable() && marker_contents() == "new",
+             "do not replace or retry a marker in an unsafe profile"))
     return 1;
   std::cout << "Unattended profile ACL and reparse-point checks passed\n";
 }

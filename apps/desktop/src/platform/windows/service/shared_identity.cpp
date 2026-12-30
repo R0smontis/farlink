@@ -5,8 +5,9 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <openssl/rand.h>
-#include <stdexcept>
 #include <set>
+#include <stdexcept>
+#include <string_view>
 
 #include "common/credential_cache.h"
 #include "input_service_security.h"
@@ -67,10 +68,14 @@ Json PrivateDocument(const std::filesystem::path& path) {
   Require(document.is_object(), "Invalid private identity document");
   return document;
 }
-void WriteMachine(const wchar_t* name, const std::string& contents) {
+void WriteMachine(const wchar_t* name, const std::string& contents, bool* retryable = nullptr) {
   const auto root = UnattendedDataPath();
-  Require(unattended_detail::WritePrivateMachineFile(root, root / name, contents),
-          "Cannot persist machine identity");
+  unattended_detail::MachineWriteFailure failure;
+  if (unattended_detail::WritePrivateMachineFile(root, root / name, contents, &failure)) return;
+  if (retryable) *retryable = failure.Retryable();
+  const char* target = std::wstring_view(name) == kGuiOwner ? "GUI ownership marker" : "machine identity";
+  throw std::runtime_error(std::string("Cannot persist ") + target + " (" +
+      failure.stage + ", Win32=" + std::to_string(failure.code) + ")");
 }
 HANDLE Lock(const wchar_t* name, DWORD* error = nullptr) {
   const auto root = UnattendedDataPath();
@@ -293,21 +298,28 @@ bool SharedHostIdentity::GuiPresent(bool* claims_signaling) {
 
 std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AttachGui(
     const std::filesystem::path& cache, const std::filesystem::path& trusted,
-    bool import_existing, std::string& error, bool claim_signaling) {
+    bool import_existing, std::string& error, bool claim_signaling, bool* retryable) {
   error.clear();
+  if (retryable) *retryable = false;
   bool reserved = false;
   try {
     Require(IsAdministratorProcess() && !IsLocalSystemProcess(), "Shared GUI identity requires an administrator");
     Require(PrepareUnattendedDirectory(true), "Cannot prepare private machine identity directory");
-    Handle claim{Lock(L"gui-claim.lock")};
-    Require(claim.value != INVALID_HANDLE_VALUE, "Another GUI attachment is in progress");
+    DWORD claim_error = ERROR_SUCCESS;
+    Handle claim{Lock(L"gui-claim.lock", &claim_error)};
+    if (claim.value == INVALID_HANDLE_VALUE) {
+      if (retryable) *retryable = claim_error == ERROR_SHARING_VIOLATION;
+      throw std::runtime_error("Cannot reserve GUI attachment (Win32=" +
+                               std::to_string(claim_error) + ")");
+    }
     Require(!GuiPresent(), "Another GUI is already using this machine identity");
     DWORD session = 0;
     Require(ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0,
             "A GUI identity requires an interactive session");
     WriteMachine(kGuiOwner, Json{{"pid", GetCurrentProcessId()}, {"created", Created(GetCurrentProcess())},
         {"session", session}, {"claims_signaling", claim_signaling},
-        {"executable", std::filesystem::path(ProcessPath(GetCurrentProcess())).u8string()}}.dump());
+        {"executable", std::filesystem::path(ProcessPath(GetCurrentProcess())).u8string()}}.dump(),
+        retryable);
     reserved = true;
     auto result = std::unique_ptr<SharedHostIdentity>(
         new SharedHostIdentity(cache, trusted, INVALID_HANDLE_VALUE, true));

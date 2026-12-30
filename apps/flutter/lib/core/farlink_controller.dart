@@ -669,6 +669,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     bool autoStartCore = true,
     bool persistLocalUiPrefs = true,
     @visibleForTesting File? localUiPrefsForTesting,
+    @visibleForTesting FarlinkCoreFfi Function()? desktopCoreForTesting,
     @visibleForTesting String? mobilePlatformForTesting,
   }) : assert(
          mobilePlatformForTesting == null ||
@@ -677,6 +678,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
        ),
        _persistLocalUiPrefs = persistLocalUiPrefs,
        _prefsFileOverride = localUiPrefsForTesting,
+       _loadDesktopCore = desktopCoreForTesting ?? FarlinkCoreFfi.load,
        _mobilePlatform =
            mobilePlatformForTesting ??
            (FarlinkNativeBridge.isMobile
@@ -1283,7 +1285,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     return fallback;
   }
 
+  final FarlinkCoreFfi Function() _loadDesktopCore;
   FarlinkCoreFfi? _ffi;
+  Timer? _coreRetryTimer;
   bool _sessionHandlersRegistered = false;
   Timer? _tickTimer;
   Timer? _microphoneTimer;
@@ -1972,31 +1976,58 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     }
   }
 
-  void _initCore() {
+  // The update installer and the Windows service can both be releasing a
+  // profile. Retry on the event loop, with no native handles held between tries.
+  static const _profileRetryMs = [200, 600, 1500, 3000];
+
+  void retryDesktopCore() {
+    if (state.snapshot.coreError.isEmpty || _coreRetryTimer != null) return;
+    _initCore();
+  }
+
+  void _initCore([int retry = 0]) {
+    if (!mounted || _mobilePlatform != null || _ffi != null) return;
+    FarlinkCoreFfi? ffi;
+    int? rc;
     try {
-      final ffi = FarlinkCoreFfi.load();
-      final rc = ffi.start();
-      if (rc != 0) {
-        state = state.copyWith(
-          snapshot: CoreSnapshot(
-            coreLoaded: false,
-            coreError: '核心引擎启动失败 (code=$rc)',
-          ),
-        );
-        ffi.dispose();
-        return;
+      ffi = _loadDesktopCore();
+      rc = ffi.start();
+      if (rc == 0) {
+        _ffi = ffi;
+        _pullSnapshot(force: true);
+        if (state.snapshot.coreLoaded) {
+          _tickTimer = Timer.periodic(
+            const Duration(milliseconds: 60),
+            (_) => _onTick(),
+          );
+          return;
+        }
       }
-      _ffi = ffi;
-      _pullSnapshot(force: true);
-      _tickTimer = Timer.periodic(
-        const Duration(milliseconds: 60),
-        (_) => _onTick(),
-      );
-    } catch (e) {
-      state = state.copyWith(
-        snapshot: CoreSnapshot(coreLoaded: false, coreError: '$e'),
-      );
+    } catch (_) {
+      // Loader errors can contain local paths. Keep them out of the UI.
     }
+    _ffi = null;
+    ffi?.dispose();
+    final busy = rc == FarlinkCoreFfi.startProfileBusy;
+    final pending = busy && retry < _profileRetryMs.length;
+    if (pending) {
+      _coreRetryTimer = Timer(Duration(milliseconds: _profileRetryMs[retry]), () {
+        _coreRetryTimer = null;
+        _initCore(retry + 1);
+      });
+    }
+    state = state.copyWith(
+      snapshot: CoreSnapshot(
+        coreRetryPending: pending,
+        coreError: pending
+            ? '正在等待设备配置可用，稍后将自动重试。'
+            : busy
+            ? '设备配置仍被占用。请稍后重试，无需重新登录。'
+            : rc == FarlinkCoreFfi.startProfileUnavailable
+            ? '无法读取本机的设备配置。请检查配置文件和访问权限后重试。'
+            : '无法启动 Farlink 核心服务。请重试或检查客户端安装。',
+      ),
+    );
   }
 
   void _onTick() {
@@ -7032,6 +7063,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
 
   @override
   void dispose() {
+    _coreRetryTimer?.cancel();
     desktopWake.dispose();
     for (final timer in _controlExpiry.values) {
       timer.cancel();

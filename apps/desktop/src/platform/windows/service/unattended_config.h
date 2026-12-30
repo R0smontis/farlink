@@ -33,9 +33,16 @@ bool PreparePrivateDirectory(const std::filesystem::path& root, bool create);
 HANDLE OpenPrivateMachineFile(const std::filesystem::path& root,
     const std::filesystem::path& path, DWORD access, DWORD sharing,
     DWORD creation, DWORD flags = FILE_ATTRIBUTE_NORMAL);
+struct MachineWriteFailure {
+  const char* stage = "";
+  DWORD code = ERROR_SUCCESS;
+  bool Retryable() const;
+};
 // Write through a protected temporary file, then atomically replace the target.
+// Return the failing operation and its original Win32 error, before cleanup.
 bool WritePrivateMachineFile(const std::filesystem::path& root,
-    const std::filesystem::path& path, const std::string& contents);
+    const std::filesystem::path& path, const std::string& contents,
+    MachineWriteFailure* failure = nullptr);
 }  // namespace unattended_detail
 bool WriteUnattendedStatus(const std::string& identity, bool online,
                            DWORD session_id);

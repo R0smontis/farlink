@@ -22,6 +22,7 @@ import 'ui/dialogs/android_host_consent.dart';
 import 'ui/dialogs/file_transfer_dialog.dart';
 import 'ui/dialogs/session_tools_dialog.dart';
 import 'ui/session/control_device_view.dart';
+import 'ui/split_home/desktop_core_gate.dart';
 import 'ui/split_home/incoming_confirmation_prompt.dart';
 import 'ui/split_home/split_home_shell.dart';
 import 'ui/split_home/about_window.dart';
@@ -501,11 +502,12 @@ class _FarlinkRootHost extends ConsumerWidget {
         },
       );
     }
-    return IncomingConfirmationPrompt(
+    final content = IncomingConfirmationPrompt(
       child: renderInlineSession
           ? const ControlDeviceView()
           : const SplitHomeShell(),
     );
+    return FarlinkNativeBridge.isMobile ? content : DesktopCoreGate(child: content);
   }
 }
 

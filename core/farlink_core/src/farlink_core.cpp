@@ -516,10 +516,10 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef _WIN32
   // Flutter runs its own signaling peer while the GUI holds the machine lease.
   // AttachGui marks GUI presence and waits for the unattended peer to release it.
-  bool AttachSharedGui(bool import_existing) {
+  FarlinkCoreStartResult AttachSharedGui(bool import_existing) {
     if (!input_service::ProtectedInstallDirectory(false)) {
       LOG_ERROR("Shared GUI identity requires the protected installation");
-      return false;
+      return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
     }
     const auto cache = path_manager_->GetCachePath();
     const auto trusted = path_manager_->GetConfigPath() / "trusted-devices";
@@ -527,21 +527,22 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!import_existing && (settings_.Save() != 0 || !SharedHostIdentity::Prepare(
             cache, trusted, config_center_->ExportSharedHostConfig(), error))) {
       LOG_ERROR("Cannot prepare the shared host identity: {}", error);
-      return false;
+      return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
     }
-    auto identity = SharedHostIdentity::AttachGui(cache, trusted, import_existing, error,
-                                                   /*claim_signaling=*/true);
+    bool retryable = false;
+    auto identity = SharedHostIdentity::AttachGui(
+        cache, trusted, import_existing, error, /*claim_signaling=*/true, &retryable);
     if (!identity) {
       LOG_ERROR("Cannot acquire the shared GUI identity: {}", error);
-      return false;
+      return retryable ? FARLINK_CORE_START_PROFILE_BUSY : FARLINK_CORE_START_PROFILE_UNAVAILABLE;
     }
     if (import_existing && config_center_->ApplySharedHostConfig(identity->HostConfig()) != 0) {
       LOG_ERROR("Cannot apply the shared GUI host configuration");
-      return false;
+      return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
     }
     shared_identity_ = std::move(identity);
     if (!StartCrossDeskService()) LOG_WARN("Could not start the Windows service");
-    return true;
+    return FARLINK_CORE_START_OK;
   }
 
   void TickSharedGui(AppLock::Clock::time_point now) {
@@ -564,7 +565,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     bool enabled = false;
     if (QueryUnattendedEnabled(enabled)) {
       if (enabled && !shared_identity_) {
-        if (!AttachSharedGui(false)) shared_gui_eligible_ = false;
+        if (AttachSharedGui(false) != FARLINK_CORE_START_OK) shared_gui_eligible_ = false;
       } else if (!enabled) {
         shared_identity_.reset();
       }
@@ -604,6 +605,7 @@ class FarlinkCoreEngine : public GuiRuntime {
     cache_path_ = cache_dir.string();
     local_preferences_.SetCacheDirectory(cache_dir);
     config_center_ = std::make_unique<ConfigCenter>(cache_path_ + "/config.ini");
+    if (!config_center_->ProfileReady()) return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
 #ifdef _WIN32
     devices_.SetSuperScreenRecoveryPath(cache_dir / "super_screen_topology_backup.json");
     if (unattended_host_ && config_center_->ApplySharedHostConfig(shared_identity_->HostConfig()) != 0) {
@@ -616,7 +618,10 @@ class FarlinkCoreEngine : public GuiRuntime {
         input_service::IsSiblingClient(GetCurrentProcessId(), platform::InstalledFarlinkDirectory());
     const bool attach_gui = shared_gui_eligible_ && IsUnattendedEnabled();
     const bool import_existing = attach_gui && SharedHostIdentity::Configured();
-    if (import_existing && !AttachSharedGui(true)) return -1;
+    if (import_existing) {
+      const auto result = AttachSharedGui(true);
+      if (result != FARLINK_CORE_START_OK) return result;
+    }
 #endif
 
     if (!unattended_host_)
@@ -634,13 +639,22 @@ class FarlinkCoreEngine : public GuiRuntime {
                     "%d", signal_port);
     }
 
-    if (settings_.Load() != 0 && unattended_host_) {
-      LOG_ERROR("Cannot load the unattended host cache");
-      return -1;
+    try {
+      if (settings_.Load() != 0 && unattended_host_) {
+        LOG_ERROR("Cannot load the unattended host cache");
+        return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
+      }
+    } catch (const std::exception&) {
+      // In particular, do not let an unreadable cache throw across the C
+      // boundary, start a new identity, or expose a signed-out default home.
+      LOG_ERROR("Cannot load the existing device credential cache");
+      return FARLINK_CORE_START_PROFILE_UNAVAILABLE;
     }
 #ifdef _WIN32
-    if (attach_gui && !import_existing && settings_.HasSignalingCredentials() && !AttachSharedGui(false))
-      return -1;
+    if (attach_gui && !import_existing && settings_.HasSignalingCredentials()) {
+      const auto result = AttachSharedGui(false);
+      if (result != FARLINK_CORE_START_OK) return result;
+    }
 #endif
     enable_self_hosted_ = config_center_->IsSelfHosted();
     enable_self_hosted_last_ = enable_self_hosted_;

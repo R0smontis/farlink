@@ -1,5 +1,6 @@
 #include "gui/features/settings/settings_cache_transaction.h"
 
+#include <chrono>
 #include <iostream>
 #include <string>
 
@@ -10,6 +11,42 @@ using crossdesk::settings_detail::PersistAndPublish;
 bool Check(bool ok, const char *message) {
   if (!ok) std::cerr << message << '\n';
   return ok;
+}
+
+bool VerifyReadBeforeMigration() {
+  using crossdesk::settings_detail::ReadCacheIfPresent;
+  namespace fs = std::filesystem;
+  const auto temp = fs::temp_directory_path() /
+      ("farlink-cache-read-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  if (!fs::create_directory(temp)) return false;
+  struct Cleanup {
+    fs::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      fs::remove_all(path, ec);
+    }
+  } cleanup{temp};
+  const auto cache = temp / "cache";
+  char data[4]{};
+  if (!Check(!ReadCacheIfPresent(cache, data, sizeof(data)),
+             "Only a missing cache should permit migration")) return false;
+  const auto rejects = [&] {
+    try {
+      ReadCacheIfPresent(cache, data, sizeof(data));
+      return false;
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+  };
+  fs::create_directory(cache);
+  if (!Check(rejects(), "An invalid cache path must not look like a new profile")) return false;
+  fs::remove(cache);
+  std::ofstream(cache, std::ios::binary) << "ab";
+  if (!Check(rejects() && fs::file_size(cache) == 2, "Keep unreadable or incomplete cache data"))
+    return false;
+  std::ofstream(cache, std::ios::binary | std::ios::app) << "cd";
+  return Check(ReadCacheIfPresent(cache, data, sizeof(data)) && std::string(data, 4) == "abcd",
+               "Load the original cache after the write completes");
 }
 
 struct CacheFile {
@@ -80,7 +117,8 @@ bool VerifyFirstSavePublicationFailureRemovesCache() {
 }  // namespace
 
 int main() {
-  const bool ok = VerifyPublishFailureRestoresExistingCache() &&
+  const bool ok = VerifyReadBeforeMigration() &&
+                  VerifyPublishFailureRestoresExistingCache() &&
                   VerifyFailedWriteRestoresExistingCache() &&
                   VerifyFirstSavePublicationFailureRemovesCache();
   if (ok) std::cout << "settings_cache_transaction_test: all checks passed\n";

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <string_view>
 #include <vector>
 
 namespace crossdesk {
@@ -215,25 +216,70 @@ HANDLE unattended_detail::OpenPrivateMachineFile(const std::filesystem::path& ro
   return INVALID_HANDLE_VALUE;
 }
 
+bool unattended_detail::MachineWriteFailure::Retryable() const {
+  // Windows can report ACCESS_DENIED for a rename while another process
+  // briefly has the destination open without FILE_SHARE_DELETE. Never treat
+  // a failed directory, file or ACL validation as permission to proceed.
+  return code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION ||
+         code == ERROR_USER_MAPPED_FILE || code == ERROR_DELETE_PENDING ||
+         (code == ERROR_ACCESS_DENIED && std::string_view(stage) == "replace");
+}
+
 bool unattended_detail::WritePrivateMachineFile(const std::filesystem::path& root,
-    const std::filesystem::path& path, const std::string& contents) {
+    const std::filesystem::path& path, const std::string& contents,
+    MachineWriteFailure* failure) {
+  if (failure) *failure = {};
+  const auto fail = [failure](const char* stage, DWORD code) {
+    if (failure) *failure = {stage, code};
+    SetLastError(code);
+    return false;
+  };
+  if (path.parent_path() != root) return fail("validate", ERROR_INVALID_NAME);
   const DWORD attributes = GetFileAttributesW(path.c_str());
-  if (attributes != INVALID_FILE_ATTRIBUTES &&
-      (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) return false;
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    const DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND) return fail("inspect", error);
+  } else {
+    if (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                      FILE_ATTRIBUTE_READONLY))
+      return fail("validate", ERROR_ACCESS_DENIED);
+    // A stale marker is replaceable only if it is still a private machine
+    // file. Never treat a rejected ACL or a hard link as a busy profile.
+    HANDLE existing = OpenPrivateMachineFile(root, path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
+    if (existing == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_FILE_NOT_FOUND) return fail("validate", error);
+    } else {
+      CloseHandle(existing);
+    }
+  }
   static std::atomic<unsigned long> sequence{0};
   const auto temporary = path.wstring() + L".tmp-" + std::to_wstring(GetCurrentProcessId()) +
       L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(sequence++);
   HANDLE output = OpenPrivateMachineFile(
       root, temporary, GENERIC_WRITE, 0, CREATE_NEW);
-  if (output == INVALID_HANDLE_VALUE) return false;
+  if (output == INVALID_HANDLE_VALUE) return fail("create", GetLastError());
   DWORD written = 0;
-  const bool saved = WriteFile(output, contents.data(), static_cast<DWORD>(contents.size()),
-      &written, nullptr) && written == contents.size() && FlushFileBuffers(output);
+  const char* stage = "write";
+  DWORD error = ERROR_SUCCESS;
+  if (!WriteFile(output, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr)) {
+    error = GetLastError();
+  } else if (written != contents.size()) {
+    error = ERROR_WRITE_FAULT;
+  } else if (!FlushFileBuffers(output)) {
+    stage = "flush";
+    error = GetLastError();
+  }
   CloseHandle(output);
-  if (saved && MoveFileExW(temporary.c_str(), path.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  if (error == ERROR_SUCCESS) {
+    if (MoveFileExW(temporary.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    stage = "replace";
+    error = GetLastError();
+  }
   DeleteFileW(temporary.c_str());
-  return false;
+  return fail(stage, error);
 }
 
 bool WriteUnattendedStatus(const std::string& identity, bool online,

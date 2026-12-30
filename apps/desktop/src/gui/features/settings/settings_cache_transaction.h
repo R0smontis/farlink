@@ -2,8 +2,24 @@
 #define CROSSDESK_SETTINGS_CACHE_TRANSACTION_H_
 
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 
 namespace crossdesk::settings_detail {
+
+// A missing generation permits migration from an older one. A present but
+// unreadable generation must never be confused with a first launch.
+inline bool ReadCacheIfPresent(const std::filesystem::path& path, void* data, std::size_t size) {
+  const auto status = std::filesystem::symlink_status(path);
+  if (status.type() == std::filesystem::file_type::not_found) return false;
+  if (!std::filesystem::is_regular_file(status))
+    throw std::runtime_error("Invalid credential cache file type");
+  std::ifstream input(path, std::ios::binary);
+  if (!input.read(static_cast<char*>(data), static_cast<std::streamsize>(size)))
+    throw std::runtime_error("Cannot read existing credential cache");
+  return true;
+}
 
 enum class CacheCommitResult {
   kCommitted,
