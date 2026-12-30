@@ -22,7 +22,7 @@
 #include "platform/windows/screen_capturer/screen_capturer_gdi.h"
 #include "platform/windows/screen_capturer/screen_capturer_win.h"
 #include "platform/windows/screen_capturer/windows_display_key.h"
-#include "windows_thread_dpi.h"
+#include "platform/windows/windows_thread_dpi.h"
 #else
 #include "platform/macos/screen_capturer/display_resolution_mac.h"
 #include "platform/macos/screen_capturer/screen_capturer_sck.h"
