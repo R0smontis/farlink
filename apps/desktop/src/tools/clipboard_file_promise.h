@@ -36,6 +36,23 @@ class ClipboardFilePromise {
   const std::vector<Entry>& entries() const { return entries_; }
   void SetRequest(std::function<void()> request);
   bool Request();
+  // Only bounded batches of regular files are eligible for eager delivery.
+  // The transport validates names, sizes, grants and the current offer token.
+  bool CanPrefetch() const { return CanPrefetch(entries_); }
+  template <class Item>
+  static bool CanPrefetch(const std::vector<Item>& entries) {
+    if (entries.empty() || entries.size() > 16) return false;
+    uint64_t left = 8 * 1024 * 1024;
+    for (const auto& entry : entries) {
+      if (entry.size > left) return false;
+      left -= entry.size;
+    }
+    return true;
+  }
+  std::shared_ptr<Files> ReadyFiles() const {
+    std::lock_guard lock(mutex_);
+    return cancelled_ ? nullptr : files_;
+  }
   // Background/native transfer threads only. Cancel always wakes waiters.
   std::shared_ptr<Files> Wait();
   void Resolve(std::shared_ptr<Files> files);

@@ -292,11 +292,13 @@ int main() {
     std::strcpy(host.i.host_name, "test-host");
     host.i.host_name_size = 9;
     host.i.supports_clipboard_image = true;
+    host.i.supports_clipboard_image_ack = true;
     const std::string message = host.to_json();
     ok &= Expect(message.find("supports_clipboard_image") != std::string::npos,
                  "supports_clipboard_image not serialized");
     RemoteAction parsed{};
-    ok &= Expect(parsed.from_json(message) && parsed.i.supports_clipboard_image,
+    ok &= Expect(parsed.from_json(message) && parsed.i.supports_clipboard_image &&
+                     parsed.i.supports_clipboard_image_ack,
                  "supports_clipboard_image round trip lost");
     FreeRemoteAction(parsed);
 
@@ -318,10 +320,36 @@ int main() {
                  "\"supports_high_fps\":false");
     RemoteAction parsed_legacy{};
     ok &= Expect(parsed_legacy.from_json(wire) &&
-                     !parsed_legacy.i.supports_clipboard_image,
+                     !parsed_legacy.i.supports_clipboard_image && !parsed_legacy.i.supports_clipboard_image_ack,
                  "absent capability defaulted to true");
     FreeRemoteAction(parsed_legacy);
     FreeRemoteAction(legacy);
+  }
+
+  {
+    using namespace crossdesk::clipboard_image;
+    using namespace std::chrono_literals;
+    Assembler assembler;
+    const std::string payload = FakePng(4 * 1024);
+    auto part = [&](unsigned i) {
+      return Frame(kChunk, 42, 4096, i, 4, std::string_view(payload).substr(i * 1024, 1024), 1024);
+    };
+    const auto t = std::chrono::steady_clock::time_point{};
+    std::string feedback;
+    assembler.Receive(part(1), t, &feedback);
+    ok &= Expect(feedback.empty(), "gap should not release flight credit");
+    assembler.Receive(part(0), t + 1ms, &feedback);
+    ok &= Expect(feedback == Frame(kProgress, 42, 4096, 2, 4, {}, 1024),
+                 "first receipt must cover only contiguous data");
+    assembler.Receive(part(0), t + 2ms, &feedback);
+    ok &= Expect(feedback.empty(), "duplicate must not earn credit");
+    assembler.Receive(part(2), t + 3ms, &feedback);
+    ok &= Expect(feedback.empty(), "feedback was not batched");
+    auto done = assembler.Receive(part(3), t + 4ms, &feedback);
+    ok &= Expect(done.png == payload &&
+                 feedback == Frame(kProgress, 42, 4096, 4, 4, {}, 1024), "final image receipt");
+    assembler.Receive(feedback, t + 5ms);
+    ok &= Expect(!assembler.pending(), "feedback must never start a new transfer");
   }
 
   if (ok) {

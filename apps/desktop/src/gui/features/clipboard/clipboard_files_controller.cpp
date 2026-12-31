@@ -65,6 +65,7 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
     std::shared_lock lock(owner_.connection_status_mutex_);
     ticket = owner_.incoming_sessions_.FileTransferTicket(remote);
   }
+  const auto pacer = supported ? owner_.transfers_.PacerFor(source, remote) : nullptr;
   std::shared_ptr<FileSession> previous;
   {
     std::lock_guard lock(file_sessions_mutex_);
@@ -140,6 +141,11 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
             if (file_progress_->transfer.offered) file_progress_->started = now;
             file_progress_->updated = now;
             file_progress_->transfer = progress;
+            // File bytes may arrive between UI polls. Delay the toast until
+            // the system pasteboard can actually hand out the local URLs.
+            if (file_progress_->waiting_for_cache &&
+                progress.status == file_transfer::ReceiveStatus::Completed)
+              file_progress_->transfer.status = file_transfer::ReceiveStatus::Receiving;
           }, [this, remote, weak] {
             const auto session = weak.lock();
             return FileSessionActive(remote, session) && session->SharingAllowed();
@@ -150,7 +156,7 @@ void ClipboardController::SetFileSupport(const std::string& remote, PeerEventHan
             const auto events = session->events.lock();
             return owner_.transfers_.OpenScopedSend(events.get(), remote, file,
                                                     {file_transfer::LanTarget::Paste, token});
-          });
+          }, pacer);
       slot = std::move(session);
     }
   }
@@ -281,21 +287,69 @@ void ClipboardController::SendLocalFiles(bool changed) {
   }
 }
 
+bool ClipboardController::OwnsPublishedFiles() const {
+#ifndef __OHOS__
+  if (!file_offer_) return false;
+  if (file_offer_->cached_change) return Clipboard::ChangeCount() == file_offer_->cached_change;
+  if (file_offer_->pending_change) return Clipboard::ChangeCount() == file_offer_->pending_change;
+  return Clipboard::OwnsFileOffer(file_offer_->offer);
+#else
+  return false;
+#endif
+}
+
 void ClipboardController::ApplyPendingFiles() {
 #ifndef __OHOS__
   if (file_offer_) {
     const auto published = file_offer_->session.lock();
     if (!file_offer_->offer->valid() || !FileSessionActive(file_offer_->remote, published) ||
         !published->SharingAllowed() || !published->transfer->Current(file_offer_->token) ||
-        !Clipboard::OwnsFileOffer(file_offer_->offer)) ClearFileOffer();
+        !OwnsPublishedFiles()) {
+      ClearFileOffer();
+    }
+#if defined(__APPLE__) || defined(_WIN32)
+    else if (!file_offer_->cached && file_offer_->offer->CanPrefetch() &&
+             file_offer_->publish_attempts < 12) {
+      // No wait on the UI thread. Expose real CF_HDROP / public.file-url
+      // entries to chat clients which do not consume shell file promises.
+      if (auto files = file_offer_->offer->ReadyFiles()) {
+        auto& offer = *file_offer_;
+        const auto expected = Clipboard::ChangeCount();
+        if (expected && OwnsPublishedFiles() && offer.revision == clipboard_revision_ &&
+            published->published_offer_authorized_ == offer.token &&
+            published->transfer->Current(offer.token) && published->SharingAllowed()) {
+          ++offer.publish_attempts;
+          if (Clipboard::SetCachedFiles(files->paths, expected, offer.cached_change)) {
+            offer.cached = std::move(files);
+            offer.pending_change = 0;
+            last_files_change_ = offer.cached_change;
+            std::lock_guard lock(file_progress_mutex_);
+            if (file_progress_ && file_progress_session_.lock() == published &&
+                file_progress_->transfer.token == offer.token) {
+              file_progress_->waiting_for_cache = false;
+              file_progress_->transfer.status = file_transfer::ReceiveStatus::Completed;
+              file_progress_->transfer.offered = false;
+              file_progress_->updated = std::chrono::steady_clock::now();
+            }
+          } else if (offer.publish_attempts == 12) {
+            offer.offer->Fail();
+            ClearFileOffer();
+          }
+        }
+      }
+    }
+#endif
   }
   std::optional<PendingFiles> pending;
   { std::lock_guard lock(pending_mutex_); pending.swap(pending_files_); }
   if (!pending) return;
   const auto session = pending->session.lock();
   const auto reject = [&] { if (session) session->transfer->CancelReceive(pending->token); };
-  // Observe a local copy even when SDL has not delivered its notification yet.
-  HandleLocalUpdate();
+  // Do not read or share a clipboard that predates consent. A newly copied
+  // local value always wins over metadata already in flight.
+  const auto current_change = Clipboard::ChangeCount();
+  if (current_change && current_change != observed_change_) { reject(); return; }
+  if (!current_change) HandleLocalUpdate();
   if (!FileSessionActive(pending->remote, session)) { reject(); return; }
   std::lock_guard commit_lock(pending_mutex_);
   const auto viewer = session->viewer.lock();
@@ -309,7 +363,21 @@ void ClipboardController::ApplyPendingFiles() {
       !session->transfer->Current(pending->token)) { reject(); return; }
   ClearFileOffer();
   Clipboard::FileOfferError error = Clipboard::FileOfferError::PublishFailed;
-  if (!Clipboard::SetFileOffer(pending->offer, &error)) {
+  const bool prefetch = pending->offer->CanPrefetch();
+  const auto previous_change = Clipboard::ChangeCount();
+  bool published = Clipboard::SetFileOffer(pending->offer, &error);
+#if defined(__APPLE__) || defined(_WIN32)
+  // Fallback for unavailable shell/OLE providers. Keep watching the original
+  // sequence until the complete batch can be committed as real local paths.
+  if (!published && prefetch && previous_change && previous_change == Clipboard::ChangeCount() &&
+      pending->offer->valid()) {
+    pending->pending_change = previous_change;
+    published = true;
+  }
+#else
+  (void)previous_change;
+#endif
+  if (!published) {
     LOG_WARN("Failed to publish clipboard file offer");
     // Reject metadata without starting a download, but explain why this
     // receiver cannot paste instead of leaving its user with a silent failure.
@@ -343,6 +411,9 @@ void ClipboardController::ApplyPendingFiles() {
     notice.started = notice.updated = std::chrono::steady_clock::now();
     notice.transfer.token = pending->token;
     notice.transfer.offered = true;
+#if defined(__APPLE__) || defined(_WIN32)
+    notice.waiting_for_cache = prefetch;
+#endif
     const auto& entries = pending->offer->entries();
     notice.transfer.files = entries.size();
     notice.transfer.name = entries.front().name;
@@ -352,12 +423,15 @@ void ClipboardController::ApplyPendingFiles() {
   }
   session->published_generation = generation;
   session->published_offer_authorized_ = pending->token;
-  ++clipboard_revision_;
+  pending->revision = ++clipboard_revision_;
   last_files_.clear();
   last_files_change_ = Clipboard::ChangeCount();
   last_text_.clear(); local_files_ = false;
   deferred_file_session_.reset(); deferred_local_session_.reset();
   file_offer_ = std::move(pending);
+  // Request() queues work on the existing transfer thread. The OS may have
+  // requested a paste as well; both requests share one token and one cache.
+  if (prefetch && !file_offer_->offer->Request()) ClearFileOffer();
 #endif
 }
 
@@ -381,6 +455,9 @@ void ClipboardController::ClearFileOffer() {
       file_progress_->updated = std::chrono::steady_clock::now();
     }
   }
+#if defined(__APPLE__) || defined(_WIN32)
+  if (file_offer_->cached_change) Clipboard::ClearCachedFiles(file_offer_->cached_change);
+#endif
   file_offer_->offer->Cancel();
   Clipboard::ClearFileOffer();
   file_offer_.reset();

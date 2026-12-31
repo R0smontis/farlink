@@ -65,10 +65,11 @@ std::filesystem::path MakeCache() {
 
 ClipboardFileTransfer::ClipboardFileTransfer(Send send, Begin begin, Offer offer,
                                              Progress progress, OnReceiveProgress receive_progress,
-                                             std::function<bool()> allowed, OpenLan open_lan)
+                                             std::function<bool()> allowed, OpenLan open_lan,
+                                             std::shared_ptr<file_transfer::FilePacer> pacer)
     : send_(std::move(send)), begin_(std::move(begin)), offer_(std::move(offer)),
       progress_(std::move(progress)), receive_progress_(std::move(receive_progress)),
-      allowed_(std::move(allowed)), open_lan_(std::move(open_lan)) {
+      allowed_(std::move(allowed)), open_lan_(std::move(open_lan)), pacer_(std::move(pacer)) {
   worker_ = std::thread([this] { Run(); });
 }
 
@@ -246,6 +247,7 @@ void ClipboardFileTransfer::StartNext() {
         if (link_ && link_->Write(data, size)) return 0;
         return SendPacket(kChunk, send_token_, data, size) ? 0 : -1;
       }, file_transfer::Session::Progress{});
+  outgoing_->SetPacer(pacer_, ClipboardFilePromise::CanPrefetch(items_));
   if (!outgoing_->Start(PathFromUtf8(item.path), item.name, Clock::now(), item.id) ||
       outgoing_->Snapshot().total != item.size) {
     SendPacket(kFailed, send_token_); ResetOutgoing(file_transfer::Status::Failed);

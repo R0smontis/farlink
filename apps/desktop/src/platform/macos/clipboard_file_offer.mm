@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "filesystem_utf8.h"
+#include "platform/macos/clipboard_files_mac.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -28,7 +29,7 @@ struct PasteState {
   std::atomic<unsigned> tasks{0};
   ~PasteState() {
     std::error_code ec;
-    std::filesystem::remove_all(directory, ec);
+    if (!directory.empty()) std::filesystem::remove_all(directory, ec);
   }
 };
 
@@ -152,6 +153,15 @@ bool Clipboard::SetFileOffer(std::shared_ptr<ClipboardFilePromise> offer, FileOf
     auto native = std::make_unique<NativeOffer>();
     auto state = std::make_shared<PasteState>();
     state->offer = std::move(offer);
+    if (state->offer->CanPrefetch()) {
+      NSPasteboard* board = NSPasteboard.generalPasteboard;
+      if (!macos_clipboard::ReserveFileSlot(board)) return false;
+      native->change = board.changeCount;
+      native->state = std::move(state);
+      current = std::move(native);
+      if (error) *error = FileOfferError::NoError;
+      return true;
+    }
     state->token = NSUUID.UUID.UUIDString.UTF8String;
     state->marker = ".crossdesk-paste-" + state->token;
     std::string pattern = std::string(NSTemporaryDirectory().UTF8String) + "crossdesk-paste-XXXXXX";

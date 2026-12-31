@@ -179,6 +179,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_relative_mouse = false;
   info.trackpad_backend = 0;
   info.supports_clipboard_image = false;
+  info.supports_clipboard_image_ack = false;
   info.mac_address[0] = '\0';
   info.supports_host_mute = false;
   info.accepts_host_mute_status = false;
@@ -187,6 +188,8 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_binary_input = false;
   info.supports_mouse_side_buttons = false;
   info.supports_cursor_modes = false;
+  info.supports_cursor_image = false;
+  info.supports_cursor_motion = false;
   info.voice_route = 0;
   info.gamepad_ticket = 0;
   info.supports_microphone_playback = false;
@@ -637,6 +640,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_relative_mouse", action.i.supports_relative_mouse},
           {"trackpad_backend", action.i.trackpad_backend},
           {"supports_clipboard_image", action.i.supports_clipboard_image},
+          {"supports_clipboard_image_ack", action.i.supports_clipboard_image_ack},
           {"supports_host_mute", action.i.supports_host_mute},
           {"accepts_host_mute_status", action.i.accepts_host_mute_status},
           {"supports_port_forward", action.i.supports_port_forward},
@@ -644,6 +648,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"supports_binary_input", action.i.supports_binary_input},
           {"supports_mouse_side_buttons", action.i.supports_mouse_side_buttons},
           {"supports_cursor_modes", action.i.supports_cursor_modes},
+          {"supports_cursor_motion", action.i.supports_cursor_motion},
           {"supports_cursor_image", action.i.supports_cursor_image}};
       if (action.i.supports_session_virtual_display) {
         if (action.i.supports_native_virtual_mode)
@@ -1232,6 +1237,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             (*pad == 1 || *pad == 2) ? pad->get<uint8_t>() : 0;
         output.i.supports_clipboard_image =
             host_info_object.value("supports_clipboard_image", false);
+        output.i.supports_clipboard_image_ack = output.i.supports_clipboard_image &&
+            host_info_object.value("supports_clipboard_image_ack", false);
         output.i.mac_address[0] = '\0';
         if (const auto mac = host_info_object.find("mac_address");
             mac != host_info_object.end() && mac->is_string()) {
@@ -1259,6 +1266,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_cursor_modes", false);
         output.i.supports_cursor_image =
             host_info_object.value("supports_cursor_image", false);
+        output.i.supports_cursor_motion =
+            host_info_object.value("supports_cursor_motion", false);
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

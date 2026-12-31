@@ -20,6 +20,7 @@ std::optional<LanOffer> LanOffer::Parse(const Json& j) {
   LanOffer offer{j.at("id").get<uint32_t>(), j.at("total").get<uint64_t>(),
                  j.at("pin").get<std::string>()};
   if (!LanFileStream::ValidPin(offer.pin)) return {};
+  offer.adaptive_chunks = j.value("adaptive_chunks", Json{}) == true;
   if (j.contains("scope") || j.contains("token")) {
     if (!Unsigned(j.value("token", Json{}), 1, UINT32_MAX)) return {};
     const auto scope = j.value("scope", Json{});
@@ -33,12 +34,12 @@ std::optional<LanOffer> LanOffer::Parse(const Json& j) {
 void LanOffer::Receive(LanFileStream& stream, const Control& send, const Deliver& deliver) const {
   const auto port = stream.Listen();
   if (!send({{"type", kLanFileType}, {"op", "answer"}, {"id", id}, {"pin", pin},
-             {"port", port}, {"peer_pin", stream.Fingerprint()}}) ||
+             {"port", port}, {"peer_pin", stream.Fingerprint()}, {"adaptive_chunks", adaptive_chunks}}) ||
       !port || !stream.Accept(pin)) return;
   uint64_t offset = 0;
   std::vector<char> packet;
   while (offset < total) {
-    if (!stream.Read(packet, id, total, offset)) {
+    if (!stream.Read(packet, id, total, offset, adaptive_chunks)) {
       // Stop this reader before acknowledging the precise handoff boundary.
       // No overlap is permitted by Session::AddRange, including ACK lag.
       stream.Close();
@@ -66,7 +67,7 @@ void LanSend::Start(const LanRoute& route, const SendState& file, const Control&
     pin_ = stream_->Fingerprint();
   }
   Json offer{{"type", kLanFileType}, {"op", "offer"}, {"id", id_},
-             {"total", file.total}, {"pin", pin_}};
+             {"total", file.total}, {"pin", pin_}, {"adaptive_chunks", true}};
   if (target.token) {
     offer["scope"] = target.kind == LanTarget::Drag ? "drag" : "paste";
     offer["token"] = target.token;
@@ -96,6 +97,7 @@ void LanSend::Reply(const Json& j) {
   if (op == "answer" && !answered_ && !stopped_) {
     answered_ = true;
     if (Unsigned(j.value("port", Json{}), 1024, 65535) && j.value("peer_pin", Json{}).is_string()) {
+      adaptive_chunks_ = j.value("adaptive_chunks", Json{}) == true;
       peer_pin_ = j.at("peer_pin").get<std::string>();
       if (LanFileStream::ValidPin(peer_pin_)) port_ = j.at("port").get<unsigned>();
     }
@@ -155,6 +157,6 @@ bool LanSend::Pump(Session& session, std::vector<char>& packet, bool paused) {
       return false;
     }
   }
-  return session.PumpWithBuffer(packet, Session::Clock::now(), paused);
+  return session.PumpWithBuffer(packet, Session::Clock::now(), paused, active_ && !adaptive_chunks_);
 }
 }  // namespace crossdesk::file_transfer

@@ -621,6 +621,11 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             @Override public void onAvailable(Network network) {
                 if (this == networks && recovery.available(network)) networkChanged("available");
             }
+            @Override public void onLinkPropertiesChanged(Network network, android.net.LinkProperties properties) {
+                // A new address/prefix can arrive after onAvailable, including
+                // on an existing default network. Do not restart active media.
+                if (this == networks) refreshIceInterfaces();
+            }
             @Override public void onLost(Network network) {
                 if (this == networks && recovery.lost(network)) networkChanged("lost");
             }
@@ -646,7 +651,14 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         }
     }
 
+    private void refreshIceInterfaces() {
+        if (started && !credentials.isShutdown()) {
+            credentials.execute(() -> NativeSession.refreshLocalInterfaces(context));
+        }
+    }
+
     private void networkChanged(String state) {
+        refreshIceInterfaces();
         android.util.Log.i("FarlinkSignal", "default_network=" + state + " foreground=" + foreground);
         scheduleRecovery();
     }
@@ -1702,6 +1714,13 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             }
             credentials.execute(() -> secrets.remove(credentialScope));
             finish("failed", "credential_rejected", true, reason);
+        }
+        @Override public void cursor(byte[] packet) {
+            if (!current() || !ready || !foreground || !displays.has(selectedDisplay)) return;
+            JSONObject source = displays.resolutions[selectedDisplay];
+            if (source == null || (!source.optBoolean("is_virtual", false) &&
+                    !virtual.owned.contains(source.optString("display_key", "")))) return;
+            emit("mobileCursor", mapOf("attempt", attempt, "packet", packet, "slot", selectedDisplay));
         }
         @Override public void videoSize(int width, int height, boolean pq, int display) {
             // A JNI event already queued on the UI thread may be from the

@@ -72,6 +72,7 @@ class Controller {
     std::function<std::string(Point point)> directory_at;
     std::function<std::string(UserFolder)> user_folder;
     std::function<void(const Notice& notice)> notice;
+    std::function<std::shared_ptr<file_transfer::FilePacer>(PeerEventHandler*, const std::string&)> pacer;
   };
 
   explicit Controller(Callbacks callbacks, bool start_worker = true);

@@ -650,6 +650,91 @@ void TestDropSameNameMultiFile() {
          "a specific shell folder takes priority over both fallbacks");
 }
 
+void TestClipboardPrefetchLimits() {
+  using Promise = crossdesk::ClipboardFilePromise;
+  constexpr uint64_t limit = 8 * 1024 * 1024;
+  Expect(!Promise({}).CanPrefetch(), "no empty clipboard batch");
+  Expect(Promise({{1, "capture.png", limit - 1}, {2, "note.txt", 1}}).CanPrefetch(),
+         "small clipboard batch includes its exact budget");
+  Expect(!Promise({{1, "a", limit}, {2, "b", 1}}).CanPrefetch() &&
+         !Promise({{1, "a", 1}, {2, "b", UINT64_MAX}}).CanPrefetch(),
+         "large or overflowing totals remain on demand");
+  Expect(!Promise(std::vector<Promise::Entry>(17)).CanPrefetch(), "bounded clipboard batch count");
+  Promise offer({{1, "capture.png", 1}});
+  int calls = 0;
+  offer.SetRequest([&] { ++calls; });
+  Expect(offer.Request() && offer.Request() && calls == 1 && !offer.ReadyFiles(),
+         "prefetch and an early OS paste share a non-blocking request");
+  auto files = std::make_shared<Promise::Files>();
+  offer.Resolve(files);
+  Expect(offer.ReadyFiles() == files && offer.Wait() == files, "both consumers see the same cache");
+  offer.Cancel();
+  Expect(!offer.ReadyFiles() && !offer.Request(), "cancellation closes access to prefetched data");
+}
+
+// Exercise both real transfer workers. No native paste or blocking Wait()
+// is issued before resolving and inspecting the prefetched files.
+void TestClipboardEagerCopy() {
+  using Transfer = crossdesk::ClipboardFileTransfer;
+  using Offer = std::shared_ptr<crossdesk::ClipboardFilePromise>;
+  using namespace std::chrono_literals;
+  TempDir temp("eager-copy");
+  const auto image = temp.path / "capture.png";
+  const auto note = temp.path / "note.txt";
+  const std::string pixels(crossdesk::kFileChunkSize * 2 + 17, '\0');
+  WriteFile(image, pixels);
+  WriteFile(note, "copied back");
+  struct Endpoint {
+    std::atomic<int> requests{0};
+    std::promise<bool> completed;
+    Offer pending;
+    std::unique_ptr<Transfer> worker;
+    void Start(Endpoint& remote) {
+      worker = std::make_unique<Transfer>(
+          [&remote](const std::string& frame) {
+            remote.worker->Receive(frame.data(), frame.size());
+            return true;
+          }, [] { return std::optional<uint64_t>{1}; },
+          [this](Offer offer, uint64_t, uint32_t token) {
+            pending = std::move(offer);
+            pending->SetRequest([this, token] {
+              ++requests;
+              if (!worker->Paste(token)) pending->Cancel();
+            });
+            if (!pending->CanPrefetch() || !pending->Request()) completed.set_value(false);
+          }, Transfer::Progress{}, [this](const Transfer::ReceiveProgress& progress) {
+            if (progress.status == ft::ReceiveStatus::Completed)
+              completed.set_value(true);
+          });
+    }
+    bool Received() {
+      auto ready = completed.get_future();
+      return ready.wait_for(3s) == std::future_status::ready && ready.get();
+    }
+  } left, right;
+  left.Start(right);
+  right.Start(left);
+  left.worker->Copy({PathText(image), PathText(note)});
+  if (Expect(right.Received(), "small files complete before any OS paste request")) {
+    const auto files = right.pending->ReadyFiles();
+    Expect(files && files->paths.size() == 2 &&
+               ReadFile(crossdesk::PathFromUtf8(files->paths[0])) == pixels &&
+               ReadFile(crossdesk::PathFromUtf8(files->paths[1])) == "copied back",
+           "the entire prefetched batch is available in copy order");
+    Expect(right.pending->Request() && right.requests == 1,
+           "a subsequent paste does not redownload cached files");
+    right.worker->Copy({PathText(note)});
+    if (Expect(left.Received(), "reverse clipboard copy also completes without a paste")) {
+      const auto back = left.pending->ReadyFiles();
+      Expect(back && back->paths.size() == 1 &&
+                 ReadFile(crossdesk::PathFromUtf8(back->paths[0])) == "copied back" &&
+                 left.requests == 1, "reverse copy delivers its own cache");
+    }
+  }
+  left.worker->Stop();
+  right.worker->Stop();
+}
+
 void TestClipboardPasteAfterBlur(bool revoke, bool lan = false, unsigned interrupt_after = 0) {
   using Transfer = crossdesk::ClipboardFileTransfer;
   using Promise = std::shared_ptr<crossdesk::ClipboardFilePromise>;
@@ -743,6 +828,7 @@ void TestClipboardPasteAfterBlur(bool revoke, bool lan = false, unsigned interru
       if (!revoke && Expect(done.wait_for(2s) == std::future_status::ready && done.get(),
                             "blurred paste completes with the exact byte count")) {
         const auto files = pending->Wait();
+        Expect(pending->ReadyFiles() == files, "completed transfer can publish paths without waiting");
         // The clipboard worker publishes completion inside deliver(). The TLS
         // reader only counts the accepted packet after deliver() returns.
         stream.Wait();
@@ -1104,6 +1190,8 @@ int main() {
   TestCancel();
   TestWrongSession();
   TestDropSameNameMultiFile();
+  TestClipboardPrefetchLimits();
+  TestClipboardEagerCopy();
   TestClipboardPasteAfterBlur(false);
   TestClipboardPasteAfterBlur(true);
   TestClipboardPasteAfterBlur(false, true);

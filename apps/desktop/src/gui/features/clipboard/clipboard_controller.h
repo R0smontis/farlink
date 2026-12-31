@@ -8,6 +8,9 @@
 #define _CLIPBOARD_CONTROLLER_H_
 
 #include <atomic>
+#include <condition_variable>
+#include <thread>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -19,6 +22,7 @@
 #include <unordered_map>
 #include "clipboard.h"
 #include "clipboard_file_transfer.h"
+#include <clipboard_image_flow.h>
 #include "clipboard_image_wire.h"
 
 namespace crossdesk::gui_detail {
@@ -51,7 +55,10 @@ public:
   void ApplyPendingRemoteText();
   bool CopyPrivateText(const char* text, void* native_window);
   bool QueueRead(std::function<void(std::optional<std::string>)> complete);
-  void HandleLocalUpdate(bool external_event = false);
+  // False when a new OS payload is not yet readable (e.g. a screenshot
+  // utility still has OpenClipboard). No sleeping on the event thread.
+  bool HandleLocalUpdate(bool external_event = false);
+  void ObserveClipboard(uint64_t change) { observed_change_ = change; }
   void ReceiveWeb(const char* data, size_t size, const std::string& remote_id,
                    PeerEventHandler* source);
   void ForgetWeb(const std::string& remote_id);
@@ -67,7 +74,7 @@ public:
   // supports_clipboard_image capability in the peer's host information and
   // gates both directions — legacy peers never receive image frames.
   void SetImageSupport(const std::string& remote_id, PeerEventHandler* source,
-                       bool supported);
+                       bool supported, bool feedback);
   void ReceiveImageFrame(const char* data, size_t size,
                          const std::string& remote_id,
                          PeerEventHandler* source);
@@ -77,6 +84,7 @@ public:
     ClipboardFileTransfer::ReceiveProgress transfer;
     std::chrono::steady_clock::time_point started, updated;
     Clipboard::FileOfferError offer_error = Clipboard::FileOfferError::NoError;
+    bool waiting_for_cache = false;
   };
   std::optional<FileReceiveProgress> FileReceiveSnapshot();
   // Only the connection that owns the current receive reports it.
@@ -94,12 +102,17 @@ private:
     std::mutex assembly_mutex;
     uint64_t generation = 0;
     clipboard_image::Assembler assembler;
+    bool feedback = false;
+    std::weak_ptr<clipboard_image::ImageFlow> outbound;
+    uint32_t assembling_id = 0;
+    uint64_t local_revision = 0;
   };
   bool FileSessionActive(const std::string& remote_id, const std::shared_ptr<FileSession>& session);
   void SendLocalFiles(bool changed);
   void ApplyPendingFiles();
   void StopFiles();
   void ClearFileOffer();
+  bool OwnsPublishedFiles() const;
   void ApplyPendingWrite();
   bool WebSessionActive(const std::string& remote_id,
                          const std::shared_ptr<WebSession>& session);
@@ -108,9 +121,22 @@ private:
   void SendDeferredLocalText();
   bool ImageSessionActive(const std::string& remote_id,
                           const std::shared_ptr<ImageSession>& session);
-  int SendImageToController(const std::string& remote_id,
-                            const std::string& png);
-  int SendImageToPeers(const std::string& png);
+  struct ImageTarget {
+    std::string remote;
+    std::weak_ptr<ImageSession> session;
+    uint64_t generation;
+    std::shared_ptr<clipboard_image::ImageFlow> flow;
+  };
+  struct ImageJob {
+    std::string png;
+    std::vector<ImageTarget> targets;
+    uint64_t revision;
+    uint32_t id;
+  };
+  void SendImageToPeers(std::string png);
+  void RunImageSender();
+  void StopImageSender();
+  bool SendImageFrame(const ImageTarget& target, const std::string& frame);
   void ApplyPendingImage();
 
   GuiRuntime &owner_;
@@ -143,6 +169,10 @@ private:
     std::shared_ptr<ClipboardFilePromise> offer;
     uint64_t revision;
     uint32_t token;
+    uint64_t cached_change = 0;
+    uint64_t pending_change = 0;
+    unsigned publish_attempts = 0;
+    std::shared_ptr<ClipboardFilePromise::Files> cached = {};
   };
   std::optional<PendingFiles> pending_files_;
   std::optional<PendingFiles> file_offer_;
@@ -152,6 +182,10 @@ private:
   std::optional<FileReceiveProgress> file_progress_;
   std::weak_ptr<FileSession> file_progress_session_;
   std::mutex image_sessions_mutex_;
+  std::mutex image_send_mutex_;
+  std::condition_variable image_ready_;
+  std::optional<ImageJob> pending_image_send_;
+  std::thread image_sender_;
   std::unordered_map<std::string, std::shared_ptr<ImageSession>> image_sessions_;
   // UI thread only: the newest remote image waiting for SDL-thread apply.
   std::optional<std::string> pending_remote_image_;
@@ -161,6 +195,10 @@ private:
   // payload completed. Mirrored against the live value in ApplyPendingImage
   // so a focus/control flip invalidates the queued write exactly like text.
   uint64_t pending_image_generation_ = 0;
+  uint64_t pending_image_revision_ = 0;
+  unsigned pending_image_attempts_ = 0;
+  std::atomic<uint64_t> local_revision_{0};
+  uint64_t observed_change_ = 0;
   uint32_t next_image_transfer_id_ = 1;
   // Hash of the local clipboard image most recently sent or suppressed; UI
   // thread only. Breaks A->B->A loops when both ends copy the same pixels.

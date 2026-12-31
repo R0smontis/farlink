@@ -34,7 +34,8 @@ class LanFileStream {
   bool Accept(const std::string& sender_pin);
   bool Connect(unsigned port, const std::string& receiver_pin);
   bool Write(const char* bytes, size_t size);
-  bool Read(std::vector<char>& packet, uint32_t id, uint64_t total, uint64_t offset);
+  bool Read(std::vector<char>& packet, uint32_t id, uint64_t total, uint64_t offset,
+            bool adaptive_chunks = false);
   void Stop() { stopped_.store(true); }
   void Close();
 

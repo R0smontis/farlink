@@ -73,6 +73,7 @@
 #include "host_file_drop.h"
 #include "runtime/account_runtime.h"
 #include "runtime/cursor_state_provider.h"
+#include "runtime/cursor_motion.h"
 #include "runtime/gui_runtime.h"
 #include "runtime/relay_quality.h"
 
@@ -707,6 +708,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     ClearShellViewports();
 #endif
     StopGamepads();
+#if defined(_WIN32) || defined(__APPLE__)
+    cursor_motion_.Stop();
+#endif
     gamepad_sender_.Shutdown();  // Before peer teardown and SDL_Quit.
     RetireInputTarget();
     started_ = false;
@@ -1643,7 +1647,7 @@ class FarlinkCoreEngine : public GuiRuntime {
           return reply(false, "session_replaced");
       }
       clipboard_.ResetHostedFileGrant(remote_id);
-      clipboard_baseline_ = Clipboard::ChangeCount();
+      ObserveClipboard(Clipboard::ChangeCount());
       BumpVersion();
       return reply(true);
     }
@@ -4867,7 +4871,11 @@ class FarlinkCoreEngine : public GuiRuntime {
   struct CursorDelivery {
     uint64_t ticket = 0;
     bool accepts_images = false;
+    bool motion = false;
     int display = -1;
+    // The viewer can attach its virtual surface after the first image.
+    bool initial_sprite = true;
+    std::chrono::steady_clock::time_point sprite_repeat{};
     CursorState sent{};
     std::chrono::steady_clock::time_point heartbeat{};
     std::chrono::steady_clock::time_point retry_at{};
@@ -4877,6 +4885,9 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!screen_capturer_is_started_ || devices_.IsHostScreenLocked() ||
         !IncomingAssistanceAllowed()) {
       cursor_deliveries_.clear();
+#if defined(_WIN32) || defined(__APPLE__)
+      cursor_motion_.Pause();
+#endif
       return;
     }
     bool images = false;
@@ -4891,17 +4902,58 @@ class FarlinkCoreEngine : public GuiRuntime {
             (managed_host_frontend_ && !id.starts_with("lan/"))) continue;
         auto& delivery = cursor_deliveries_[id];
         delivery.ticket = session.ticket;
+        delivery.accepts_images = cursor_image_controllers_.contains(id);
 #if defined(_WIN32) || defined(__APPLE__)
-        if (delivery.display != session.display) {
+        const bool fast_motion = cursor_motion_controllers_.contains(id) &&
+            std::any_of(last_display_resolutions_.begin(), last_display_resolutions_.end(),
+                [&](const DisplayResolutionInfo& info) {
+                  if (info.display_id != session.display) return false;
+                  return info.is_virtual.value_or(false) ||
+                      (!info.display_key.empty() && std::any_of(
+                          session_virtual_leases_.begin(), session_virtual_leases_.end(),
+                          [&](const auto& lease) {
+                            return !lease.releasing && lease.key == info.display_key;
+                          }));
+                });
+        if (delivery.display != session.display || delivery.motion != fast_motion) {
           delivery.display = session.display;
+          delivery.motion = fast_motion;
           delivery.heartbeat = {};
           delivery.sent = {};
+          delivery.sprite_repeat = {};
+          delivery.initial_sprite = true;
         }
 #endif
-        delivery.accepts_images = cursor_image_controllers_.contains(id);
         images |= delivery.accepts_images;
       }
     }
+#if defined(_WIN32) || defined(__APPLE__)
+    std::vector<CursorMotion::Target> motion;
+    for (const auto& [id, delivery] : cursor_deliveries_) {
+      if (delivery.motion && delivery.display >= 0 && delivery.display < 32)
+        motion.push_back({id, delivery.ticket, delivery.display});
+    }
+#ifdef __APPLE__
+    // Only ScreenCaptureKit has a capture-wide flag. Windows samples the
+    // monitor under the pointer, independent of the primary capture.
+    if (devices_.CaptureCursorEmbedded()) motion.clear();
+#endif
+    if (motion.empty()) {
+      cursor_motion_.Pause();
+    } else {
+      cursor_motion_.Update(devices_.display_info_list(), std::move(motion), host_cursor_sequence_,
+          [this](const CursorMotion::Target& t, const mobile_cursor::Position& packet) {
+            {
+              std::shared_lock lock(connection_status_mutex_);
+              if (!incoming_sessions_.Find(t.id, t.ticket) ||
+                  !incoming_sessions_.WantsVideo(t.id) ||
+                  incoming_sessions_.Display(t.id) != t.display ||
+                  !cursor_motion_controllers_.contains(t.id)) return false;
+            }
+            return SendControllerDataUnreliable(t.id, packet.data(), packet.size(), kDataStream) == 0;
+          });
+    }
+#endif
     if (cursor_deliveries_.empty()) return;
     if (!host_cursor_) host_cursor_.emplace();
     CursorState sample{};
@@ -4937,9 +4989,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         state.shape = RemoteCursorShape::none;
       }
       if (!delivery.accepts_images) state.image_hash = 0;
-      if (!refresh && now < delivery.heartbeat &&
+      if (delivery.motion) state.position_update = false;
+      const bool resend = delivery.motion && state.image_hash &&
+          delivery.sprite_repeat != std::chrono::steady_clock::time_point{} &&
+          now >= delivery.sprite_repeat;
+      if (!refresh && !resend && now < delivery.heartbeat &&
           SameCursorAppearance(delivery.sent, state)) continue;
-      if (!refresh && state.position_update) {
+      if (!delivery.motion && !refresh && state.position_update) {
         std::lock_guard lock(remote_pointer_input_mutex_);
         const auto it = last_remote_pointer_input_time_.find(id);
         if (it != last_remote_pointer_input_time_.end() &&
@@ -4951,12 +5007,20 @@ class FarlinkCoreEngine : public GuiRuntime {
       action.cs = state;
       // The mouse stream can open before the viewer commits Connected. The
       // first negotiated mode refresh must also seed its bitmap cache.
-      if (state.image_hash && (refresh || state.image_hash != delivery.sent.image_hash))
+      if (state.image_hash && (refresh || resend || state.image_hash != delivery.sent.image_hash))
         action.cursor_image_rgba_rle_b64.swap(host_cursor_image_);
       const auto wire = action.to_json();
       if (!action.cursor_image_rgba_rle_b64.empty())
         action.cursor_image_rgba_rle_b64.swap(host_cursor_image_);
       if (SendControllerData(id, wire.data(), wire.size(), mouse_label_.c_str()) == 0) {
+        if (delivery.motion && state.image_hash && !host_cursor_image_.empty()) {
+          if (delivery.initial_sprite) {
+            delivery.initial_sprite = false;
+            delivery.sprite_repeat = now + std::chrono::seconds(1);
+          } else if (resend) {
+            delivery.sprite_repeat = {};
+          }
+        }
         delivery.sent = state;
         delivery.heartbeat = now + std::chrono::milliseconds(500);
       } else {
@@ -5227,10 +5291,25 @@ class FarlinkCoreEngine : public GuiRuntime {
     }
   }
 
+  void ObserveClipboard(uint64_t change) {
+    clipboard_.ObserveClipboard(change);
+    clipboard_baseline_ = change;
+    clipboard_read_attempts_ = 0;
+  }
+
+  void ReadClipboardChange(uint64_t change) {
+    if (change != clipboard_retry_change_) {
+      clipboard_retry_change_ = change;
+      clipboard_read_attempts_ = 0;
+    }
+    if (clipboard_.HandleLocalUpdate(true) || ++clipboard_read_attempts_ >= 6)
+      ObserveClipboard(change);
+  }
+
   void SetClipboardAllowed(RemoteSession& session, bool allowed) {
     if (session.clipboard_allowed_.exchange(allowed) != allowed) {
       ++session.input_generation_;
-      if (allowed) clipboard_baseline_ = Clipboard::ChangeCount();
+      if (allowed) ObserveClipboard(Clipboard::ChangeCount());
     }
   }
 
@@ -5259,8 +5338,8 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (allow && same_viewer) {
       const auto current = Clipboard::ChangeCount();
       if (current != blur_count) {
-        clipboard_baseline_ = current;
-        clipboard_.HandleLocalUpdate(true);
+        ObserveClipboard(blur_count);
+        ReadClipboardChange(current);
       }
     }
   }
@@ -5269,7 +5348,6 @@ class FarlinkCoreEngine : public GuiRuntime {
     if (!clipboard_available_) return;
     const auto now = std::chrono::steady_clock::now();
     if (now < next_clipboard_poll_) return;
-    next_clipboard_poll_ = now + std::chrono::milliseconds(150);
     const auto viewer = clipboard_focus_.lock();
     if (viewer && viewer->clipboard_allowed_ && !InteractiveSessionReady(viewer)) SetClipboardFocus(viewer, false);
     bool sharing = viewer && viewer->clipboard_allowed_;
@@ -5279,15 +5357,13 @@ class FarlinkCoreEngine : public GuiRuntime {
         if (entry.clipboard_grant) { sharing = true; break; }
       }
     }
-    clipboard_.ApplyPendingRemoteText();
+    // Sample the cheap OS change counter sooner during sharing. Expensive
+    // payload reads still happen only on a new local copy.
+    next_clipboard_poll_ = now + std::chrono::milliseconds(sharing ? 32 : 150);
     const auto change = Clipboard::ChangeCount();
-    if (!sharing) {
-      clipboard_baseline_ = change;
-      return;
-    }
-    if (change == clipboard_baseline_) return;
-    clipboard_baseline_ = change;
-    clipboard_.HandleLocalUpdate(true);
+    if (!sharing) ObserveClipboard(change);
+    else if (change != clipboard_baseline_) ReadClipboardChange(change);
+    clipboard_.ApplyPendingRemoteText();
   }
 
   void AttachVideoBridgesToSessions() {
@@ -5327,6 +5403,8 @@ class FarlinkCoreEngine : public GuiRuntime {
   std::weak_ptr<RemoteSession> last_clipboard_viewer_;
   uint64_t last_clipboard_blur_count_ = 0;
   uint64_t clipboard_baseline_ = 0;
+  uint64_t clipboard_retry_change_ = 0;
+  unsigned clipboard_read_attempts_ = 0;
   std::chrono::steady_clock::time_point next_clipboard_poll_{};
   bool sdl_inited_ = false;
   bool proxy_rebuild_deferred_ = false;
@@ -5341,7 +5419,10 @@ class FarlinkCoreEngine : public GuiRuntime {
   uint64_t relative_input_binding_ = 0;
   std::optional<CursorStateProvider> host_cursor_;
   std::string host_cursor_image_;
-  uint32_t host_cursor_sequence_ = 0;
+  std::atomic<uint32_t> host_cursor_sequence_{0};
+#if defined(_WIN32) || defined(__APPLE__)
+  CursorMotion cursor_motion_;
+#endif
   std::unordered_map<std::string, CursorDelivery> cursor_deliveries_;
   std::unordered_map<std::string, SessionCursor> session_cursors_;
   // Optional display name supplied with a connect request, keyed by session

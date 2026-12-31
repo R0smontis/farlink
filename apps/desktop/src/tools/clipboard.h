@@ -62,8 +62,14 @@ class Clipboard {
   // over a file manager's accompanying text representation. No move/delete.
   static std::optional<std::vector<std::string>> GetFiles();
   static bool SetFiles(const std::vector<std::string>& paths);
+#if defined(__APPLE__) || defined(_WIN32)
+  // Replace only our own, still-current promise. Never clear a newer copy.
+  static bool SetCachedFiles(const std::vector<std::string>& paths, uint64_t expected,
+                             uint64_t& published);
+  static void ClearCachedFiles(uint64_t published);
+#endif
   static uint64_t ChangeCount();
-  // Publish metadata only. File contents are requested by an actual OS paste.
+  // Publish native paste promises. Large files are requested only on paste.
   // Keep enumerators distinct from X11 macros, including None and Success.
   enum class FileOfferError { NoError, UnavailableRuntime, MountFailed, PublishFailed };
   static bool SetFileOffer(std::shared_ptr<ClipboardFilePromise> offer,

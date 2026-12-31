@@ -1272,7 +1272,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->clipboard_.SetFileSupport(remote_id, handler,
           remote_action.i.supports_file_clipboard && remote_action.i.file_clipboard_version == 2);
       runtime->clipboard_.SetImageSupport(remote_id, handler,
-          remote_action.i.supports_clipboard_image);
+          remote_action.i.supports_clipboard_image, remote_action.i.supports_clipboard_image_ack);
     }
     bool is_client_mode = false;
     std::shared_ptr<GuiRuntime::RemoteSession> props;
@@ -1428,6 +1428,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
             runtime->cursor_image_controllers_.insert(remote_id);
           else
             runtime->cursor_image_controllers_.erase(remote_id);
+          if (remote_action.i.supports_cursor_motion && !remote_action.i.data_only &&
+              (remote_action.i.platform == HostPlatform::Android ||
+               remote_action.i.platform == HostPlatform::IOS))
+            runtime->cursor_motion_controllers_.insert(remote_id);
+          else
+            runtime->cursor_motion_controllers_.erase(remote_id);
         }
       }
       LOG_DEBUG("Remote hostname: [{}]", host_name);

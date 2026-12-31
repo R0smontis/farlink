@@ -61,7 +61,13 @@ bool CheckPolicy() {
     if (LanRoute::FromEndpoints(v4.local, peer)) return false;
   const Json offer{{"type", kLanFileType}, {"op", "offer"}, {"id", kId}, {"total", kBytes},
                    {"pin", std::string(64, 'a')}};
-  if (!LanOffer::Parse(offer)) return false;
+  auto old = LanOffer::Parse(offer);
+  auto capable = offer;
+  capable["adaptive_chunks"] = true;
+  const auto paced = LanOffer::Parse(capable);
+  if (!old || old->adaptive_chunks || !paced || !paced->adaptive_chunks) return false;
+  capable["adaptive_chunks"] = "true";
+  if (LanOffer::Parse(capable)->adaptive_chunks) return false;
   for (const Json& bad : Json::array({{{"id", 0u}}, {{"id", -1}}, {{"id", 1.5}},
                                      {{"id", uint64_t{1} << 32}}, {{"total", 1u}},
                                      {{"total", UINT64_MAX}}, {{"pin", std::string(64, 'z')}},
@@ -92,7 +98,7 @@ bool RejectWrongPin(bool wrong_client) {
   return !accepted.get() && !connected;
 }
 
-enum class Scenario { Normal, Interrupted, SenderStopped, Cancel, Declined };
+enum class Scenario { Normal, Interrupted, SenderStopped, Cancel, Declined, Adaptive, Legacy };
 
 bool RoundTrip(const fs::path& dir, Scenario scenario) {
   const std::string name = "payload.bin";
@@ -128,11 +134,20 @@ bool RoundTrip(const fs::path& dir, Scenario scenario) {
     return receiver.Receive(bytes, size) ? 0 : -1;
   }, {});
   sender = &tx;
+  const bool adaptive = scenario == Scenario::Adaptive;
+  const bool legacy = scenario == Scenario::Legacy;
+  std::atomic<uint64_t> received_boundary{0};
+  if (adaptive || legacy) {
+    auto pacer = std::make_shared<FilePacer>();
+    pacer->Observe({1, true, 4, 10000000, 0, 0, 0, 0});
+    tx.SetPacer(pacer);
+  }
   if (!tx.Start(source, name, Session::Clock::now(), kId)) return false;
   std::future<void> reader;
   link.Start(loopback, tx.Snapshot(), [&](const Json& request) {
     auto offer = LanOffer::Parse(Json::parse(request.dump()));
-    if (!offer) return false;
+    if (!offer || !offer->adaptive_chunks) return false;
+    if (legacy) offer->adaptive_chunks = false;
     if (scenario == Scenario::Declined) {
       auto reply = request;
       reply["op"] = "answer";
@@ -142,13 +157,18 @@ bool RoundTrip(const fs::path& dir, Scenario scenario) {
     }
     reader = std::async(std::launch::async, [&, offer] {
       offer->Receive(*stream, [&](const Json& reply) {
-        link.Reply(Json::parse(reply.dump()));
+        auto wire = Json::parse(reply.dump());
+        if (legacy) wire.erase("adaptive_chunks");
+        link.Reply(wire);
         return true;
       }, [&](const char* data, size_t size) {
         FileChunkView chunk;
         if (!DecodeFileChunk(data, size, &chunk) || !receiver.Receive(data, size)) return false;
         if (chunk.header.flags == kFileHoldFlag) ++holds;
-        else if (++accepted == 5 && scenario == Scenario::Interrupted) stream->Stop();
+        else {
+          received_boundary = chunk.header.offset + chunk.header.chunk_size;
+          if (++accepted == 5 && (adaptive || scenario == Scenario::Interrupted)) stream->Stop();
+        }
         return true;
       });
     });
@@ -162,6 +182,11 @@ bool RoundTrip(const fs::path& dir, Scenario scenario) {
     ok = link.Pump(tx, packet, false) && link.Pump(tx, packet, true);
     while (ok && !holds && Session::Clock::now() < deadline) std::this_thread::sleep_for(1ms);
     ok = ok && holds == 1 && accepted == 1;
+    if (adaptive) {
+      ok = ok && received_boundary > 0 && received_boundary < kFileChunkSize &&
+           !tx.ResumeAt(kId, received_boundary - 1);
+    }
+    if (legacy) ok = ok && received_boundary == kFileChunkSize;
   }
   if (scenario == Scenario::Cancel) {
     link.Stop();
@@ -184,7 +209,9 @@ bool RoundTrip(const fs::path& dir, Scenario scenario) {
     return ok && !completed && tx.Snapshot().status == Status::Cancelled &&
            fallback == 1 && fs::is_empty(destination);
   if (!ok || tx.Snapshot().status != Status::Completed || completed != 1) return false;
-  if (scenario == Scenario::Normal && (fallback || !link.Active())) return false;
+  if ((scenario == Scenario::Normal || legacy) && (fallback || !link.Active())) return false;
+  if (adaptive && (link.Active() || !fallback || boundary != received_boundary ||
+                   boundary % kFileChunkSize == 0)) return false;
   if (scenario == Scenario::Declined && (boundary != 0 || accepted)) return false;
   // The last ACK covers one chunk, but the peer has actually written five.
   if (scenario == Scenario::Interrupted && (boundary != 5 * kFileChunkSize || link.Active())) return false;
@@ -200,7 +227,7 @@ int main() {
     return 1;
   }
   for (auto mode : {Scenario::Normal, Scenario::Interrupted, Scenario::SenderStopped,
-                    Scenario::Cancel, Scenario::Declined}) {
+                    Scenario::Cancel, Scenario::Declined, Scenario::Adaptive, Scenario::Legacy}) {
     const auto dir = fs::temp_directory_path() /
         ("farlink-file-test-" + std::to_string(Session::Clock::now().time_since_epoch().count()));
     if (!fs::create_directory(dir)) return 2;
@@ -211,5 +238,5 @@ int main() {
       return 3;
     }
   }
-  std::cout << "LAN file authentication, pause, exact resume, cancellation and fallback passed" << std::endl;
+  std::cout << "LAN file authentication, pause, adaptive and legacy chunks, exact resume, cancellation and fallback passed" << std::endl;
 }

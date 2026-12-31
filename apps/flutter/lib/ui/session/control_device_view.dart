@@ -19,6 +19,8 @@ import '../../core/farlink_models.dart';
 import '../../core/host_update.dart';
 import 'host_update_screen.dart';
 import '../../core/session_displays.dart';
+import '../../core/display_panel.dart';
+import 'mobile_cursor_overlay.dart';
 import '../../core/foreground_shortcuts.dart';
 import '../../core/remote_mouse_buttons.dart';
 import '../../core/native_bridge.dart';
@@ -1756,6 +1758,8 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                   displayLabel: s.displays.activeLabel,
                   nativeSize: s.displays.active?.nativeSize,
                   displaySources: s.displays.sources,
+                  virtualPanel: s.displays.showingVirtual(s.selectedDisplay),
+                  superScreenEnabled: s.superScreen.enabled,
                   activeDisplayId: s.displays.received,
                   pendingDisplayId: s.displays.pending,
                   displayBinding: s.displays.binding,
@@ -2133,6 +2137,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           )
         : null;
     final androidControl = state.androidViewer && !session.watchOnly;
+    final panelView = state.mobileViewer && (session.superScreenEnabled || session.virtualPanel);
     // Only the Linux runner needs a Flutter readback. All other runners
     // freeze the native plane without adding a layer to the frame path.
     Widget captureBoundary(Widget child) =>
@@ -2144,7 +2149,7 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
           ? _AndroidPicture(
               viewport: constraints.biggest,
               source: Size(session.width.toDouble(), session.height.toDouble()),
-              padding: MediaQuery.viewPaddingOf(context).copyWith(
+              padding: panelView ? EdgeInsets.zero : MediaQuery.viewPaddingOf(context).copyWith(
                 top: MediaQuery.paddingOf(context).top,
               ),
               panBasis: _androidPanBasis,
@@ -2180,6 +2185,11 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
                 annotations: _annotations,
                 smallWindowMode: state.smallWindowMode,
                 mobileInsets: mobileInsets,
+                mobileCursor: state.mobileViewer && session.virtualPanel &&
+                        !_mobileVirtualMouseVisible && !_mobileTrackpadMode && !session.hostDisconnected
+                    ? MobileCursorOverlay(cursor: ctrl.mobileCursor,
+                        source: Size(session.width.toDouble(), session.height.toDouble()))
+                    : null,
                 android: android,
                 mobileZoomScale: _mobileZoomScale,
                 mobilePanOffset: _mobilePanOffset,
@@ -2722,7 +2732,16 @@ class _ControlDeviceViewState extends ConsumerState<ControlDeviceView>
       onKeyEvent: _handleKeyEvent,
       child: ColoredBox(
         color: const Color(0xFF0A0B0E),
-        child: state.mobileViewer
+        child: panelView
+            ? Padding(
+                padding: DisplayPanel.of(View.of(context)).padding,
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeLeft: true, removeRight: true, removeTop: true, removeBottom: true,
+                  child: viewportStack,
+                ),
+              )
+            : state.mobileViewer
             ? SafeArea(
                 top: false,
                 bottom: false,
@@ -2928,6 +2947,7 @@ class _VideoViewport extends StatelessWidget {
     required this.annotations,
     required this.smallWindowMode,
     required this.mobileInsets,
+    required this.mobileCursor,
     required this.android,
     required this.mobileZoomScale,
     required this.mobilePanOffset,
@@ -2972,6 +2992,7 @@ class _VideoViewport extends StatelessWidget {
   final ViewAnnotations annotations;
   final bool smallWindowMode;
   final EdgeInsets? mobileInsets;
+  final Widget? mobileCursor;
   final _AndroidPicture? android;
   final double mobileZoomScale;
   final Offset mobilePanOffset;
@@ -3099,6 +3120,7 @@ class _VideoViewport extends StatelessWidget {
               panOffset: android?.picture.topLeft ?? mobilePanOffset,
               trackpadMode: mobileTrackpadMode,
               showVirtualCursor: mobileShowVirtualCursor,
+              displayCursor: mobileCursor,
               virtualCursorNorm: mobileVirtualCursor,
               onTransformChanged: onMobileTransformChanged,
               onVirtualCursorChanged: onMobileVirtualCursorChanged,
@@ -3117,6 +3139,7 @@ class _VideoViewport extends StatelessWidget {
                     fit: StackFit.expand,
                     children: [
                       video,
+                      ?mobileCursor,
                       ViewAnnotationSurface(
                         model: annotations,
                         enabled: annotating,
@@ -3313,6 +3336,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
     required this.panOffset,
     required this.trackpadMode,
     required this.showVirtualCursor,
+    required this.displayCursor,
     required this.virtualCursorNorm,
     required this.onTransformChanged,
     required this.onVirtualCursorChanged,
@@ -3329,6 +3353,7 @@ class _MobileZoomPointerViewport extends StatefulWidget {
   final Offset panOffset;
   final bool trackpadMode;
   final bool showVirtualCursor;
+  final Widget? displayCursor;
   final Offset virtualCursorNorm;
   final void Function(double scale, Offset pan) onTransformChanged;
   final ValueChanged<Offset> onVirtualCursorChanged;
@@ -4031,6 +4056,7 @@ class _MobileZoomPointerViewportState
                       _AndroidHdrSurface(widget.textureId)
                     else
                       Texture(textureId: widget.textureId, filterQuality: FilterQuality.medium),
+                    ?widget.displayCursor,
                     // AndroidVirtualMouse paints the arrow in overlay space.
                     // Keep sending cursor updates, but never scale a second
                     // cursor with the video.

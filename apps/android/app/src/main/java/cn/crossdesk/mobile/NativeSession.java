@@ -7,6 +7,7 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -49,6 +50,7 @@ final class NativeSession implements AutoCloseable {
             videoSize(width, height, hdr);
         }
         default void wallpaperPreview(byte[] jpeg) { }
+        default void cursor(byte[] packet) { }
         void clipboard(String text);
         void statistics(RemoteNetworkStatistics.Snapshot value);
         default void fileTransfer(String name,double progress,boolean sending,File received) { }
@@ -174,6 +176,7 @@ final class NativeSession implements AutoCloseable {
         if (direct || !started || closed || connected) return;
         execute(() -> {
             if (handle == 0 || connected) return;
+            refreshLocalInterfaces(context);
             int action = nResumeSignal(handle);
             if (action > 0) android.util.Log.i("FarlinkSignal",
                     (remote.isEmpty() ? "identity" : "viewer") +
@@ -368,12 +371,21 @@ final class NativeSession implements AutoCloseable {
         return hostHandle() != 0 && signalReady && delimiter > 0
                 ? identity.substring(delimiter + 1) : "";
     }
-    static void refreshLocalInterfaces(Context context) {
+    // Host and viewer can start concurrently. Publish one coherent set and
+    // never retain a stale handle after a disconnect or permission failure.
+    static synchronized void refreshLocalInterfaces(Context context) {
         try {
             ConnectivityManager cm =
                 (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return;
+            if (cm == null) {
+                clearIceNetworks();
+                return;
+            }
             List<String> addresses = new ArrayList<>();
+            Network active = cm.getActiveNetwork();
+            NetworkCapabilities caps = active == null ? null : cm.getNetworkCapabilities(active);
+            boolean bindDefault = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN);
+            List<String> activeAddresses = new ArrayList<>();
             for (Network network : cm.getAllNetworks()) {
                 LinkProperties props = cm.getLinkProperties(network);
                 if (props == null) continue;
@@ -397,9 +409,19 @@ final class NativeSession implements AutoCloseable {
                         }
                     }
                     addresses.add(hostAddr);
+                    if (bindDefault && network.equals(active) && !addr.isLinkLocalAddress())
+                        activeAddresses.add(hostAddr);
                 }
             }
+            nSetDefaultIceNetwork(bindDefault ? active.getNetworkHandle() : 0L,
+                    activeAddresses.toArray(new String[0]));
             nSetLocalInterfaces(addresses.toArray(new String[0]));
+        } catch (LinkageError | RuntimeException ignored) { clearIceNetworks(); }
+    }
+    private static void clearIceNetworks() {
+        try {
+            nSetDefaultIceNetwork(0L, new String[0]);
+            nSetLocalInterfaces(new String[0]);
         } catch (LinkageError | RuntimeException ignored) { }
     }
     private void join(String deviceId) {
@@ -410,7 +432,24 @@ final class NativeSession implements AutoCloseable {
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
+    // Keep one pending motion, independent of the RTC command queue. Artwork
+    // changes stay ordered and are never superseded by a position heartbeat.
+    private final java.util.concurrent.atomic.AtomicReference<byte[]> latestMotion =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
     @SuppressWarnings("unused") private void onNativeEvent(int type, byte[] bytes) {
+        if (type == 15 || type == 16) {
+            if (closed || remote.isEmpty()) return;
+            if (type == 16) {
+                ui(() -> listener.cursor(bytes));
+            } else if (latestMotion.getAndSet(bytes) == null) {
+                ui(() -> {
+                    final byte[] sample = latestMotion.getAndSet(null);
+                    if (sample != null) listener.cursor(sample);
+                });
+            }
+            return;
+        }
         // Capture the surface identity on the render callback, before this
         // event can queue behind a Surface replacement on the RTC executor.
         final long renderGeneration = type == 5 ? surfaceGeneration : 0;
@@ -837,6 +876,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nPumpFiles(long handle);
     private static native void nSurface(long handle, Surface surface);
     private static native void nDetachSurface(long handle);
+    private static native void nSetDefaultIceNetwork(long handle, String[] addresses);
     private static native void nSetLocalInterfaces(String[] addresses);
     private static native void nRejectHost(long handle, String id, long instance);
     private static native void nDestroy(long handle);

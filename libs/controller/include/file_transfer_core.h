@@ -8,6 +8,7 @@
 #define _FILE_TRANSFER_CORE_H_
 
 #include <file_transfer_format.h>
+#include "file_transfer_pacer.h"
 #include <stream_names.h>
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -110,6 +112,14 @@ class Session {
         receive_progress_(std::move(receive_progress)), options_(options) {}
   ~Session() { Clear(); }
 
+  void SetPacer(std::shared_ptr<FilePacer> pacer, bool interactive = false) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!outgoing_) {
+      pacer_ = std::move(pacer);
+      interactive_ = interactive;
+    }
+  }
+
   static uint32_t NextFileId() {
     static std::atomic<uint32_t> next{1};
     uint32_t id;
@@ -161,7 +171,7 @@ class Session {
   // The worker owns this storage until Send returns. An inline ACK may
   // destroy outgoing_ before then, so it cannot own the packet.
   bool PumpWithBuffer(std::vector<char>& chunk, Clock::time_point now = Clock::now(),
-                      bool paused = false) {
+                      bool paused = false, bool fixed_chunks = false) {
     std::vector<FileTransferAck> expired;
     uint32_t id = 0;
     {
@@ -198,18 +208,29 @@ class Session {
         } else if (now - file.updated >= timeout_) FinishSend(false);
         else if (!file.last && file.sent - file.acked < 16 * 1024 * 1024) {
           file.holding = false;
-          const auto size = static_cast<uint32_t>((std::min<uint64_t>)(kFileChunkSize, file.total - file.sent));
-          const bool first = file.sent == 0;
-          const bool last = file.sent + size == file.total;
-          auto* payload = PrepareFileChunk(chunk, file.id, file.sent, file.total, size,
-                                           first ? &file.name : nullptr, first, last);
-          if (!payload || (size && !file.input.read(payload, size))) {
-            FinishSend(false);
-          } else {
-            id = file.id;
-            // Reserve before calling transport: an ACK can arrive before Send returns.
-            file.sent += size;
-            file.last = last;
+          const auto wanted = static_cast<uint32_t>((std::min<uint64_t>)(kFileChunkSize, file.total - file.sent));
+          const auto size = wanted && pacer_
+              ? pacer_->Acquire(file.id, wanted, file.sent - file.acked, fixed_chunks, now,
+                                 file.short_acks, file.last_packet, interactive_)
+              : wanted;
+          if (size || !wanted) {
+            const bool first = file.sent == 0;
+            const bool last = file.sent + size == file.total;
+            auto* payload = PrepareFileChunk(chunk, file.id, file.sent, file.total, size,
+                                             first ? &file.name : nullptr, first, last);
+            if (!payload || (size && !file.input.read(payload, size))) {
+              FinishSend(false);
+            } else {
+              id = file.id;
+              // Reserve before calling transport: ACKs can arrive inside Send.
+              file.sent += size;
+              file.last = last;
+              if (pacer_ && size) {
+                file.stamps.emplace_back(file.sent, now);
+                file.last_packet = now;
+                if (file.sent - file.acked < kAckBatchBytes) file.updated = now;
+              }
+            }
           }
         }
       }
@@ -230,11 +251,19 @@ class Session {
     auto& file = *outgoing_;
     if (ack.total_size != file.total || ack.acked_offset > file.sent || (ack.flags & ~3u)) return;
     if (ack.flags & 2) { FinishSend(false); return; }
+    if ((ack.flags & 1) && (!file.last || ack.acked_offset != file.total)) return;
+    if (pacer_ && ack.acked_offset > file.acked) {
+      const auto boundary = std::find_if(file.stamps.begin(), file.stamps.end(),
+          [&](const auto& stamp) { return stamp.first >= ack.acked_offset; });
+      if (boundary == file.stamps.end() || boundary->first != ack.acked_offset) return;
+      if (file.acked && ack.acked_offset - file.acked < kAckBatchBytes) file.short_acks = true;
+      const auto sent = boundary->second;
+      file.stamps.erase(file.stamps.begin(), std::next(boundary));
+      pacer_->Delivered(ack.acked_offset - file.acked, sent, now);
+    }
     if (ack.flags & 1) {
-      if (file.last && ack.acked_offset == file.total) {
-        state_.acknowledged = file.total;
-        FinishSend(true);
-      }
+      state_.acknowledged = file.total;
+      FinishSend(true);
       return;
     }
     if (ack.acked_offset <= file.acked) return;
@@ -263,11 +292,17 @@ class Session {
     std::lock_guard lock(mutex_);
     if (closed_ || !outgoing_ || outgoing_->id != id) return false;
     auto& file = *outgoing_;
-    if (offset < file.acked || offset > file.sent || offset >= file.total ||
-        offset % kFileChunkSize != 0) return false;
+    if (offset < file.acked || offset > file.sent || offset >= file.total) return false;
+    // Adaptive TLS frames can end between fixed 64 KiB boundaries. Resume
+    // only where the receiver could have completed a previously sent frame.
+    if (pacer_) {
+      if (offset != file.acked && std::none_of(file.stamps.begin(), file.stamps.end(),
+          [offset](const auto& stamp) { return stamp.first == offset; })) return false;
+    } else if (offset % kFileChunkSize != 0) return false;
     file.input.clear();
     if (!file.input.seekg(static_cast<std::streamoff>(offset))) return false;
     file.sent = file.acked = state_.acknowledged = offset;
+    file.stamps.clear();
     file.last = file.holding = false;
     file.updated = now;
     return true;
@@ -320,7 +355,10 @@ class Session {
     std::unique_ptr<char[]> io_buf;  // Destroyed after input closes.
     std::ifstream input;
     uint64_t total = 0, sent = 0, acked = 0;
+    std::deque<std::pair<uint64_t, Clock::time_point>> stamps;
     bool last = false, holding = false;
+    bool short_acks = false;
+    std::optional<Clock::time_point> last_packet;
     Clock::time_point last_hold{};
     int percent = -1;
     Clock::time_point updated;
@@ -331,6 +369,7 @@ class Session {
     std::unique_ptr<char[]> io_buf;  // Destroyed after output closes.
     std::ofstream output;
     uint64_t total = 0, received = 0, write_pos = 0, last_acked = 0;
+    Clock::time_point last_feedback{};
     bool first = false, last = false;
     std::map<uint64_t, uint64_t> ranges;
     int percent = -1;
@@ -449,8 +488,13 @@ class Session {
     file.updated = now;
     const FileTransferAck ack{kFileAckMagic, h.file_id, file.received, file.total, complete ? 1u : 0u};
     const bool emit_ack = complete || first || last ||
-                          file.received >= file.last_acked + kAckBatchBytes;
-    if (emit_ack) file.last_acked = file.received;
+                          file.received >= file.last_acked + kAckBatchBytes ||
+                          (file.received > file.last_acked &&
+                           now - file.last_feedback >= std::chrono::milliseconds(20));
+    if (emit_ack) {
+      file.last_acked = file.received;
+      file.last_feedback = now;
+    }
     if (should_send_ack) *should_send_ack = emit_ack;
     NotifyReceive(h.file_id, file, complete ? ReceiveStatus::Completed : ReceiveStatus::Receiving);
     if (complete) {
@@ -570,6 +614,7 @@ class Session {
     if (percent != previous) { previous = percent; Notify(name, (std::min)(progress, .99), sending, ""); }
   }
   void RemoveSource() {
+    if (pacer_) pacer_->Finished(outgoing_->id);
     outgoing_->input.close();
     if (options_.remove_source) {
       std::error_code ec;
@@ -597,6 +642,8 @@ class Session {
   ReceiveProgress receive_progress_;
   Options options_;
   bool closed_ = false;
+  std::shared_ptr<FilePacer> pacer_;
+  bool interactive_ = false;
   SendState state_;
   std::filesystem::path directory_;
   std::optional<Outgoing> outgoing_;

@@ -15,6 +15,22 @@
 
 namespace crossdesk {
 
+bool CursorStateProvider::SampleMotion(const std::vector<DisplayInfo>& displays, CursorState* state) {
+  SecureDesktopCursorSnapshot secure{};
+  if (!state || SharedSecureDesktopCursorState().Get(&secure)) return false;
+  ScopedWindowsPhysicalCoordinates physical_coordinates;
+  CURSORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!GetCursorInfo(&info)) return false;
+  NormalizeCursorPosition(info.ptScreenPos.x, info.ptScreenPos.y, displays, -1, state);
+  void* monitor = MonitorFromPoint(info.ptScreenPos, MONITOR_DEFAULTTONULL);
+  state->visible = (info.flags & CURSOR_SHOWING) != 0 &&
+                   (info.flags & CURSOR_SUPPRESSED) == 0 &&
+                   !SharedCapturedCursorState().IsEmbedded(monitor) &&
+                   SharedDxgiCursorState().ShouldDrawCursor(true, monitor);
+  return true;
+}
+
 struct CursorStateProvider::Impl {
   WindowsCursorState cursor;
 };

@@ -1654,6 +1654,7 @@ struct Controller::Impl {
       FailSender(gesture, "source_changed");
       return;
     }
+    if (callbacks.pacer) sender->SetPacer(callbacks.pacer(gesture->handler, gesture->remote));
     if (!sender->Start(source.path, source.name, Clock::now(), source.id)) {
       FailSender(gesture, "open_failed");
     } else if (callbacks.open_lan && source.size >= file_transfer::LanFileStream::kMinBytes &&

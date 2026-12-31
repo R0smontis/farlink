@@ -268,6 +268,8 @@ static bool AwaitFinalAck(const fs::path& dir) {
   return sender.Snapshot().status == file_transfer::Status::Completed;
 }
 
+bool TestFileTransferPacing(const fs::path& dir);
+
 int main() {
   const auto dir = fs::temp_directory_path() /
       ("farlink-file-test-" + std::to_string(file_transfer::Session::Clock::now().time_since_epoch().count()));
@@ -280,7 +282,7 @@ int main() {
   auto download = std::async(std::launch::async, duplex, "download", 8 * 1024 * 1024 - 1);
   const bool sent = upload.get();
   const bool received = download.get();
-  const bool ok = sent && received && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
+  const bool ok = sent && received && TestFileTransferPacing(dir) && RoundTrip(dir, 0) && RoundTrip(dir, kFileChunkSize) &&
       RoundTrip(dir, 17 * kFileChunkSize + 33) && AwaitFinalAck(dir) &&
       PauseTransfer(dir, false) && PauseTransfer(dir, true) && BrowserPauseRoundTrip() &&
       BrowserNavigationDuringPreview(dir) && BrowserIsolatedResults(dir) && BrowserFolderPaths(dir);

@@ -322,6 +322,7 @@ struct HostInfo {
   // clipboard messages on the clipboard stream. Senders must never deliver
   // clipboard_image frames to peers that do not advertise it.
   bool supports_clipboard_image;
+  bool supports_clipboard_image_ack;
   // Optional wake-on-LAN station address of the host's primary interface,
   // canonical AA:BB:CC:DD:EE:FF. Empty when the host cannot determine it.
   // Never required for parsing: legacy peers neither send nor expect it.
@@ -350,6 +351,7 @@ struct HostInfo {
   // Optional capability; when true, peer can accept/emit CursorState RGBA
   // bitmap payloads (RLE+Base64) cached by image_hash.
   bool supports_cursor_image;
+  bool supports_cursor_motion;
   // 0 = legacy speaker, 1 = VB-CABLE, 2 = cable missing, 3 = service host.
   uint8_t voice_route;
   // Host-issued admission generation, zero for clients without a virtual pad.

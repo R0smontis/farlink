@@ -55,6 +55,9 @@ inline constexpr uint32_t kChunk = 1;    // one payload fragment
 inline constexpr uint32_t kCancel = 2;   // sender aborts transfer_id
 inline constexpr uint32_t kApplied = 3;  // receiver wrote the image
 inline constexpr uint32_t kRejected = 4; // receiver refused the image
+// Header-only acknowledgement. chunk_index counts contiguous chunks received,
+// not clipboard publication. Only exchanged when both peers negotiate it.
+inline constexpr uint32_t kProgress = 5;
 
 inline uint32_t Read32(const char* data) {
   const auto* p = reinterpret_cast<const unsigned char*>(data);
@@ -143,7 +146,9 @@ class Assembler {
   // frames drop their transfer without failing the stream.
   Result Receive(std::string_view frame,
                  std::chrono::steady_clock::time_point now =
-                     std::chrono::steady_clock::now()) {
+                     std::chrono::steady_clock::now(),
+                 std::string* feedback = nullptr) {
+    if (feedback) feedback->clear();
     EvictStale(now);
     if (!IsImageFrame(frame) ||
         frame.size() > kHeaderBytes + kChunkBytes) {
@@ -213,6 +218,20 @@ class Assembler {
     transfer_.received[index] = true;
     transfer_.bytes_received += bytes.size();
     transfer_.updated = now;
+    if (feedback) {
+      // Only freshly verified, contiguous payload advances the window. One
+      // small receipt per 20ms or 256 KiB, plus the first and last chunk.
+      while (transfer_.contiguous < count && transfer_.received[transfer_.contiguous])
+        ++transfer_.contiguous;
+      if (transfer_.contiguous > transfer_.reported &&
+          (!transfer_.reported || transfer_.contiguous == count ||
+           uint64_t(transfer_.contiguous - transfer_.reported) * stride >= 256 * 1024 ||
+           now - transfer_.feedback_at >= std::chrono::milliseconds(20))) {
+        *feedback = Frame(kProgress, id, total, transfer_.contiguous, count, {}, stride);
+        transfer_.feedback_at = now;
+        transfer_.reported = transfer_.contiguous;
+      }
+    }
     if (transfer_.bytes_received != transfer_.total) return {};
     for (bool got : transfer_.received)
       if (!got) return {};
@@ -242,6 +261,7 @@ class Assembler {
     transfer_.data.shrink_to_fit();
     transfer_.received.clear();
     transfer_.received.shrink_to_fit();
+    transfer_.reported = transfer_.contiguous = 0;
     transfer_.total = transfer_.count = transfer_.stride = 0;
     transfer_.bytes_received = 0;
   }
@@ -251,6 +271,9 @@ class Assembler {
     uint32_t total = 0;
     uint32_t count = 0;
     uint32_t stride = 0;
+    uint32_t reported = 0;
+    uint32_t contiguous = 0;
+    std::chrono::steady_clock::time_point feedback_at{};
     std::size_t bytes_received = 0;
     std::string data;
     std::vector<bool> received;

@@ -27,6 +27,12 @@ class CursorStateProvider {
   CursorStateProvider(const CursorStateProvider&) = delete;
   CursorStateProvider& operator=(const CursorStateProvider&) = delete;
 
+#if defined(__APPLE__) || defined(_WIN32)
+  // Position and OS visibility only. Never access AppKit cursor artwork or
+  // perform a desktop/device enumeration from the motion sampler.
+  static bool SampleMotion(const std::vector<DisplayInfo>& displays, CursorState* state);
+#endif
+
   bool Sample(const std::vector<DisplayInfo>& displays,
               int preferred_display, CursorState* state,
               std::string* encoded_image_b64 = nullptr);

@@ -22,7 +22,11 @@ CrossDesk 重视您的个人信息与隐私保护。本政策说明我们在提�
 
 **必要的网络信息。** 建立连接、网络地址转换穿透及中继转发需要处理 IP 地址、端口等网络信息。这些信息用于通信和网络诊断，不等同于读取设备的定位权限。连接服务、中继服务及网络请求可能产生相应日志。服务端可向客户端提供第三方 STUN 服务器地址。客户端向这些服务器发送地址发现请求，对方会看到请求的公网 IP 地址和 UDP 端口。该请求不包含账号密码或远控内容。
 
-**远程会话内容。** 您发起或接受远程连接后，软件根据使用的功能在参与会话的设备之间传输画面、音频、键盘和鼠标操作、剪贴板文本及文件。会话内容可能包含个人或工作信息，请仅连接您拥有或已获授权使用的设备，并按需管理共享内容。
+**远程会话内容。** 您发起或接受远程连接后，软件根据使用的功能在参与会话的设备之间传输画面、音频、键盘和鼠标操作、剪贴板文本、图片及文件。会话内容可能包含个人或工作信息，请仅连接您拥有或已获授权使用的设备，并按需管理共享内容。
+
+**桌面剪贴板与路径选择。** 在允许剪贴板共享的交互会话中，复制的图片（PNG 编码后不超过 8 MiB）以及一批不超过 16 个、合计不超过 8 MiB 的普通文件可在粘贴前自动传至对端。较大批次先发送名称和大小，粘贴时再传文件。替换剪贴板、撤销授权或结束会话会清理临时文件缓存。已另存的副本和其他应用保留的剪贴板历史由相应应用管理。如不希望传输，请在复制前关闭同步。此功能不会增加手机或平板的剪贴板读取权限。
+
+客户端仅在内存中短时保留近期成功直连的网络和地址族提示，最多 128 条，每条有效期 3 分钟。提示用于安排后续连接尝试的顺序，不会保存对端的映射端口。
 
 **同账号远控状态。** 支持该功能的桌面被控端通过信令服务器向同账号在线设备报告当前画面会话、临时连接标识、观看模式和时长。已验证的同账号主控可由本地设备列表匹配备注，其他主控匿名显示。此状态不包含屏幕、音频、访问密码或文件内容。实时状态不保存为服务器端历史记录。允许多控一的设置和修订号按账号保存，并在设备上缓存以支持离线直连。
 
@@ -112,7 +116,11 @@ If you deploy your own server or choose a server provided by another operator, t
 
 **Necessary network information.** Connections, network address translation traversal and relay forwarding require IP addresses, ports and other network information. This supports communication and network diagnostics and does not involve reading the device's location permission. Connection services, relay services and network requests may generate related logs. The signaling server may provide third-party STUN endpoints. A discovery request exposes the public IP address and UDP port to the STUN provider. It contains no account password or remote session content.
 
-**Remote-session content.** After you initiate or accept a remote connection, the software transfers content between participating devices according to the features used. This includes screens, audio, keyboard and mouse input, clipboard text and files. Such content may contain personal or work information. Connect only to devices you own or are authorized to access, and manage shared content accordingly.
+**Remote-session content.** After you initiate or accept a remote connection, the software transfers content between participating devices according to the features used. This includes screens, audio, keyboard and mouse input, clipboard text, images and files. Such content may contain personal or work information. Connect only to devices you own or are authorized to access, and manage shared content accordingly.
+
+**Desktop clipboard and path selection.** In interactive sessions with clipboard sharing enabled, copied images (up to 8 MiB as PNG) and batches of up to 16 regular files totaling up to 8 MiB may transfer before you paste. Larger batches initially share file names and sizes and transfer contents on paste. Replacing the clipboard, revoking access or ending the session clears the temporary file cache. Separately saved copies and third-party clipboard histories remain under the control of those applications. Turn off sharing before copying content you want to keep local. This feature adds no clipboard permissions on phones or tablets.
+
+The client keeps up to 128 recent network and address-family hints in memory for up to three minutes to prioritize connection attempts after successful direct sessions. These hints do not store the peer's mapped port.
 
 **Active sessions on the same account.** Supported desktop hosts report active screen sessions, temporary connection identifiers, viewing mode and elapsed time to online devices on the same account through the signaling server. Clients match verified account members to local aliases and show other controllers anonymously. Reports exclude screen contents, audio, access passwords and file contents. The server does not retain these reports as history. The account stores the concurrent control preference and its revision. Devices cache this setting for offline LAN connections.
 

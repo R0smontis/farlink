@@ -31,6 +31,8 @@ import 'route_preferences.dart';
 import 'server_certificate.dart';
 import 'signaling_binding.dart';
 import 'wireless_display.dart';
+import 'display_panel.dart';
+import 'mobile_cursor.dart';
 
 typedef AndroidFileLink = ({
   DeviceEntry? independentDevice,
@@ -1302,6 +1304,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   final _displayInbox = DisplayInviteInbox();
   bool _checkingInvite = false;
   int _signalEpoch = 0;
+  final mobileCursor = MobileCursor();
   DisplayStartup? _displayStartup;
   int? _activeDisplayAttempt;
   Timer? _displayTimeout;
@@ -1558,9 +1561,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     final session = state.activeSession;
     if (session == null || _mobileAttempt != startup.attempt || _displayStartup != startup) return;
     final view = WidgetsBinding.instance.platformDispatcher.implicitView;
-    final panel = view?.display.size;
-    switch (startup.advance(session, event, panel: panel == null ? null :
-        (width: panel.width.round(), height: panel.height.round()))) {
+    final panel = view == null ? null : DisplayPanel.of(view).size;
+    switch (startup.advance(session, event, panel: panel)) {
       case null:
         return;
       case DisplayFailed(:final message):
@@ -1669,6 +1671,18 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
       return;
     }
     final attempt = _mobileAttempt;
+    if (method == 'mobileCursor') {
+      final viewer = state.activeSession;
+      final packet = args['packet'];
+      final slot = args['slot'];
+      if (viewer != null && viewer.isConnected && !viewer.hostDisconnected &&
+          attempt != null && args['attempt'] == attempt && packet is Uint8List &&
+          slot is int && slot == (viewer.displays.received ?? viewer.selectedDisplay) &&
+          viewer.displays.showingVirtual(slot)) {
+        mobileCursor.receive(packet, slot);
+      }
+      return;
+    }
     if (method != 'mobileSession' ||
         attempt == null ||
         args['attempt'] != attempt) {
@@ -1816,6 +1830,12 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
             : null,
       ),
     );
+    final currentViewer = state.activeSession;
+    if (currentViewer == null || !currentViewer.isConnected || currentViewer.hostDisconnected ||
+        currentViewer.displays.received != session.displays.received ||
+        !currentViewer.displays.showingVirtual(currentViewer.selectedDisplay)) {
+      mobileCursor.reset();
+    }
     if (_displayStartup case final startup?) {
       unawaited(_advanceDisplay(startup, args));
     }
@@ -1858,6 +1878,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     // Suppress duplicate native error events and registration failures.
     if (retry) _mobileFailureNotifiedAttempt = attempt;
     _mobileUpdateWatch = null;
+    mobileCursor.reset();
     _mobileAttempt = attempt;
     if (displayInvite != null) {
       final startup = _displayStartup = DisplayStartup(attempt, displayInvite);
@@ -4298,6 +4319,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   Future<void> _closeSession(bool keepVirtualDisplay) async {
     final id = state.activeSessionId;
     if (id == null) return;
+    mobileCursor.reset();
     _activeDisplayAttempt = null;
     _clearDisplayStartup();
     if (keepVirtualDisplay) {
@@ -6153,9 +6175,11 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     bool allowed(RemoteSessionState viewer, SessionVirtualMode requested) {
       if (viewer.displays.virtualModes.contains(requested)) return true;
       if (!state.mobileViewer) return false;
-      final size = WidgetsBinding.instance.platformDispatcher.implicitView?.display.size;
-      return size != null && requested == viewer.displays.panelMode(
-          size.width.round(), size.height.round(), viewer.targetFps, viewer.platform);
+      final view = WidgetsBinding.instance.platformDispatcher.implicitView;
+      if (view == null) return false;
+      final size = DisplayPanel.of(view).size;
+      return requested == viewer.displays.panelMode(
+          size.width, size.height, viewer.targetFps, viewer.platform);
     }
     if (mode != null && (!create || !allowed(expected, mode))) {
       emitToast(sessionDisplayActionError('virtual_unavailable'), isError: true);
@@ -7064,6 +7088,7 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
   @override
   void dispose() {
     _coreRetryTimer?.cancel();
+    mobileCursor.dispose();
     desktopWake.dispose();
     for (final timer in _controlExpiry.values) {
       timer.cancel();

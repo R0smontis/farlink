@@ -72,6 +72,7 @@ void ClipboardController::Initialize() {
 
 void ClipboardController::Shutdown() {
   events_enabled_.store(false, std::memory_order_release);
+  StopImageSender();
   StopFiles();
   deferred_local_session_.reset();
   {
@@ -242,6 +243,7 @@ void ClipboardController::QueueRemoteText(const char* data, size_t size,
     }
     // Only the newest clipboard value matters. Replacing it also bounds the
     // amount of memory a busy or malicious peer can queue.
+    pending_remote_image_.reset();
     pending_remote_text_ = std::string(data, size);
     pending_remote_id_ = remote_id;
     pending_session_ = session;
@@ -362,19 +364,23 @@ void ClipboardController::ApplyPendingWrite() {
   if (complete) complete(true);
 }
 
-void ClipboardController::HandleLocalUpdate(bool external_event) {
+bool ClipboardController::HandleLocalUpdate(bool external_event) {
   if (!events_enabled_.load(std::memory_order_acquire)) {
-    return;
+    return true;
   }
-  if (Clipboard::HasPrivateText()) return;
+  if (external_event && Clipboard::ChangeCount() != observed_change_) {
+    ++local_revision_;
+    if (Clipboard::HasPrivateText()) ++clipboard_revision_;
+  }
+  if (Clipboard::HasPrivateText()) return true;
 #ifndef __OHOS__
   if (file_offer_) {
-    if (Clipboard::OwnsFileOffer(file_offer_->offer)) return;
+    if (OwnsPublishedFiles()) return true;
     ClearFileOffer();
     ++clipboard_revision_;
   }
   auto snapshot = Clipboard::GetFiles();
-  if (!snapshot) return;
+  if (!snapshot) return false;
   auto files = std::move(*snapshot);
   if (!files.empty()) {
     const auto change = Clipboard::ChangeCount();
@@ -390,7 +396,7 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
       has_last_image_change_ = false;
     }
     SendLocalFiles(changed);
-    return;
+    return true;
   }
 #endif
 #ifndef __OHOS__
@@ -400,25 +406,28 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   if (Clipboard::HasImage()) {
     const uint64_t change = Clipboard::ChangeCount();
     if (change != 0 && has_last_image_change_ && change == last_image_change_) {
-      return;
+      return true;
     }
-    const auto image = Clipboard::GetImagePng();
-    if (!image) return;
+    auto image = Clipboard::GetImagePng();
+    if (!image) return false;
     if (change != 0) {
       last_image_change_ = change;
       has_last_image_change_ = true;
     }
     const uint64_t hash = clipboard_image::HashPng(*image);
-    const bool changed = hash != last_image_hash_;
+    // A real second copy (including a retry after returning to the same
+    // session) may have identical pixels. Deduplicate by OS change count
+    // where available. Our own writes have the exact same count above.
+    const bool changed = hash != last_image_hash_ || (change != 0 && external_event);
     if (changed && Clipboard::IsEchoOfRemoteImage(hash)) {
       // The user-facing clipboard content is exactly the image this host most
       // recently applied from a peer. Sending it back would complete an
       // A -> B -> A feedback loop; adopt it as the new baseline instead.
       last_image_hash_ = hash;
       last_text_.clear();
-      return;
+      return true;
     }
-    if (!changed) return;
+    if (!changed) return true;
     last_image_hash_ = hash;
     ++clipboard_revision_;
     last_text_.clear();
@@ -427,8 +436,8 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
       SendLocalFiles(true);
     }
     deferred_local_session_.reset();
-    SendImageToPeers(*image);
-    return;
+    SendImageToPeers(std::move(*image));
+    return true;
   }
   // The clipboard no longer holds an image; reset the dedupe baseline so
   // copying the same image again later re-sends it.
@@ -452,15 +461,15 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
     if (!last_text_.empty()) ++clipboard_revision_;
     last_text_.clear();
     deferred_local_session_.reset();
-    return;
+    return true;
   }
 
   auto public_text = ReadPublicClipboardText();
-  if (!public_text) return;
+  if (!public_text) return false;
   auto& text = *public_text;
   if (text == last_text_) {
     SendDeferredLocalText();
-    return;
+    return true;
   }
 
   // Record the value before sending. Duplicate SDL notifications and a
@@ -474,14 +483,15 @@ void ClipboardController::HandleLocalUpdate(bool external_event) {
   has_last_image_change_ = false;
   deferred_local_session_.reset();
   if (text.empty()) {
-    return;
+    return true;
   }
   if (text.size() > kMaxClipboardTextBytes) {
     LOG_WARN("Ignore oversized local clipboard text: {} bytes", text.size());
-    return;
+    return true;
   }
 
   SendToPeers(text);
+  return true;
 }
 
 void ClipboardController::SendDeferredLocalText() {

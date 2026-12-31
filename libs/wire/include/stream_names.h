@@ -27,6 +27,8 @@ inline constexpr char kPortForwardStream[] = "port_forward";
 inline constexpr char kSettingsSyncStream[] = "settings_sync";
 
 inline constexpr std::size_t kFileChunkSize = 64 * 1024;
+// Negotiated adaptive LAN frames use the RTC minimum, except the final tail.
+inline constexpr std::size_t kFileMinPacedChunkSize = 2 * 1024;
 inline constexpr std::size_t kMaxClipboardBytes = 128 * 1024;
 
 }  // namespace crossdesk

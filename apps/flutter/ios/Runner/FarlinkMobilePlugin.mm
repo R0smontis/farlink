@@ -1409,6 +1409,13 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     if (_privacyAvailable && now - _privacyTime > 5) { _privacyAvailable = NO; [self emitSession:@{@"privacyAvailable": @NO}]; }
   }
 }
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveCursorPacket:(NSData *)packet {
+  if (bridge != _bridge || !_attempt || !_connected || ![_displays selectedIsVirtual]) return;
+  [_channel invokeMethod:@"mobileCursor" arguments:@{
+    @"attempt": _attempt, @"slot": @(_displays.selected),
+    @"packet": [FlutterStandardTypedData typedDataWithBytes:packet]
+  }];
+}
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveVirtualDisplayStatus:(NSDictionary<NSString *, id> *)status {
   if (bridge != _bridge || !_attempt) return;
   NSDictionary *event = [_displays acceptStatus:status];

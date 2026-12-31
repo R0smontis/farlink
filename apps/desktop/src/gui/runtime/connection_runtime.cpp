@@ -451,6 +451,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     codec_status_controllers_.erase(remote_id);
     host_mute_reports_.erase(remote_id);
     cursor_image_controllers_.erase(remote_id);
+    cursor_motion_controllers_.erase(remote_id);
     privacy_sessions_.Disconnected(remote_id);
     // A cursor-mode request belongs to this connection only. Dropping it
     // recomputes the shared capture policy on the next tick for the peers

@@ -2,7 +2,10 @@
 #include <android/native_window_jni.h>
 #include <libyuv.h>
 #include <minirtc.h>
+#include <android_ice_network.h>
+#include <arpa/inet.h>
 #include <remote_action.h>
+#include <mobile_cursor.h>
 #include <gamepad_wire.h>
 #include <stream_names.h>
 #include <display_stream_id.h>
@@ -23,6 +26,7 @@
 #include "mobile_direct_connection.h"
 #include "../../../libs/controller/include/mobile_device_trust.h"
 #include "file_transfer_session.h"
+#include <file_transfer_network.h>
 #include "latest_frame_worker.h"
 #include "video_picture.h"
 #include "video_timing.h"
@@ -106,6 +110,8 @@ struct Session {
   std::vector<std::string> wallpaper_chunks;
   android_controller::LatestFrameWorker<VideoPicture> renderer{
       [this](VideoPicture picture) { RenderVideo(this, std::move(picture)); }};
+  const std::shared_ptr<file_transfer::FilePacer> file_pacer = std::make_shared<file_transfer::FilePacer>();
+  std::vector<char> file_packet;
   android_controller::FileTransferSession files{
       [this](const char* stream, const char* data, size_t size) {
         return controller && !stopping
@@ -256,6 +262,8 @@ void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
   if (!ctx->controller && mode == MiniRtcTraversalUnknown && id && size) {
     ctx->owner->Event(3, id, size);
   } else if (ctx->controller && stats) {
+    if (mode != MiniRtcTraversalUnknown)
+      ctx->owner->file_pacer->Observe(file_transfer::TransferNetwork(mode, *stats));
     ctx->owner->Event(7, android_controller::NetworkReport(*stats, mode));
   }
 }
@@ -273,6 +281,20 @@ void Data(const char* data, size_t size, const char* id, size_t id_size,
   constexpr size_t kMaxWallpaperControlBytes = 2200 * 1024;
   if (!ctx || !ctx->owner || ctx->owner->stopping || !ctx->controller || !data || !stream || size > kMaxWallpaperControlBytes) return;
   const std::string name(stream, stream_size);
+  if (name == kDataStream) {
+    if (mobile_cursor::IsPosition({data, size})) ctx->owner->Event(15, data, size);
+    return;
+  }
+  if (name == kMouseStream) {
+    if (size > kMaxCursorImageEncodedBytes + 2048) return;
+    RemoteAction action{};
+    if (action.from_json(std::string(data, size))) {
+      auto bytes = mobile_cursor::Appearance(action);
+      if (!bytes.empty()) ctx->owner->Event(16, bytes.data(), bytes.size());
+      FreeRemoteAction(action);
+    }
+    return;
+  }
   if (name == kFileStream) {
     if (size > kMaxClipboardBytes) return;
     const auto expected = ctx->owner->expected_file.load();
@@ -670,6 +692,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   else if (mode != "auto") return false;
   // The default factory only considers the legacy AV1 flag. Explicitly
   // prefer HEVC; SDP still falls back when either end lacks a decoder/encoder.
+  s->files.SetPacer(s->file_pacer);
   s->controller = MiniRtcCreatePeerWithVideoCodec(&params, nullptr, MiniRtcVideoCodec::H265);
   if (!s->controller || MiniRtcSetIceIpFamily(s->controller, ip_family) != 0) return false;
   MiniRtcAddAudioStream(s->controller, kAudioStream);
@@ -696,6 +719,8 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong 
   auto* s = From(handle); if (!s || s->stopping || !s->controller) return;
   auto action = MakeHostInformation(s->controller_label, {}, true, String(env, app_version), HostPlatform::Android);
   action.i.data_only = preferences == nullptr;
+  action.i.supports_cursor_image = !action.i.data_only;
+  action.i.supports_cursor_motion = !action.i.data_only;
   action.i.supports_video_codec_status = true;
   action.i.supports_high_fps = true;
   if (preferences && env->GetArrayLength(preferences) <= 65536) {
@@ -845,7 +870,12 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendFile)(JNIEnv* env, jclass,
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPumpFiles)(JNIEnv*, jclass, jlong handle) {
   auto* s = From(handle);
   if (!s || s->stopping) return false;
-  s->files.Pump();
+  // Share the RTC executor with interactive control. Bound the batch even
+  // on a fast LAN and return as soon as the file budget has been spent.
+  const auto until = file_transfer::FilePacer::Clock::now() + std::chrono::milliseconds(2);
+  for (int n = 0; n < 8; ++n) {
+    if (!s->files.PumpWithBuffer(s->file_packet) || file_transfer::FilePacer::Clock::now() >= until) break;
+  }
   return s->files.Sending();
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nControlDisconnect)(
@@ -904,6 +934,28 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nDetachSurface)(JNIEnv* env, jclass
   if (!s || s->stopping) return;
   s->Surface(env, nullptr);
 }
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSetDefaultIceNetwork)(
+    JNIEnv* env, jclass, jlong handle, jobjectArray addresses) {
+  minirtc::AndroidIceNetwork network;
+  network.handle = static_cast<uint64_t>(handle);
+  if (addresses && handle) {
+    const auto count = std::min<jsize>(env->GetArrayLength(addresses), 128);
+    for (jsize i = 0; i < count; ++i) {
+      auto addr = static_cast<jstring>(env->GetObjectArrayElement(addresses, i));
+      if (env->ExceptionCheck()) return;
+      if (!addr) continue;
+      const auto text = String(env, addr);
+      env->DeleteLocalRef(addr);
+      const int af = text.find(':') == std::string::npos ? AF_INET : AF_INET6;
+      uint8_t bin[16]{};
+      char ip[INET6_ADDRSTRLEN]{};
+      if (inet_pton(af, text.c_str(), bin) == 1 && inet_ntop(af, bin, ip, sizeof(ip)))
+        network.addresses.emplace_back(ip);
+    }
+  }
+  minirtc::AndroidIceNetworks::Publish(std::move(network));
+}
+
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSetLocalInterfaces)(
     JNIEnv* env, jclass, jobjectArray addresses) {
   std::vector<std::string> list;

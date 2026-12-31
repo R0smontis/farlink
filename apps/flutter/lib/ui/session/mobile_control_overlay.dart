@@ -12,6 +12,7 @@ import '../../core/farlink_controller.dart';
 import '../../core/farlink_models.dart';
 import '../../core/route_preferences.dart';
 import '../../core/session_displays.dart';
+import '../../core/display_panel.dart';
 import '../../core/session_media.dart';
 import '../../core/session_safety_capabilities.dart';
 import '../../theme/farlink_theme.dart';
@@ -1033,9 +1034,9 @@ class MobileRemoteControlOverlayState
     Color accent,
   ) {
     final displays = session.displays;
-    final panel = View.of(context).display.size;
+    final panel = DisplayPanel.of(View.of(context)).size;
     final native = displays.panelMode(
-        panel.width.round(), panel.height.round(), session.targetFps, session.platform);
+        panel.width, panel.height, session.targetFps, session.platform);
     final modes = [
       if (native != null) native,
       ...displays.virtualModes.where((m) => m != native),
@@ -1211,8 +1212,9 @@ class MobileRemoteControlOverlayState
                   builder: (btnCtx) {
                     final ss = session.superScreen;
                     final view = View.of(btnCtx);
-                    final pw = view.physicalSize.width.round();
-                    final ph = view.physicalSize.height.round();
+                    final panel = DisplayPanel.of(view).size;
+                    final pw = panel.width & ~1;
+                    final ph = panel.height & ~1;
                     final reqW = pw >= ph ? pw : ph;
                     final reqH = pw >= ph ? ph : pw;
                     final reqFps =

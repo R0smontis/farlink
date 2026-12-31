@@ -6,6 +6,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <mobile_cursor.h>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -257,6 +258,22 @@ void TestCursorImageCodecAndWireRoundtrip() {
   assert(parsed.cs.hotspot_y == 6);
   assert(std::abs(parsed.cs.image_scale - 2.0f) < 1e-4f);
   assert(parsed.cursor_image_rgba_rle_b64 == encoded);
+  const auto pixels = mobile_cursor::Appearance(parsed);
+  assert(pixels.size() == mobile_cursor::kAppearanceBytes + rgba.size());
+  assert(!memcmp(pixels.data() + mobile_cursor::kAppearanceBytes, rgba.data(), rgba.size()));
+  auto motion = parsed.cs;
+  motion.position_valid = true; motion.x = 1.f; motion.y = .5f; motion.display_id = 2;
+  const auto inside = mobile_cursor::Encode(motion, 2, UINT32_MAX);
+  assert(mobile_cursor::IsPosition({inside.data(), inside.size()}));
+  assert(!mobile_cursor::IsPosition({inside.data(), inside.size() - 1}));
+  assert(inside[9] == 1 && static_cast<unsigned char>(inside[11]) == 255);
+  const auto outside = mobile_cursor::Encode(motion, 1, 0);
+  assert(outside[9] == 0 && outside[11] == 0 && outside[13] == 0);
+  motion.render_mode = CursorRenderMode::embedded;
+  assert(mobile_cursor::Encode(motion, 2, 1)[9] == 0);
+  parsed.cs.image_hash ^= 3;
+  assert(mobile_cursor::Appearance(parsed).empty());
+  parsed.cs.image_hash ^= 3;
 
   // 4. Legacy backwards compatibility: omitted image fields emit cleanly and parse cleanly.
   RemoteAction legacy{};
@@ -275,16 +292,19 @@ void TestCursorImageCodecAndWireRoundtrip() {
   RemoteAction host_info{};
   host_info.type = ControlType::host_infomation;
   host_info.i.supports_cursor_image = true;
+  host_info.i.supports_cursor_motion = true;
   const std::string hi_json = host_info.to_json();
   RemoteAction hi_parsed{};
   assert(hi_parsed.from_json(hi_json));
   assert(hi_parsed.i.supports_cursor_image == true);
+  assert(hi_parsed.i.supports_cursor_motion);
   FreeRemoteAction(hi_parsed);
 
   RemoteAction hi_legacy{};
   assert(hi_legacy.from_json(
       R"({"type":3,"host_info":{"host_name":"old-peer","display_num":0,"displays":[]}})"));
   assert(hi_legacy.i.supports_cursor_image == false);
+  assert(!hi_legacy.i.supports_cursor_motion);
   FreeRemoteAction(hi_legacy);
 }
 

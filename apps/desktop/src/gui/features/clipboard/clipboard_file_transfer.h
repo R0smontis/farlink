@@ -43,7 +43,7 @@ class ClipboardFileTransfer {
       const file_transfer::SendState&, uint32_t)>;
   ClipboardFileTransfer(Send send, Begin begin, Offer offer, Progress progress = {},
                         OnReceiveProgress receive_progress = {}, std::function<bool()> allowed = {},
-                        OpenLan open_lan = {});
+                        OpenLan open_lan = {}, std::shared_ptr<file_transfer::FilePacer> pacer = {});
   ~ClipboardFileTransfer();
   void Copy(std::vector<std::string> paths);
   void Receive(const char* data, size_t size);
@@ -82,6 +82,7 @@ class ClipboardFileTransfer {
   OnReceiveProgress receive_progress_;
   std::function<bool()> allowed_;
   OpenLan open_lan_;
+  std::shared_ptr<file_transfer::FilePacer> pacer_;
   std::mutex mutex_, stop_mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;

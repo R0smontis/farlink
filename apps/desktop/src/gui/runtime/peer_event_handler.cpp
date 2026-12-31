@@ -1,6 +1,7 @@
 #include "runtime/peer_event_handler.h"
 
 #include <remote_action.h>
+#include <file_transfer_network.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -907,12 +908,24 @@ void PeerEventHandler::OnNetStatusReport(
 
   std::string remote_id = handler->ConnectionKey(user_id, user_id_size);
   auto props = runtime->FindRemoteSession(remote_id);
-  if (net_traffic_stats && !handler->IsDirect() && !runtime->unattended_host_ &&
+  if (net_traffic_stats && mode != MiniRtcTraversalUnknown &&
       (props ? props->peer_events_.get() : runtime->ControllerEvents(remote_id).get()) == handler) {
-    const bool lan = mode == MiniRtcTraversalLan;
-    runtime->transfers_.NoteLanRoute(handler, remote_id,
-        lan ? net_traffic_stats->local_endpoint : "", lan ? net_traffic_stats->remote_endpoint : "",
-        net_traffic_stats->audio_data_srtp_active);
+    if (auto pacer = runtime->transfers_.PacerFor(handler, remote_id)) {
+      auto report = file_transfer::TransferNetwork(mode, *net_traffic_stats);
+      if (props) {
+        report.video_session = !props->media_paused_for_file_only_.load();
+      } else {
+        std::shared_lock lock(runtime->connection_status_mutex_);
+        report.video_session = runtime->incoming_sessions_.WantsVideo(remote_id);
+      }
+      pacer->Observe(report);
+    }
+    if (!handler->IsDirect() && !runtime->unattended_host_) {
+      const bool lan = mode == MiniRtcTraversalLan;
+      runtime->transfers_.NoteLanRoute(handler, remote_id,
+          lan ? net_traffic_stats->local_endpoint : "", lan ? net_traffic_stats->remote_endpoint : "",
+          net_traffic_stats->audio_data_srtp_active);
+    }
   }
   if (!props) {
     bool report_codecs = false;
@@ -1111,6 +1124,7 @@ std::string GuiRuntime::BuildHostInformation(bool advertise_trust,
   // (macOS pasteboard, Windows CF_DIB/WIC, Linux image/png MIME). Legacy
   // peers never advertise this bit and never receive image frames.
   action.i.supports_clipboard_image = UserSessionFeaturesAvailable();
+  action.i.supports_clipboard_image_ack = action.i.supports_clipboard_image;
   // Loopback port forwarding is implemented symmetrically (controller client
   // + host endpoint) on every desktop platform. The capability advertises
   // protocol support only — actual forwarding still requires per-connection

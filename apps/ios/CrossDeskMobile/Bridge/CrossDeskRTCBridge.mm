@@ -23,9 +23,12 @@
 #include <display_stream_id.h>
 #include <app_version.h>
 #include <file_transfer_format.h>
+#include "../../../../libs/controller/include/file_transfer_core.h"
+#include "../../../../libs/controller/include/file_transfer_network.h"
 #include <gamepad_wire.h>
 #include <video_quality_limits.h>
 #include <remote_action.h>
+#include <mobile_cursor.h>
 #include <stream_names.h>
 #include "minirtc.h"
 #include "../../../../libs/controller/include/mobile_device_trust.h"
@@ -48,7 +51,7 @@ using crossdesk::kAudioStream;
 using crossdesk::kClipboardStream;
 using crossdesk::kControlStream;
 using crossdesk::kDataStream;
-using crossdesk::kFileChunkSize;
+using crossdesk::file_transfer::Session;
 using crossdesk::kFileFeedbackStream;
 using crossdesk::kFileStream;
 using crossdesk::kKeyboardStream;
@@ -64,8 +67,14 @@ struct IncomingFile {
 };
 
 struct OutgoingFile {
-  std::string name;
-  uint64_t total_size = 0;
+  NSURL *scopedURL = nil;
+  std::unique_ptr<Session> session;
+  std::vector<char> packet;
+
+  ~OutgoingFile() {
+    session.reset();  // Close the file before returning the sandbox extension.
+    [scopedURL stopAccessingSecurityScopedResource];
+  }
 };
 
 enum class PeerRole { Identity, Controller };
@@ -112,7 +121,9 @@ struct RTCState {
   std::string transmission_id;
   std::string log_path;
   std::unordered_map<uint32_t, IncomingFile> incoming_files;
-  std::unordered_map<uint32_t, OutgoingFile> outgoing_files;
+  std::unordered_map<uint32_t, std::shared_ptr<OutgoingFile>> outgoing_files;
+  std::shared_ptr<crossdesk::file_transfer::FilePacer> file_pacer =
+      std::make_shared<crossdesk::file_transfer::FilePacer>();
   std::unordered_set<NSUInteger> pressed_keys;
   std::unordered_set<int> pressed_buttons;
   bool supports_mouse_side_buttons = false;
@@ -128,7 +139,6 @@ struct RTCState {
   std::vector<std::string> wallpaper_chunks;
 };
 
-std::atomic<uint32_t> g_next_file_id{1};
 char kRTCQueueSpecificKey;
 
 bool IsReusableIdentity(const std::string &identity) {
@@ -583,10 +593,14 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 @implementation CrossDeskRTCBridge {
   std::unique_ptr<RTCState> _state;
   dispatch_queue_t _rtcQueue;
+  dispatch_queue_t _fileQueue;
   CVPixelBufferPoolRef _videoPool;
   size_t _videoPoolWidth;
   size_t _videoPoolHeight;
   std::mutex _videoPoolMutex;
+  std::mutex _pendingCursorMutex;
+  crossdesk::mobile_cursor::Position _pendingCursor;
+  uint64_t _pendingCursorGeneration;
   std::mutex _pendingVideoMutex;
   CVPixelBufferRef _pendingVideoBuffer;
   NSInteger _pendingVideoWidth;
@@ -655,6 +669,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     _state->controller_context.role = PeerRole::Controller;
     _state->controller_context.state = _state.get();
     _state->controller_context.direct = &_state->direct;
+    _fileQueue = dispatch_queue_create("cn.crossdesk.mobile.files", DISPATCH_QUEUE_SERIAL);
     _rtcQueue = dispatch_queue_create("cn.crossdesk.mobile.minirtc",
                                       DISPATCH_QUEUE_SERIAL);
     dispatch_queue_set_specific(_rtcQueue, &kRTCQueueSpecificKey,
@@ -1296,100 +1311,81 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   [self sendMessage:bytes reliable:YES stream:kClipboardStream];
 }
 
+// Run disk I/O and pacing on the file queue. Only a single transport submission
+// crosses the serialized peer queue, so teardown and input can interleave.
+- (void)pumpFile:(uint32_t)fileID generation:(uint64_t)generation {
+  if (![self isControllerGenerationActive:generation]) return;
+  std::shared_ptr<OutgoingFile> outgoing;
+  {
+    std::lock_guard lock(_fileMutex);
+    auto it = _state->outgoing_files.find(fileID);
+    if (it == _state->outgoing_files.end()) return;
+    outgoing = it->second;
+  }
+  const auto until = Session::Clock::now() + std::chrono::milliseconds(2);
+  for (int n = 0; n < 8; ++n) {
+    if (!outgoing->session->PumpWithBuffer(outgoing->packet) ||
+        Session::Clock::now() >= until) break;
+  }
+  if (!outgoing->session->Sending()) {
+    std::lock_guard lock(_fileMutex);
+    _state->outgoing_files.erase(fileID);
+    return;
+  }
+  __weak CrossDeskRTCBridge *weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC), _fileQueue, ^{
+    [weakSelf pumpFile:fileID generation:generation];
+  });
+}
+
 - (void)sendFileAtURL:(NSURL *)fileURL {
   if (!fileURL.isFileURL) return;
   NSURL *url = [fileURL copy];
   NSString *fileName = url.lastPathComponent.length > 0 ? url.lastPathComponent : @"file";
   const uint64_t generation = _activeControllerGeneration.load();
+  __weak CrossDeskRTCBridge *weakSelf = self;
   void (^reportProgress)(double) = ^(double progress) {
     DispatchMain(^{
-      if (![self isControllerGenerationActive:generation]) return;
-      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+      CrossDeskRTCBridge *bridge = weakSelf;
+      if (![bridge isControllerGenerationActive:generation]) return;
+      id<CrossDeskRTCBridgeDelegate> delegate = bridge.delegate;
       if ([delegate respondsToSelector:@selector(rtcBridge:didUpdateFileTransfer:progress:sending:)]) {
-        [delegate rtcBridge:self didUpdateFileTransfer:fileName progress:progress sending:YES];
+        [delegate rtcBridge:bridge didUpdateFileTransfer:fileName progress:progress sending:YES];
       }
     });
   };
-  // Acquire the document picker's sandbox extension before its completion
-  // callback returns; the actual reads happen on the serialized RTC queue.
-  const BOOL scoped = [url startAccessingSecurityScopedResource];
-  dispatch_async(_rtcQueue, ^{
-    FILE *input = nullptr;
-    const auto finish = [&](bool failed) {
-      if (input) std::fclose(input);
-      if (scoped) [url stopAccessingSecurityScopedResource];
-      if (failed) reportProgress(-1);
-    };
-    if (![self isControllerGenerationActive:generation] || !self->_state->controller_peer) {
-      finish(false);
+  auto outgoing = std::make_shared<OutgoingFile>();
+  if ([url startAccessingSecurityScopedResource]) outgoing->scopedURL = url;
+  dispatch_async(_fileQueue, ^{
+    if (![self isControllerGenerationActive:generation]) return;
+    outgoing->session = std::make_unique<Session>(
+        [weakSelf, generation](const char *stream, const char *data, size_t size) {
+          CrossDeskRTCBridge *bridge = weakSelf;
+          if (!bridge) return -1;
+          __block int result = -1;
+          dispatch_sync(bridge->_rtcQueue, ^{
+            if ([bridge isControllerGenerationActive:generation] && bridge->_state->controller_peer)
+              result = MiniRtcSendReliableDataFrame(bridge->_state->controller_peer, data, size, stream);
+          });
+          return result;
+        },
+        [reportProgress](const std::string&, double progress, bool, const std::string&) {
+          reportProgress(progress);
+        });
+    outgoing->session->SetPacer(self->_state->file_pacer);
+    const char *path = url.path.fileSystemRepresentation;
+    const uint32_t fileID = Session::NextFileId();
+    if (!path || !outgoing->session->Start(path, fileName.UTF8String ?: "file",
+                                             Session::Clock::now(), fileID)) {
+      reportProgress(-1);
       return;
     }
-    const char *path_bytes = url.path.fileSystemRepresentation;
-    input = path_bytes ? std::fopen(path_bytes, "rb") : nullptr;
-    if (!input || fseeko(input, 0, SEEK_END) != 0) {
-      finish(true);
-      return;
-    }
-    const off_t end = ftello(input);
-    if (end < 0 || fseeko(input, 0, SEEK_SET) != 0) {
-      finish(true);
-      return;
-    }
-    NSData *name_data = [fileName dataUsingEncoding:NSUTF8StringEncoding];
-    if (name_data.length == 0 ||
-        name_data.length > std::numeric_limits<uint16_t>::max()) {
-      finish(true);
-      return;
-    }
-
-    const std::string file_name(static_cast<const char *>(name_data.bytes), name_data.length);
-    const uint32_t file_id = g_next_file_id.fetch_add(1);
-    const uint64_t total_size = static_cast<uint64_t>(end);
     {
-      std::lock_guard<std::mutex> lock(self->_fileMutex);
-      self->_state->outgoing_files[file_id] = {file_name, total_size};
+      std::lock_guard lock(self->_fileMutex);
+      if (![self isControllerGenerationActive:generation]) return;
+      self->_state->outgoing_files.emplace(fileID, outgoing);
     }
-    reportProgress(0);
-
-    std::vector<char> payload(kFileChunkSize);
-    uint64_t offset = 0;
-    bool first = true;
-    int send_result = 0;
-    do {
-      if (![self isControllerGenerationActive:generation]) { send_result = -1; break; }
-      const size_t to_read = static_cast<size_t>(
-          std::min<uint64_t>(kFileChunkSize, total_size - offset));
-      const size_t bytes_read = to_read > 0
-          ? std::fread(payload.data(), 1, to_read, input)
-          : 0;
-      // A short read indicates EOF or an error. Stop before sending a partial
-      // chunk or reading again from a stream whose position may be invalid.
-      if (bytes_read != to_read) {
-        send_result = -1;
-        break;
-      }
-      const bool last = offset + bytes_read >= total_size;
-      const std::string* file_name_pointer = first ? &file_name : nullptr;
-      std::vector<char> chunk = crossdesk::EncodeFileChunk(
-          file_id, offset, total_size, payload.data(),
-          static_cast<uint32_t>(bytes_read), file_name_pointer, first, last);
-      if (chunk.empty()) {
-        send_result = -1;
-        break;
-      }
-      send_result = MiniRtcSendReliableDataFrame(self->_state->controller_peer,
-                                          chunk.data(), chunk.size(),
-                                          kFileStream);
-      offset += bytes_read;
-      first = false;
-      if (send_result != 0) break;
-    } while (offset < total_size);
-
-    if (send_result != 0) {
-      std::lock_guard<std::mutex> lock(self->_fileMutex);
-      self->_state->outgoing_files.erase(file_id);
-    }
-    finish(send_result != 0);
+    [self pumpFile:fileID generation:generation];
   });
 }
 
@@ -1626,6 +1622,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     }
     _state->incoming_files.clear();
     _state->outgoing_files.clear();
+    _state->file_pacer->Reset();
   }
   _selectedDisplay.store(0);
   _receivedVideoFrames.store(0);
@@ -1873,6 +1870,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       action.type = ControlType::host_infomation;
       action.preferred_display_resolutions = self->_state->preferred_display_resolutions;
       action.i.platform = crossdesk::HostPlatform::IOS;
+      action.i.supports_cursor_image = true;
+      action.i.supports_cursor_motion = true;
       action.i.supports_privacy_screen = true;
       action.i.supports_video_codec_status = true;
       action.i.supports_high_fps = true;
@@ -2430,12 +2429,46 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     return;
   }
 
+  if (source == kDataStream) {
+    if (!crossdesk::mobile_cursor::IsPosition({data, size})) return;
+    // A busy main queue must not replay the pointer's old trajectory.
+    // Retain only the latest position. Artwork below remains ordered.
+    {
+      std::lock_guard lock(_pendingCursorMutex);
+      if (![self isControllerGenerationActive:generation]) return;
+      const bool posted = _pendingCursorGeneration != 0;
+      memcpy(_pendingCursor.data(), data, size);
+      _pendingCursorGeneration = generation;
+      if (posted) return;
+    }
+    DispatchMain(^{
+      crossdesk::mobile_cursor::Position sample;
+      uint64_t current;
+      {
+        std::lock_guard lock(self->_pendingCursorMutex);
+        sample = self->_pendingCursor;
+        current = self->_pendingCursorGeneration;
+        self->_pendingCursorGeneration = 0;
+      }
+      if (![self isControllerGenerationActive:current]) return;
+      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+      if ([delegate respondsToSelector:@selector(rtcBridge:didReceiveCursorPacket:)]) {
+        NSData *packet = [NSData dataWithBytes:sample.data() length:sample.size()];
+        [delegate rtcBridge:self didReceiveCursorPacket:packet];
+      }
+    });
+    return;
+  }
   if (source == kMouseStream) {
+    if (size > crossdesk::kMaxCursorImageEncodedBytes + 2048) return;
     RemoteAction action{};
-    if (!action.from_json(std::string(data, size)) ||
-        action.type != ControlType::cursor_state) {
+    if (!action.from_json(std::string(data, size))) return;
+    if (action.type != ControlType::cursor_state) {
+      crossdesk::FreeRemoteAction(action);
       return;
     }
+    const auto bytes = crossdesk::mobile_cursor::Appearance(action);
+    NSData *packet = bytes.empty() ? nil : [NSData dataWithBytes:bytes.data() length:bytes.size()];
     const BOOL visible = action.cs.visible;
     const NSInteger shape = static_cast<NSInteger>(action.cs.shape);
     const BOOL position_update = action.cs.position_update;
@@ -2447,6 +2480,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     const NSInteger display_index = action.cs.display_id;
     const uint32_t sequence = action.cs.seq;
     DispatchMain(^{
+      if (![self isControllerGenerationActive:generation]) return;
+      if (packet && [self.delegate respondsToSelector:@selector(rtcBridge:didReceiveCursorPacket:)])
+        [self.delegate rtcBridge:self didReceiveCursorPacket:packet];
       id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
       if ([delegate respondsToSelector:
               @selector(rtcBridge:didReceiveCursorVisible:shape:
@@ -2490,34 +2526,18 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     FileTransferAck ack{};
     if (!crossdesk::DecodeFileTransferAck(data, size, &ack)) return;
 
-    NSString *name = nil;
-    double progress = 0;
-    {
-      std::lock_guard<std::mutex> lock(_fileMutex);
-      auto it = _state->outgoing_files.find(ack.file_id);
-      if (it == _state->outgoing_files.end()) return;
-      if (ack.total_size != it->second.total_size) return;
-      name = [NSString stringWithUTF8String:it->second.name.c_str()];
-      progress = ack.total_size == 0
-          ? 1
-          : std::clamp(static_cast<double>(ack.acked_offset) /
-                           static_cast<double>(ack.total_size),
-                       0.0, 1.0);
-      if ((ack.flags & 0x03) != 0) {
-        if ((ack.flags & 0x02) != 0) progress = -1;
-        _state->outgoing_files.erase(it);
-      }
-    }
-    DispatchMain(^{
+    const auto received = Session::Clock::now();
+    dispatch_async(_fileQueue, ^{
       if (![self isControllerGenerationActive:generation]) return;
-      id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
-      if ([delegate respondsToSelector:
-              @selector(rtcBridge:didUpdateFileTransfer:progress:sending:)]) {
-        [delegate rtcBridge:self
-            didUpdateFileTransfer:name ?: @"file"
-                         progress:progress
-                          sending:YES];
+      std::shared_ptr<OutgoingFile> outgoing;
+      {
+        std::lock_guard lock(self->_fileMutex);
+        auto it = self->_state->outgoing_files.find(ack.file_id);
+        if (it == self->_state->outgoing_files.end()) return;
+        outgoing = it->second;
       }
+      const auto packet = crossdesk::EncodeFileTransferAck(ack);
+      outgoing->session->Ack(packet.data(), packet.size(), received);
     });
     return;
   }
@@ -2654,7 +2674,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 - (void)handleStats:(const MiniRtcNetTrafficStats *)stats
                mode:(MiniRtcTraversalMode)mode
          generation:(uint64_t)generation {
-  if (!stats) return;
+  if (!stats || ![self isControllerGenerationActive:generation]) return;
+  if (mode != MiniRtcTraversalUnknown)
+    _state->file_pacer->Observe(crossdesk::file_transfer::TransferNetwork(mode, *stats));
   const auto traffic = [](const MiniRtcInboundStats &inbound,
                           const MiniRtcOutboundStats &outbound) {
     return CrossDeskTrafficStats{inbound.bitrate, outbound.bitrate,

@@ -59,6 +59,8 @@ class FileTransferManager {
   std::shared_ptr<file_transfer::LanSend> OpenScopedSend(
       PeerEventHandler* handler, const std::string& remote,
       const file_transfer::SendState& file, file_transfer::LanTarget target);
+  std::shared_ptr<file_transfer::FilePacer> PacerFor(PeerEventHandler* handler,
+                                                    const std::string& remote);
   void NoteLanRoute(PeerEventHandler* handler, const std::string& remote,
                     std::string_view local, std::string_view peer, bool encrypted = true);
   bool HandleLanControl(const char* data, size_t size, PeerEventHandler* handler,
@@ -147,6 +149,7 @@ class FileTransferManager {
   std::atomic<bool> stopping_{false};
   std::unordered_map<uint32_t, Sender> senders_;
   struct RouteState {
+    std::shared_ptr<file_transfer::FilePacer> pacer = std::make_shared<file_transfer::FilePacer>();
     file_transfer::LanNegotiation negotiation;
     std::chrono::steady_clock::time_point retry_after{};
     // The slot survives a disconnect until its worker exits. A replacement

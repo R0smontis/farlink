@@ -123,6 +123,16 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
 }
 FileTransferManager::~FileTransferManager() { Shutdown(); }
 
+std::shared_ptr<file_transfer::FilePacer> FileTransferManager::PacerFor(
+    PeerEventHandler* handler, const std::string& remote) {
+  if (!handler || remote.empty() || stopping_) return {};
+  std::lock_guard lock(sessions_mutex_);
+  const auto closed = disconnected_.find(handler);
+  if (stopping_ || (closed != disconnected_.end() &&
+      (closed->second.count("") || closed->second.count(remote)))) return {};
+  return routes_[{handler, remote}].pacer;
+}
+
 void FileTransferManager::Shutdown() {
   std::vector<std::future<void>> workers;
   {
@@ -287,6 +297,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           (closed->second.count("") || closed->second.count(file.remote_id));
       if (!cancelled && !stopping_ && peer && events && events->IsActive() &&
           !disconnected && !file.remote_id.empty() && allowed()) {
+        session->SetPacer(routes_[{events.get(), file.remote_id}].pacer);
         started = session->Start(file.file_path, std::string(name.begin(), name.end()),
                                  file_transfer::Session::Clock::now(), id);
         if (started) senders_.emplace(id, sender);
@@ -977,6 +988,9 @@ FileTransferManager::MakeShellDragController() {
              const char* label, const char* data, size_t size) {
         return SendShellFileFrame(handler, remote, label, data, size);
       };
+  callbacks.pacer = [this](PeerEventHandler* handler, const std::string& remote) {
+    return PacerFor(handler, remote);
+  };
   callbacks.open_lan = [this](PeerEventHandler* handler, const std::string& remote,
                               const file_transfer::SendState& file, uint32_t gesture) {
     return OpenScopedSend(handler, remote, file, {file_transfer::LanTarget::Drag, gesture});

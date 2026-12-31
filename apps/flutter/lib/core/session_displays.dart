@@ -148,8 +148,14 @@ class SessionDisplays {
   final List<SessionVirtualMode> virtualModes;
   final bool nativeVirtualMode;
 
-  // Match the full panel in landscape pixels, independent of insets,
-  // keyboard, app zoom or the current orientation. Encoders need even sizes.
+  bool showingVirtual(int selected) {
+    final slot = received ?? selected;
+    return sources.any((s) => s.id == slot && (s.isVirtual == true ||
+        (s.key != null && (ownedVirtualKeys.contains(s.key) || s.key == ownedVirtualKey))));
+  }
+
+  // The caller removes hardware cutouts before landscape normalization.
+  // Keyboard, app zoom and transient bars never affect this mode.
   SessionVirtualMode? panelMode(int width, int height, int fps, String host) {
     if (!nativeVirtualMode || (host != 'windows' && host != 'macos')) return null;
     final w = (width >= height ? width : height) & ~1;

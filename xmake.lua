@@ -101,6 +101,7 @@ if os.isdir(path.join(wire_dir, "tests")) then
             add_frameworks("CoreFoundation", "CoreGraphics", "ImageIO", "AppKit")
         end
         add_files(path.join(wire_dir, "tests/file_transfer_buffer_test.cpp"))
+        add_files(path.join(wire_dir, "tests/file_transfer_pacing_test.cpp"))
     target_end()
 
     target("keyboard_state_wire_test")

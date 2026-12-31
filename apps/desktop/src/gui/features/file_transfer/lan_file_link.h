@@ -49,6 +49,7 @@ struct LanOffer {
   uint64_t total;
   std::string pin;
   LanTarget target{};
+  bool adaptive_chunks = false;
   static std::optional<LanOffer> Parse(const nlohmann::json& message);
   void Receive(LanFileStream& stream, const Control& send, const Deliver& deliver) const;
 };
@@ -76,6 +77,7 @@ class LanSend {
   std::unique_ptr<LanFileStream> stream_;
   uint32_t id_ = 0;
   bool active_ = false;
+  bool adaptive_chunks_ = false;
   Session::Clock::time_point failed_{};
 };
 }  // namespace crossdesk::file_transfer

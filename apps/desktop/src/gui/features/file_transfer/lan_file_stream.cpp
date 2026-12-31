@@ -217,7 +217,8 @@ bool LanFileStream::Write(const char* bytes, size_t size) {
   Close();
   return false;
 }
-bool LanFileStream::Read(std::vector<char>& packet, uint32_t id, uint64_t total, uint64_t offset) {
+bool LanFileStream::Read(std::vector<char>& packet, uint32_t id, uint64_t total, uint64_t offset,
+                         bool adaptive_chunks) {
   if (!impl_->ready) return false;
   try {
     FileChunkHeader h{};
@@ -227,7 +228,10 @@ bool LanFileStream::Read(std::vector<char>& packet, uint32_t id, uint64_t total,
     if (h.flags == kFileHoldFlag || h.flags == kFileCancelFlag) {
       if (h.name_len || h.chunk_size || h.offset) return false;
     } else if (offset >= total || h.offset != offset ||
-               h.chunk_size != (std::min<uint64_t>)(kFileChunkSize, total - offset) ||
+               h.chunk_size > total - offset ||
+               h.chunk_size < (std::min<uint64_t>)(adaptive_chunks ? kFileMinPacedChunkSize
+                                                                   : kFileChunkSize,
+                                                   total - offset) ||
                (h.name_len != 0) != (offset == 0) ||
                h.flags != ((offset == 0 ? 1 : 0) | (offset + h.chunk_size == total ? 2 : 0))) {
       return false;

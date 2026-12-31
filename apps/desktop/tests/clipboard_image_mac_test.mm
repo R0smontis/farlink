@@ -14,6 +14,7 @@
 #include <string>
 
 #include "clipboard_image_wire.h"
+#include "platform/macos/clipboard_files_mac.h"
 #include "platform/macos/clipboard_image_mac.h"
 
 namespace {
@@ -198,6 +199,35 @@ int main() {
     const NSInteger after = [board changeCount];
     ok &= Expect(after > before,
                  "pasteboard write did not bump changeCount");
+
+    // A consumer that only reads plain file URLs must see neither the
+    // previous clipboard item nor a Finder marker while bytes are in flight.
+    ok &= Expect(macos_clipboard::ReserveFileSlot(board), "reserve file download");
+    const uint64_t reservation = board.changeCount;
+    ok &= Expect(![board.types containsObject:NSPasteboardTypeFileURL] &&
+                 ![board.types containsObject:NSPasteboardTypeString] &&
+                 !macos_clipboard::ImageIsPrimaryPayload(board), "only private type while pending");
+    const std::vector<std::string> paths{"/tmp/截图 01.png", "/tmp/Farlink-test.txt"};
+    uint64_t published = 0;
+    ok &= Expect(!macos_clipboard::PublishFiles(board, {"relative.txt"}, reservation, published),
+                 "relative path accepted");
+    ok &= Expect(macos_clipboard::PublishFiles(board, paths, reservation, published) &&
+                 published != reservation, "publish completed downloads");
+    NSArray<NSURL*>* files = [board readObjectsForClasses:@[[NSURL class]]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    ok &= Expect(files.count == 2 && [files[0].path isEqualToString:@"/tmp/截图 01.png"] &&
+                 [files[1].path isEqualToString:@"/tmp/Farlink-test.txt"], "native file URL order");
+    macos_clipboard::ClearFiles(board, published);
+    ok &= Expect(![board.types containsObject:NSPasteboardTypeFileURL], "cached URL cleanup");
+    ok &= Expect(macos_clipboard::ReserveFileSlot(board), "second download reservation");
+    const uint64_t stale = board.changeCount;
+    [board clearContents];
+    [board setString:@"new local copy" forType:NSPasteboardTypeString];
+    ok &= Expect(!macos_clipboard::PublishFiles(board, paths, stale, published),
+                 "stale completion overwrote a newer copy");
+    macos_clipboard::ClearFiles(board, stale);
+    ok &= Expect([[board stringForType:NSPasteboardTypeString] isEqualToString:@"new local copy"],
+                 "late cleanup erased a newer copy");
 
     [board releaseGlobally];
   }

@@ -10,6 +10,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <string>
 
+#include "platform/macos/clipboard_files_mac.h"
 #include "platform/macos/clipboard_image_mac.h"
 #include "platform/clipboard_backend.h"
 #include "rd_log.h"
@@ -118,17 +119,20 @@ uint64_t Clipboard::ChangeCount() {
 }
 
 bool Clipboard::SetFiles(const std::vector<std::string>& paths) {
+  uint64_t ignored = 0;
+  return SetCachedFiles(paths, 0, ignored);
+}
+
+bool Clipboard::SetCachedFiles(const std::vector<std::string>& paths, uint64_t expected,
+                               uint64_t& published) {
   @autoreleasepool {
-    if (paths.empty()) return false;
-    NSMutableArray* urls = [NSMutableArray arrayWithCapacity:paths.size()];
-    for (const auto& path : paths) {
-      NSString* value = [NSString stringWithUTF8String:path.c_str()];
-      if (!value || !value.isAbsolutePath) return false;
-      [urls addObject:[NSURL fileURLWithPath:value]];
-    }
-    NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
-    [pasteboard clearContents];
-    return [pasteboard writeObjects:urls] == YES;
+    return macos_clipboard::PublishFiles([NSPasteboard generalPasteboard], paths, expected, published);
+  }
+}
+
+void Clipboard::ClearCachedFiles(uint64_t published) {
+  @autoreleasepool {
+    macos_clipboard::ClearFiles([NSPasteboard generalPasteboard], published);
   }
 }
 

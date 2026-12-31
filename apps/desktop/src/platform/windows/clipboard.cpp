@@ -164,6 +164,12 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles() {
 uint64_t Clipboard::ChangeCount() { return GetClipboardSequenceNumber(); }
 
 bool Clipboard::SetFiles(const std::vector<std::string>& paths) {
+  uint64_t ignored = 0;
+  return SetCachedFiles(paths, 0, ignored);
+}
+
+bool Clipboard::SetCachedFiles(const std::vector<std::string>& paths, uint64_t expected,
+                               uint64_t& published) {
   if (paths.empty()) return false;
   std::wstring list;
   for (const auto& path : paths) {
@@ -185,7 +191,8 @@ bool Clipboard::SetFiles(const std::vector<std::string>& paths) {
   static HWND owner = CreateWindowExW(0, L"STATIC", L"CrossDesk file clipboard",
       0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (!owner || !OpenClipboard(owner)) { GlobalFree(memory); return false; }
-  const bool ok = EmptyClipboard() && SetClipboardData(CF_HDROP, memory);
+  const bool ok = (!expected || GetClipboardSequenceNumber() == expected) &&
+                  EmptyClipboard() && SetClipboardData(CF_HDROP, memory);
   if (!ok) GlobalFree(memory);
   if (ok) {
     // Explorer must copy these temporary files, even if the source used Cut.
@@ -199,8 +206,16 @@ bool Clipboard::SetFiles(const std::vector<std::string>& paths) {
       } else GlobalFree(effect);
     }
   }
+  if (ok) published = GetClipboardSequenceNumber();
   CloseClipboard();
   return ok;
+}
+
+void Clipboard::ClearCachedFiles(uint64_t published) {
+  if (!published || !OpenClipboard(nullptr)) return;
+  if (GetClipboardSequenceNumber() == published && IsClipboardFormatAvailable(CF_HDROP))
+    EmptyClipboard();
+  CloseClipboard();
 }
 
 namespace {

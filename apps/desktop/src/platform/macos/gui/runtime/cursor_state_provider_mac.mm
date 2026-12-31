@@ -315,6 +315,20 @@ struct CursorStateProvider::Impl {
 CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
 CursorStateProvider::~CursorStateProvider() = default;
 
+bool CursorStateProvider::SampleMotion(const std::vector<DisplayInfo>& displays, CursorState* state) {
+  if (!state) return false;
+  CGEventRef event = CGEventCreate(nullptr);
+  if (!event) return false;
+  const CGPoint location = CGEventGetLocation(event);
+  CFRelease(event);
+  NormalizeCursorPosition(location.x, location.y, displays, -1, state);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  state->visible = CGCursorIsVisible() || IsMacPrivacyCursorHidden();
+#pragma clang diagnostic pop
+  return true;
+}
+
 bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
                                  int preferred_display, CursorState* state,
                                  std::string* encoded_image_b64) {
