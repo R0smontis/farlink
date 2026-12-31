@@ -155,7 +155,9 @@ jobs:
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test macos_relative_mouse_injection_test game_mode_buttons_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test pacing_config_test congestion_feedback_recovery_test
+          xmake r pacing_config_test
+          xmake r congestion_feedback_recovery_test
           xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
@@ -332,7 +334,9 @@ jobs:
           xmake b -y farlink_update_check_test pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test pacing_config_test congestion_feedback_recovery_test
+          xmake r pacing_config_test
+          xmake r congestion_feedback_recovery_test
           xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
@@ -472,7 +476,9 @@ jobs:
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
-          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test
+          xmake b -y gamepad_test audio_output_trim_test ice_address_policy_test ice_relay_upgrade_test video_packet_loss_test signaling_proxy_test pacing_config_test congestion_feedback_recovery_test
+          xmake r pacing_config_test
+          xmake r congestion_feedback_recovery_test
           xmake r signaling_proxy_test
           xmake r ice_address_policy_test
           xmake r ice_relay_upgrade_test
