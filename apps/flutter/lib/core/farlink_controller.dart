@@ -1562,7 +1562,8 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
     if (session == null || _mobileAttempt != startup.attempt || _displayStartup != startup) return;
     final view = WidgetsBinding.instance.platformDispatcher.implicitView;
     final panel = view == null ? null : DisplayPanel.of(view).size;
-    switch (startup.advance(session, event, panel: panel)) {
+    switch (startup.advance(session, event,
+        panel: panel, viewRefreshHz: view?.display.refreshRate)) {
       case null:
         return;
       case DisplayFailed(:final message):
@@ -1576,6 +1577,9 @@ class FarlinkController extends StateNotifier<FarlinkAppState> {
         _activeDisplayAttempt = startup.attempt;
         _clearDisplayStartup();
         state = state.copyWith(preparingDisplay: false);
+        // The final route may have arrived while the virtual output was
+        // being bound. A frame event need not contain another route update.
+        syncRouteQuality(state.activeSession);
     }
   }
 

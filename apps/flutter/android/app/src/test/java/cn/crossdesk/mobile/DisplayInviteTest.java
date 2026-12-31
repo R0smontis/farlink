@@ -62,6 +62,22 @@ public class DisplayInviteTest {
                 .put("accepted", accepted).put("display_key", key);
     }
 
+    @Test public void invitedDisplayNeverSelectsPlaceholderOrUnownedScreen() throws Exception {
+        var slots = new FarlinkMobilePlugin.DisplaySlots();
+        var owned = List.of("panel");
+        var row = new JSONObject().put("display_id", 0).put("display_key", "panel")
+                .put("is_virtual", false);
+        slots.update(new JSONObject().put("display_resolutions", new JSONArray().put(row)));
+        assertTrue(slots.canSelect(0, "", false, owned));
+        assertFalse(slots.canSelect(0, "", true, owned));
+        assertFalse(slots.canSelect(0, "panel", true, owned));
+        row.put("is_virtual", true);
+        assertFalse(slots.canSelect(0, "panel", true, List.of()));
+        assertTrue(slots.canSelect(0, "panel", true, owned));
+        row.put("display_key", "other");
+        assertFalse(slots.canSelect(0, "panel", true, owned));
+    }
+
     @Test public void onlyMatchingCreateEmitsKeyOnce() throws Exception {
         var displays = new FarlinkMobilePlugin.VirtualDisplays();
         displays.pending = 12;
@@ -100,6 +116,25 @@ public class DisplayInviteTest {
             assertEquals("virtual_rejected", displays.error);
             assertTrue(delta.isEmpty());
         }
+    }
+
+    @Test public void virtualSelectionWaitsForTheSameKeyAfterTopologyChange() throws Exception {
+        var slots = new FarlinkMobilePlugin.DisplaySlots();
+        var mode = new JSONObject().put("display_id", 2).put("display_key", "phone")
+                .put("is_virtual", true);
+        var live = new JSONObject().put("display_resolutions", new JSONArray().put(mode));
+        var empty = new JSONObject().put("display_resolutions", new JSONArray());
+        slots.update(live);
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.PRESENT, slots.checkPin(2, "phone", true));
+        slots.update(empty);
+        slots.update(empty);
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.MISSING, slots.checkPin(2, "phone", true));
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.REPLACED, slots.checkPin(2, "phone", false));
+        slots.update(live);
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.PRESENT, slots.checkPin(2, "phone", true));
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.REPLACED, slots.checkPin(2, "tablet", true));
+        mode.put("is_virtual", false);
+        assertEquals(FarlinkMobilePlugin.DisplaySlots.Pin.REPLACED, slots.checkPin(2, "phone", true));
     }
 
     @Test public void sparseSlotsStaySelectableByStreamIdAndNeverByListIndex() throws Exception {

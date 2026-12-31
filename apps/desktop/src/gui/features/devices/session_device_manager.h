@@ -99,6 +99,9 @@ public:
   // embeds the cursor. Asynchronous backends (ScreenCaptureKit) report the
   // last completed configuration, never the requested one.
   bool CaptureCursorEmbedded();
+#ifdef __APPLE__
+  bool CaptureCursorEmbeddedOn(int slot);
+#endif
   const char* CaptureBackendLabel() const;
   void OnCaptureSubscriptionChanged();
   bool IsHdrOutputActive() const;
@@ -277,6 +280,7 @@ private:
   int keyboard_shortcut_mode_ = 0;
   // Guards display_info_list_ (UI thread writes, transport threads read).
   mutable std::mutex display_info_mutex_;
+  std::mutex display_sync_mutex_;
   std::vector<DisplayInfo> display_info_list_;
   size_t registered_display_stream_count_ = 0;
   std::atomic<uint8_t> session_virtual_slots_{0};

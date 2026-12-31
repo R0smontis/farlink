@@ -38,7 +38,8 @@ inline bool SupportsMode(const std::vector<Mode>& supported, Mode requested) {
 // MttVDD 26.12.3 loads the XML on device arrival. Put the requested timing
 // first (the preferred mode), retain the package's defaults and advertise the
 // other common rates on every raster for live, in-place changes.
-inline bool RegisterMttVddMode(Mode requested, std::string* settings) {
+inline bool RegisterMttVddMode(Mode requested, std::string* settings,
+                               const std::vector<Mode>& siblings = {}) {
   if (requested.width < 2 || requested.width > 16384 || requested.height < 2 ||
       requested.height > 16384 || requested.refresh_hz < 1 || requested.refresh_hz > 1000)
     return false;
@@ -47,15 +48,27 @@ inline bool RegisterMttVddMode(Mode requested, std::string* settings) {
   const auto global = settings->find("</global>");
   if (start == std::string::npos || global == std::string::npos || global >= start)
     return false;
-  settings->insert(start + sizeof(resolutions) - 1,
-      "<resolution><width>" + std::to_string(requested.width) + "</width><height>" +
-      std::to_string(requested.height) + "</height><refresh_rate>" +
-      std::to_string(requested.refresh_hz) + "</refresh_rate></resolution>");
-  settings->insert(global, "<g_refresh_rate>30</g_refresh_rate>"
-                           "<g_refresh_rate>75</g_refresh_rate>"
-                           "<g_refresh_rate>100</g_refresh_rate>"
-                           "<g_refresh_rate>180</g_refresh_rate>"
-                           "<g_refresh_rate>200</g_refresh_rate>");
+  // The driver can re-read this shared file when an earlier adapter is
+  // re-enumerated. Keep its non-standard phone/tablet raster selectable.
+  std::string modes;
+  std::vector<Mode> advertised;
+  const auto add = [&](Mode m) {
+    if (SupportsMode(advertised, m)) return;
+    advertised.push_back(m);
+    modes += "<resolution><width>" + std::to_string(m.width) + "</width><height>" +
+             std::to_string(m.height) + "</height><refresh_rate>" +
+             std::to_string(m.refresh_hz) + "</refresh_rate></resolution>";
+  };
+  add(requested);
+  for (auto sibling : siblings)
+    if (ValidSessionTiming(sibling)) add(sibling);
+  settings->insert(start + sizeof(resolutions) - 1, modes);
+  std::string rates;
+  for (int hz : {30, 60, 75, 90, 100, 120, 144, 180, 200}) {
+    auto rate = "<g_refresh_rate>" + std::to_string(hz) + "</g_refresh_rate>";
+    if (settings->find(rate) >= global) rates += rate;
+  }
+  settings->insert(global, rates);
   return true;
 }
 

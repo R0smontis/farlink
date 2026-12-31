@@ -237,7 +237,7 @@ function setup_targets()
                 "apps/desktop/src/platform/macos/virtual_display")
             add_files("apps/desktop/tests/mac_virtual_display_smoke_test.mm",
                 "apps/desktop/src/platform/macos/virtual_display/mac_virtual_display.mm")
-            add_frameworks("Foundation", "CoreGraphics")
+            add_frameworks("AppKit", "Foundation", "CoreGraphics")
     end
 
     target("game_mode_capture_state_test")
@@ -1290,6 +1290,13 @@ function setup_targets()
         set_default(false)
         add_includedirs("apps/desktop/src")
         add_files("apps/desktop/tests/windows_unattended_policy_test.cpp")
+
+    target("clipboard_dib_test")
+        set_kind("binary")
+        set_default(false)
+        set_languages("c++20")
+        add_includedirs("apps/desktop/src")
+        add_files("apps/desktop/tests/clipboard_dib_test.cpp")
 
     target("super_screen_test")
         set_kind("binary")

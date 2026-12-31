@@ -515,6 +515,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   uint32_t _requestID;
   FarlinkSessionDisplays *_displays;
   BOOL _accountTrustOnly, _awaitingDisplay;
+  NSString *_missingDisplayKey;
+  NSUInteger _displayRecoveryGeneration;
   NSInteger _width;
   NSInteger _height;
   NSUInteger _frames;
@@ -672,6 +674,16 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   event[@"attempt"] = _attempt;
   // Session events are deltas. Keep unrelated FPS and privacy updates small.
   NSString *status = values[@"status"];
+  if (_accountTrustOnly && [status isEqualToString:@"connected"]) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+      if (scene.activationState != UISceneActivationStateForegroundActive ||
+          ![scene isKindOfClass:UIWindowScene.class]) continue;
+      UIWindowScene *windowScene = (UIWindowScene *)scene;
+      if (!windowScene.keyWindow) continue;
+      event[@"panel_refresh_hz"] = @(windowScene.screen.maximumFramesPerSecond);
+      break;
+    }
+  }
   if (status || values[@"width"] || values[@"traversal"] || values[@"connection_phase"]) {
     if ([status isEqualToString:@"failed"] || [status isEqualToString:@"disconnected"] ||
         [status isEqualToString:@"closed"]) {
@@ -797,7 +809,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
 }
 
 - (void)syncGamepads {
-  if (!_connected || _watchOnly || _viewOnlyLocked || _accountTrustOnly || !_padTicket) {
+  if (!_connected || _watchOnly || _viewOnlyLocked || _accountTrustOnly || _missingDisplayKey || !_padTicket) {
     [self stopGamepads];
     return;
   }
@@ -838,6 +850,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
 }
 - (void)endSession:(BOOL)notify {
   if (!_attempt) return;
+  _missingDisplayKey = nil;
+  ++_displayRecoveryGeneration;
   if (![self useWallpaper]) [self savePreview];
   _previewDevice = nil;
   _wallpaper = nil;
@@ -1196,7 +1210,9 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
     [self syncGamepads];
     return YES;
   }
-  if (!_connected) return NO;
+  if (!_connected || _missingDisplayKey) return NO;
+  if (_awaitingDisplay && ([action isEqualToString:@"mouse"] ||
+      [action isEqualToString:@"key"] || [action isEqualToString:@"text"])) return NO;
   if ([action isEqualToString:@"mouse"]) {
     NSNumber *flag = Number(args, @"flag"), *x = Number(args, @"x"), *y = Number(args, @"y"), *wheel = Number(args, @"wheel");
     if (_watchOnly || !flag || !x || !y || !std::isfinite(x.doubleValue) || !std::isfinite(y.doubleValue) || x.doubleValue < 0 || x.doubleValue > 1 || y.doubleValue < 0 || y.doubleValue > 1 || flag.integerValue < 0 ||
@@ -1231,7 +1247,8 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
       NSString *key = Text(args, @"display_key");
       if (key.length && (![[_displays sourceAt:index.integerValue][@"display_key"] isEqual:key] ||
                          ![[_displays snapshot][@"owned_virtual_keys"] containsObject:key])) return NO;
-      if (_awaitingDisplay && !key.length) return NO;
+      if (_accountTrustOnly && !key.length) return NO;
+      if (key.length && [[_displays sourceAt:index.integerValue][@"is_virtual"] isEqual:@NO]) return NO;
       [self selectDisplay:index.integerValue];
       _awaitingDisplay = NO;
       [self emitSession:[_displays snapshot]];
@@ -1385,7 +1402,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   }
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceivePixelBuffer:(CVPixelBufferRef)pixelBuffer width:(NSInteger)width height:(NSInteger)height captureUptime:(NSTimeInterval)captureUptime {
-  if (bridge != _bridge || !_attempt || !_connected || !_texture || _awaitingDisplay) return;
+  if (bridge != _bridge || !_attempt || !_connected || !_texture || _awaitingDisplay || _missingDisplayKey) return;
   [_texture update:pixelBuffer];
   [_textures textureFrameAvailable:_textureID];
   if (_width != width || _height != height) {
@@ -1410,7 +1427,7 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   }
 }
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge didReceiveCursorPacket:(NSData *)packet {
-  if (bridge != _bridge || !_attempt || !_connected || ![_displays selectedIsVirtual]) return;
+  if (bridge != _bridge || !_attempt || !_connected || _missingDisplayKey || ![_displays selectedIsVirtual]) return;
   [_channel invokeMethod:@"mobileCursor" arguments:@{
     @"attempt": _attempt, @"slot": @(_displays.selected),
     @"packet": [FlutterStandardTypedData typedDataWithBytes:packet]
@@ -1430,8 +1447,10 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   if (bridge != _bridge || !_attempt) return;
   NSDictionary *envelope = [NSJSONSerialization JSONObjectWithData:message options:0 error:nil];
   if (![envelope isKindOfClass:NSDictionary.class]) return;
-  NSString *pinnedKey = _accountTrustOnly && !_awaitingDisplay
-      ? Text([_displays sourceAt:_displays.selected], @"display_key") : nil;
+  NSString *previous = _missingDisplayKey ?: Text([_displays sourceAt:_displays.selected], @"display_key");
+  BOOL owned = previous.length && [[_displays snapshot][@"owned_virtual_keys"] containsObject:previous];
+  NSString *pinnedKey = ((_accountTrustOnly && !_awaitingDisplay) ||
+                         (owned && ![_displays.releaseKey isEqual:previous])) ? previous : nil;
   NSDictionary *info = envelope[@"host_info"];
   if ([info isKindOfClass:NSDictionary.class]) {
     _videoSubscription = [Number(info, @"supports_deskhub_preview") boolValue] &&
@@ -1455,11 +1474,34 @@ static BOOL IsTrustedDisplayTarget(NSString *host, NSString *mode, NSString *rem
   // Only an ordinary viewer may follow the first remaining stream.
   if (pinnedKey) {
     NSDictionary *source = [_displays sourceAt:_displays.selected];
-    if (!pinnedKey.length || ![pinnedKey isEqual:source[@"display_key"]] ||
+    NSString *key = Text(source, @"display_key");
+    if (!pinnedKey.length || (key.length && ![pinnedKey isEqual:key]) ||
         [source[@"is_virtual"] isEqual:@NO] ||
         ![[_displays snapshot][@"owned_virtual_keys"] containsObject:pinnedKey]) {
       [self endSession:YES];
       return;
+    }
+    if (!key.length) {
+      if (!_missingDisplayKey) {
+        [self releaseInput];
+        _missingDisplayKey = [pinnedKey copy];
+        NSUInteger generation = ++_displayRecoveryGeneration;
+        __weak __typeof__(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+          __typeof__(self) strongSelf = weakSelf;
+          if (strongSelf && strongSelf->_displayRecoveryGeneration == generation &&
+              strongSelf->_missingDisplayKey) [strongSelf endSession:YES];
+        });
+      }
+      return;
+    }
+    if (_missingDisplayKey) {
+      _missingDisplayKey = nil;
+      ++_displayRecoveryGeneration;
+      [_bridge switchToDisplay:_displays.selected];
+      [self syncGamepads];
+      [self refreshVideoSubscription];
     }
   } else if (!_accountTrustOnly && !_awaitingDisplay && !_watchOnly && !_viewOnlyLocked &&
              ![_displays sourceAt:_displays.selected] && [_displays sourceAt:_displays.firstSlot]) {

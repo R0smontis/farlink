@@ -831,6 +831,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   uint64_t next_display_resolution_startup_ = 0;
   std::vector<DisplayResolutionInfo> last_display_resolutions_;
   uint64_t next_display_resolution_poll_ = 0;
+  uint64_t incomplete_topology_since_ = 0;
 #ifdef _WIN32
   std::future<std::vector<DisplayResolutionInfo>> display_poll_;
   uint64_t display_poll_epoch_ = 0;

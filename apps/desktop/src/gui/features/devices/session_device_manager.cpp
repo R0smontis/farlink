@@ -843,34 +843,43 @@ void SessionDeviceManager::StopSpeakerCapturer() {
 
 bool SessionDeviceManager::SyncDisplayInfo() {
   if (!screen_capturer_) return false;
+  // The input and capture ticks may both refresh the list. Serialize the
+  // native read as well as publication so an older snapshot cannot win.
+  std::unique_lock sync(display_sync_mutex_);
   auto displays = screen_capturer_->GetDisplayInfoList();
-  if (displays.empty()) return false;
-  // Called every UI tick; replace the shared list only when geometry actually
-  // changed so readers on other threads rarely contend for the lock.
-  bool changed = false;
+  std::vector<std::string> suspended;
   {
-    std::lock_guard<std::mutex> lock(display_info_mutex_);
-    changed = !std::equal(
-        displays.begin(), displays.end(), display_info_list_.begin(),
-        display_info_list_.end(), [](const auto &a, const auto &b) {
+    std::lock_guard lock(display_info_mutex_);
+    // An entirely blank generation is possible during a CCD transaction.
+    // Leave physical-only sessions alone but revoke stale virtual bounds.
+    if (displays.empty() && std::none_of(display_info_list_.begin(), display_info_list_.end(),
+                                        [](const auto& d) { return d.session_binding; }))
+      return false;
+    if (std::equal(displays.begin(), displays.end(), display_info_list_.begin(),
+                   display_info_list_.end(), [](const auto &a, const auto &b) {
           return a.handle == b.handle && a.name == b.name &&
+                 a.session_binding == b.session_binding &&
                  a.is_primary == b.is_primary && a.left == b.left &&
                  a.top == b.top && a.width == b.width && a.height == b.height;
-        });
-    if (changed) display_info_list_ = displays;
+        })) return !displays.empty();
   }
-  if (changed) {
+  {
+    // Publish input geometry and subscriptions together. No driver work or
+    // remote callbacks are allowed between these operations.
 #if defined(__APPLE__) || defined(_WIN32)
-    {
-      std::unique_lock lock(owner_.connection_status_mutex_);
-      owner_.incoming_sessions_.ReconcileDisplays(displays);
-    }
+    std::scoped_lock lock(owner_.connection_status_mutex_, display_info_mutex_,
+                          mouse_controller_mutex_);
+    suspended = owner_.incoming_sessions_.ReconcileDisplays(displays, &display_info_list_);
     display_routes_dirty_.store(true, std::memory_order_release);
+#else
+    std::scoped_lock lock(display_info_mutex_, mouse_controller_mutex_);
 #endif
-    std::lock_guard lock(mouse_controller_mutex_);
+    display_info_list_ = displays;
     if (mouse_controller_) mouse_controller_->UpdateDisplayInfoList(displays);
   }
-  return true;
+  sync.unlock();
+  for (const auto& id : suspended) ReleaseRemoteMouseButtons(id);
+  return !displays.empty();
 }
 
 void SessionDeviceManager::SetDisplayInfoList(std::vector<DisplayInfo> displays) {
@@ -1746,6 +1755,7 @@ void SessionDeviceManager::RunSessionVirtualWorker() {
           ? session_virtual_display_.Release(&error)
           : session_virtual_display_.ReleaseKey(job.key, &error);
       if (!removed) LOG_WARN("Session virtual display removal failed: {}", error);
+      else if (!error.empty()) LOG_WARN("Session display timing recovery: {}", error);
       std::lock_guard lock(session_virtual_mutex_);
       auto it = session_virtual_items_.find(job.id);
       if (it != session_virtual_items_.end()) {

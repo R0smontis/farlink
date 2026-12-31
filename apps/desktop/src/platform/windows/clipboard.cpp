@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "clipboard_image_wire.h"
+#include "clipboard_dib.h"
 #include "platform/clipboard_backend.h"
 #include "rd_log.h"
 #include "filesystem_utf8.h"
@@ -227,23 +228,24 @@ UINT PngClipboardFormat() {
   return format;
 }
 
-// WIC factory with process-wide COM initialization. The GUI thread already
-// runs COM for shell integration; CoInitializeEx with COINIT_APARTMENTTHREADED
-// is a no-op there and the correct model for WIC. Compile-checked, untested
-// on macOS (Windows-only runtime path).
+// DIB encoding runs on the image sender, decoding on the GUI thread.
+// Each apartment owns its factory and balances its own COM initialization.
 IWICImagingFactory* WicFactory() {
-  static struct Factory {
+  thread_local struct Factory {
     IWICImagingFactory* instance = nullptr;
+    HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     Factory() {
-      if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) &&
-          FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
-        return;
+      // The main thread may already be initialized for OLE (STA).
+      if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return;
       if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
                                   CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&instance))))
         instance = nullptr;
     }
-    ~Factory() { if (instance) instance->Release(); }
+    ~Factory() {
+      if (instance) instance->Release();
+      if (SUCCEEDED(initialized)) CoUninitialize();
+    }
   } factory;
   return factory.instance;
 }
@@ -273,7 +275,8 @@ bool DecodePngPixels(const std::string& png, std::vector<BYTE>* pixels,
                                             0.0, WICBitmapPaletteTypeCustom))) {
           UINT width = 0, height = 0;
           converter->GetSize(&width, &height);
-          if (width && height && width <= 32768 && height <= 32768) {
+          if (width && height && width <= 32768 && height <= 32768 &&
+              width <= clipboard_dib::kMaxPixels / height) {
             const UINT stride = width * 4;
             pixels->resize(size_t(stride) * height);
             if (SUCCEEDED(converter->CopyPixels(nullptr, stride,
@@ -367,41 +370,9 @@ bool PngToDibBytes(const std::string& png, std::string* dib_out) {
   return true;
 }
 
-// Converts a CF_DIB payload (BITMAPINFOHEADER + 24/32bpp pixels) to PNG.
-bool DibToPngBytes(const void* dib, size_t size, std::string* png_out) {
-  if (!dib || size < sizeof(BITMAPINFOHEADER)) return false;
-  const auto* header = static_cast<const BITMAPINFOHEADER*>(dib);
-  if (header->biSize < sizeof(BITMAPINFOHEADER) || header->biPlanes != 1 ||
-      header->biCompression != BI_RGB ||
-      (header->biBitCount != 32 && header->biBitCount != 24))
-    return false;
-  const LONG width = header->biWidth;
-  const LONG height = header->biHeight < 0 ? -header->biHeight : header->biHeight;
-  if (width <= 0 || height <= 0 || width > 32768 || height > 32768) return false;
-  const UINT bits = UINT(header->biBitCount);
-  const size_t stride_in = (size_t(width) * bits + 31) / 32 * 4;
-  if (sizeof(BITMAPINFOHEADER) + stride_in * size_t(height) > size) return false;
-
-  // Normalize to top-down 32bpp BGRA for the encoder.
-  std::vector<BYTE> pixels(size_t(width) * 4 * size_t(height));
-  const auto* rows = static_cast<const BYTE*>(dib) + sizeof(BITMAPINFOHEADER);
-  const bool bottom_up = header->biHeight > 0;
-  for (LONG row = 0; row < height; ++row) {
-    const LONG source_row = bottom_up ? height - 1 - row : row;
-    const BYTE* source = rows + size_t(source_row) * stride_in;
-    BYTE* target = pixels.data() + size_t(row) * size_t(width) * 4;
-    if (bits == 32) {
-      std::memcpy(target, source, size_t(width) * 4);
-    } else {
-      for (LONG x = 0; x < width; ++x) {
-        target[x * 4 + 0] = source[x * 3 + 0];  // B
-        target[x * 4 + 1] = source[x * 3 + 1];  // G
-        target[x * 4 + 2] = source[x * 3 + 2];  // R
-        target[x * 4 + 3] = 0xff;               // opaque
-      }
-    }
-  }
-  return EncodePngPixels(pixels.data(), UINT(width), UINT(height), png_out);
+UINT MimePngFormat() {
+  static const UINT format = RegisterClipboardFormatW(L"image/png");
+  return format;
 }
 
 // Precedence rule for Windows image sync: an image is the primary payload
@@ -411,10 +382,11 @@ bool DibToPngBytes(const void* dib, size_t size, std::string* png_out) {
 // always include a URL string, and pasting that as pixels would corrupt the
 // far more common text experience. Dedicated screenshot tools publish no
 // text at all, which is exactly the case this feature serves.
-// Compile-checked, untested on macOS (Windows-only runtime path).
 bool ImageIsPrimaryPayload() {
   const bool has_image = IsClipboardFormatAvailable(CF_DIB) ||
-                         IsClipboardFormatAvailable(PngClipboardFormat());
+                         IsClipboardFormatAvailable(CF_DIBV5) ||
+                         IsClipboardFormatAvailable(PngClipboardFormat()) ||
+                         IsClipboardFormatAvailable(MimePngFormat());
   if (!has_image) return false;
   return !IsClipboardFormatAvailable(CF_UNICODETEXT) &&
          !IsClipboardFormatAvailable(CF_TEXT);
@@ -424,33 +396,42 @@ bool ImageIsPrimaryPayload() {
 
 bool Clipboard::HasImage() { return ImageIsPrimaryPayload(); }
 
-std::optional<std::string> Clipboard::GetImagePng() {
-  if (!ImageIsPrimaryPayload()) return std::nullopt;
-  if (!OpenClipboard(nullptr)) return std::nullopt;
-  std::optional<std::string> result;
+Clipboard::ImageEncoder Clipboard::SnapshotImage(uint64_t expected) {
+  if (!OpenClipboard(nullptr)) return {};
+  struct Close { ~Close() { CloseClipboard(); } } close;
+  if ((expected && ChangeCount() != expected) || HasPrivateText() ||
+      IsClipboardFormatAvailable(CF_HDROP) || !ImageIsPrimaryPayload()) return {};
 
-  // Prefer the PNG format when present: zero re-encode.
-  if (HANDLE data = GetClipboardData(PngClipboardFormat())) {
-    if (const void* bytes = GlobalLock(data)) {
-      const size_t size = GlobalSize(data);
-      if (size > 0 && size <= clipboard_image::kMaxImageBytes &&
-          clipboard_image::ValidPngSignature(bytes, size))
-        result = std::string(static_cast<const char*>(bytes), size);
-      GlobalUnlock(data);
-    }
+  // Copy an immutable snapshot. Neither WIC nor the sender may hold the
+  // clipboard open or read a subsequent copy after a slow transfer.
+  for (const UINT format : {PngClipboardFormat(), MimePngFormat(), UINT(CF_DIB), UINT(CF_DIBV5)}) {
+    if (!format || !IsClipboardFormatAvailable(format)) continue;
+    const auto data = GetClipboardData(format);
+    if (!data) continue;
+    const size_t size = GlobalSize(data);
+    const bool dib = format == CF_DIB || format == CF_DIBV5;
+    if (!size || size > (dib ? clipboard_dib::kMaxBytes : clipboard_image::kMaxImageBytes))
+      continue;
+    const auto* bytes = static_cast<const char*>(GlobalLock(data));
+    if (!bytes) continue;
+    struct Unlock { HGLOBAL mem; ~Unlock() { GlobalUnlock(mem); } } unlock{data};
+    if (!dib && !clipboard_image::ValidPngSignature(bytes, size)) continue;
+    if (dib && size < sizeof(BITMAPINFOHEADER)) continue;
+    return [raw = std::string(bytes, size), dib]() mutable -> std::optional<std::string> {
+      if (!dib) return std::move(raw);
+      auto pixels = clipboard_dib::Decode(raw.data(), raw.size());
+      if (!pixels) return {};
+      std::string png;
+      if (!EncodePngPixels(pixels->bgra.data(), pixels->width, pixels->height, &png)) return {};
+      return png;
+    };
   }
-  if (!result) {
-    if (HANDLE data = GetClipboardData(CF_DIB)) {
-      if (const void* bytes = GlobalLock(data)) {
-        const size_t size = GlobalSize(data);
-        std::string png;
-        if (DibToPngBytes(bytes, size, &png)) result = std::move(png);
-        GlobalUnlock(data);
-      }
-    }
-  }
-  CloseClipboard();
-  return result;
+  return {};
+}
+
+std::optional<std::string> Clipboard::GetImagePng() {
+  auto encode = SnapshotImage(ChangeCount());
+  return encode ? encode() : std::nullopt;
 }
 
 bool Clipboard::SetImagePng(const std::string& png) {

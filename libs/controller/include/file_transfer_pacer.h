@@ -63,7 +63,11 @@ class FilePacer {
     // the jitter buffer, rising RTT or sustained video pressure to confirm it.
     const double budget = BudgetMs();
     const bool loss = sample.loss > .015 && (delta > budget || jitter >= 6);
-    if (delta > (std::max)(5 * budget, 32.)) {
+    // On a LAN the periodic RTC sample can include a scheduler pause on
+    // either end. Confirm it with media damage or persistent file queuing.
+    if (lan_) {
+      if (dropped || loss || jitter > 18) Reduce(now, dropped ? .72 : .85, 0);
+    } else if (delta > (std::max)(5 * budget, 32.)) {
       Reduce(now, .30, 0);
     } else if (dropped || delta > (std::max)(2 * budget, 25.) || loss || jitter > 18) {
       Reduce(now, dropped || delta > 4 * budget ? .64 : .83, 0);
@@ -81,7 +85,7 @@ class FilePacer {
     }
     // Reserve a new uplink video burst, without subtracting downstream
     // video again or driving an old capacity estimate all the way to zero.
-    if (growth > 64000 && ceiling_ > 0) {
+    if (growth > 64000 && ceiling_ > 0 && (!lan_ || congested_intervals_)) {
       rate_ = (std::max)(rate_ * .80, (std::max)(kFloor, (std::min)(rate_, ceiling_ - video * 1.06)));
     }
   }
@@ -112,12 +116,16 @@ class FilePacer {
       last_delay_.reset();
       noise_ = 0;
       ceiling_ = 0;
+      congested_intervals_ = rising_ = 0;
       last_send_.reset();
     }
     const double rtt = base_ms_ < 10000 ? base_ms_ : (lan_ ? 2. : 50.);
     // Only shrink below the legacy 512 KiB ACK interval after this file
     // demonstrates early feedback. Always admit the crossing chunk.
-    const double batch = short_acks ? rate_ * .024 : 512 * 1024;
+    // The receiver sends a receipt at 512 KiB even before its 20 ms
+    // timer. At Gigabit rates, 24 ms of credit alone would queue 3 MB.
+    double batch = short_acks ? rate_ * .024 : 512 * 1024;
+    if (lan_) batch = (std::min)(batch, 512. * 1024);
     // Cap total data in flight across simultaneously active files as well
     // as their combined rate. An idle or paused worker cannot retain a share.
     double window = batch + rate_ * (rtt + BudgetMs()) / 1000.;
@@ -216,32 +224,60 @@ class FilePacer {
     }
     last_delay_ = delay;
     const bool fresh = !last_cut_ || sent > *last_cut_;
-    const bool confirmed = growing || network_queue_ > (std::max)(4 * target, 32.) ||
-                           bytes >= 512 * 1024;
-    // Allow another cut on stale feedback only if the backlog is still
-    // growing fast. Otherwise wait for a packet sent at the reduced rate.
-    if (confirmed && excess > (std::max)(5 * target, 32.) &&
-        delay >= previous_ms_ - target && (fresh || (growing && excess > 80.))) {
-      Reduce(now, .20, 0);
-    } else if (excess > 3 * target && fresh && seconds >= .025 &&
-               (growing || excess < 5 * target || network_queue_ > 2 * target) &&
-               delay > min_ms_ + target) {
-      Reduce(now, .65, 0);
-    }
-    if (seconds < (lan_ ? .09 : .12)) return;
-    const double goodput = delivered_ / seconds;
-    const double queue = min_ms_ - *ack_floor_;
-    if (queue > target) {
-      if (fresh && (delay >= previous_ms_ - target || queue > 3 * target))
-        Reduce(now, queue > 3 * target ? .67 : .90, goodput);
-    } else if ((!cooldown_ || now >= *cooldown_) && max_ms_ - *ack_floor_ < 2 * target &&
-               goodput >= rate_ * .66) {
-      // Fast startup and recovery, gentle probes near the last measured
-      // ceiling. Probe beyond that ceiling too, so capacity can recover.
-      const bool exploring = ceiling_ > 0 && rate_ > (ceiling_ - video_up_) * .85;
-      const double step = exploring ? .028 : (rate_ < StartRate() / 4 ? .32 : .16);
-      rate_ = (std::min)(kMax, rate_ + (std::max)(4096., rate_ * step));
-      if (ceiling_ && rate_ > (ceiling_ - video_up_) * 1.12) ceiling_ = 0;
+    if (lan_) {
+      // ACKs share a reliable return channel with application feedback.
+      // A burst can deliver many stale ACKs at once. React to a rising
+      // queue or a raised low water mark, never to the size of an ACK.
+      rising_ = growing && fresh ? (std::min)(rising_ + 1, 2) : 0;
+      if (rising_ >= 2 && excess > (std::max)(3. * target, 18.)) {
+        Reduce(now, excess > 50. ? .38 : .70, 0);
+        rising_ = 0;
+      }
+      if (seconds < (rate_ >= 32e6 ? .06 : .10)) return;
+      const double goodput = delivered_ / seconds;
+      const double queue = min_ms_ - *ack_floor_;
+      if (queue > target) {
+        congested_intervals_ = (std::min)(congested_intervals_ + 1, 2);
+        if (fresh && (congested_intervals_ >= 2 || (queue > 2 * target && growing))) {
+          Reduce(now, queue > 3 * target ? .63 : .91, goodput);
+        }
+      } else {
+        congested_intervals_ = 0;
+        if ((!cooldown_ || now >= *cooldown_) && goodput > rate_ * .48) {
+          const bool near_capacity = ceiling_ && rate_ > (ceiling_ - video_up_) * .87;
+          const double step = near_capacity ? .035 : (rate_ < StartRate() ? .33 : rate_ >= 40e6 ? .085 : .20);
+          rate_ = (std::min)(kMax, rate_ + (std::max)(8192., rate_ * step));
+          if (ceiling_ && rate_ > (ceiling_ - video_up_) * 1.12) ceiling_ = 0;
+        }
+      }
+    } else {
+      const bool confirmed = growing || network_queue_ > (std::max)(4 * target, 32.) ||
+                             bytes >= 512 * 1024;
+      // Allow another cut on stale feedback only if the backlog is still
+      // growing fast. Otherwise wait for a packet sent at the reduced rate.
+      if (confirmed && excess > (std::max)(5 * target, 32.) &&
+          delay >= previous_ms_ - target && (fresh || (growing && excess > 80.))) {
+        Reduce(now, .20, 0);
+      } else if (excess > 3 * target && fresh && seconds >= .025 &&
+                 (growing || excess < 5 * target || network_queue_ > 2 * target) &&
+                 delay > min_ms_ + target) {
+        Reduce(now, .65, 0);
+      }
+      if (seconds < .12) return;
+      const double goodput = delivered_ / seconds;
+      const double queue = min_ms_ - *ack_floor_;
+      if (queue > target) {
+        if (fresh && (delay >= previous_ms_ - target || queue > 3 * target))
+          Reduce(now, queue > 3 * target ? .67 : .90, goodput);
+      } else if ((!cooldown_ || now >= *cooldown_) && max_ms_ - *ack_floor_ < 2 * target &&
+                 goodput >= rate_ * .66) {
+        // Fast startup and recovery, gentle probes near the last measured
+        // ceiling. Probe beyond that ceiling too, so capacity can recover.
+        const bool exploring = ceiling_ > 0 && rate_ > (ceiling_ - video_up_) * .85;
+        const double step = exploring ? .028 : (rate_ < StartRate() / 4 ? .32 : .16);
+        rate_ = (std::min)(kMax, rate_ + (std::max)(4096., rate_ * step));
+        if (ceiling_ && rate_ > (ceiling_ - video_up_) * 1.12) ceiling_ = 0;
+      }
     }
     previous_ms_ = delay;
     *ack_floor_ += (std::min)(seconds, 1.) * (lan_ ? .2 : 1.);
@@ -318,6 +354,7 @@ class FilePacer {
     limited_ = false;
     base_ms_ = 1e9;
     previous_ms_ = network_queue_ = 0;
+    congested_intervals_ = rising_ = 0;
     video_up_ = ceiling_ = 0;
     playout_ms_ = -1;
     drops_ = 0;
@@ -331,6 +368,7 @@ class FilePacer {
   std::optional<double> ack_floor_;
   std::optional<double> last_delay_;
   double noise_ = 0;
+  int congested_intervals_ = 0, rising_ = 0;
   std::optional<Time> last_request_, last_cut_, last_probe_, floor_at_;
   double base_ms_ = 1e9, network_queue_ = 0, video_up_ = 0, ceiling_ = 0, tokens_ = 0, rate_ = 0;
   double min_ms_ = 0, max_ms_ = 0, previous_ms_ = 0;

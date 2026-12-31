@@ -446,7 +446,8 @@ bool ScreenCapturerWin::BindSessionVirtualDisplay(const std::string& display_dev
       }
     }
     if (target_slot < 0) return false;
-    session_virtual_displays_.push_back({target_slot, GetDisplayLabel(device), key});
+    session_virtual_displays_.push_back(
+        {target_slot, GetDisplayLabel(device), key, DisplayInfo::NewSessionBinding()});
     ++session_virtual_generation_;
   }
   auto prepared = PrepareAliasesLocked(current, true);
@@ -1273,8 +1274,10 @@ std::vector<DisplayInfo> ScreenCapturerWin::GetDisplayInfoList() {
   std::lock_guard<std::mutex> lock(alias_mutex_);
   auto displays = aliases_.canonical;
   for (const auto& output : session_virtual_displays_) {
-    if (output.slot >= 0 && static_cast<size_t>(output.slot) < displays.size() &&
-        !SessionOutputCurrentLocked(output.slot))
+    if (output.slot < 0 || static_cast<size_t>(output.slot) >= displays.size()) continue;
+    if (SessionOutputCurrentLocked(output.slot))
+      displays[output.slot].session_binding = output.binding;
+    else
       displays[output.slot] = DisplayInfo("", 0, 0, 0, 0);
   }
   return displays;

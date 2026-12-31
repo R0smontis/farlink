@@ -148,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           xmake f -y -p macosx -a arm64 -m release --target_minver=14.0 --USE_CUDA=n
-          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_view_only_gate_test clipboard_image_mac_test
+          xmake b -y -j 3 farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_dib_test super_screen_test cursor_position_test clipboard_view_only_gate_test clipboard_image_mac_test
           xmake b -y mac_virtual_display_policy_test display_sources_snapshot_test mac_virtual_display_smoke_test pixel_scroll_and_dispatcher_test stream_prefs_cursor_trackpad_test
           xmake b -y -j 3 audio_receive_e2e_test
           G_DEBUG=fatal-criticals xmake r audio_receive_e2e_test timers
@@ -183,6 +183,9 @@ jobs:
           xmake r remote_preview_test
           xmake r shell_drag_test
           xmake r clipboard_image_wire_test
+          xmake r clipboard_dib_test
+          xmake r super_screen_test
+          xmake r cursor_position_test
           xmake r clipboard_view_only_gate_test
           xmake r clipboard_image_mac_test
 
@@ -325,7 +328,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           xmake f -y -p windows -a x64 -m release --CROSSDESK_PORTABLE=y --USE_CUDA=n
-          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_view_only_gate_test windows_mouse_packet_test cursor_presentation_test
+          xmake b -y farlink_core farlink_service server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_dib_test super_screen_test cursor_position_test clipboard_view_only_gate_test windows_mouse_packet_test cursor_presentation_test
           xmake b -y farlink_update_check_test pixel_scroll_and_dispatcher_test input_wire_test keyboard_platform_support_test windows_keyboard_injection_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
@@ -359,6 +362,9 @@ jobs:
           xmake r remote_preview_test
           xmake r shell_drag_test
           xmake r clipboard_image_wire_test
+          xmake r clipboard_dib_test
+          xmake r super_screen_test
+          xmake r cursor_position_test
           xmake r clipboard_view_only_gate_test
 
       - name: Compile optional Windows 10 precision touchpad (no installation)
@@ -462,7 +468,7 @@ jobs:
         run: |
           set -euo pipefail
           xmake f -y -p linux -a x86_64 -m release --USE_CUDA=n --USE_WAYLAND=y
-          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_view_only_gate_test
+          xmake b -y farlink_core server_tls_trust_test settings_cache_transaction_test incoming_sessions_test signaling_binding_test config_portable_preferences_test account_trust_sync_test virtual_keyboard_keys_test precision_touchpad_test crossdesk_wire_test lan_file_stream_test file_transfer_buffer_test remote_preview_test shell_drag_test clipboard_image_wire_test clipboard_dib_test super_screen_test cursor_position_test clipboard_view_only_gate_test
           xmake b -y farlink_update_check_test input_wire_test keyboard_platform_support_test
           xmake r farlink_update_check_test
           xmake r input_wire_test
@@ -488,6 +494,9 @@ jobs:
           xmake r remote_preview_test
           xmake r shell_drag_test
           xmake r clipboard_image_wire_test
+          xmake r clipboard_dib_test
+          xmake r super_screen_test
+          xmake r cursor_position_test
           xmake r clipboard_view_only_gate_test
 
       - name: Build Flutter Linux

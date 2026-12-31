@@ -42,6 +42,7 @@
  * Exit 0 on success; non-zero on failure. Prints a step-by-step log.
  */
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
@@ -104,8 +105,8 @@ bool WaitFor(Probe ready) {
 policy::SessionMode ReadMode(uint32_t id) {
   auto mode = CGDisplayCopyDisplayMode(id);
   if (!mode) return {0, 0, 0};
-  policy::SessionMode result{uint32_t(CGDisplayModeGetWidth(mode)),
-                             uint32_t(CGDisplayModeGetHeight(mode)),
+  policy::SessionMode result{uint32_t(CGDisplayModeGetPixelWidth(mode)),
+                             uint32_t(CGDisplayModeGetPixelHeight(mode)),
                              std::round(CGDisplayModeGetRefreshRate(mode))};
   CGDisplayModeRelease(mode);
   return result;
@@ -190,6 +191,12 @@ int TestMultipleOutputs(bool park) {
 int main(int argc, char** argv) {
   @autoreleasepool {
     std::printf("=== mac_virtual_display smoke test ===\n");
+    // As in the Flutter host, initialize display-change notifications before
+    // querying modes. A command-line process can otherwise cache a nil mode
+    // for a just-attached display, even while the display is already active.
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    [NSApp finishLaunching];
 
     // ── 0. Runtime support gate ─────────────────────────────────────────
     if (!crossdesk::MacVirtualDisplay::IsRuntimeSupported()) {

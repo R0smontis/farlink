@@ -22,6 +22,22 @@ int main() {
   const std::vector<crossdesk::DisplayInfo> displays = {
       crossdesk::DisplayInfo("Test Display", 0, 0, 1920, 1080)};
   crossdesk::CursorState normalized_cursor{};
+  {
+    std::vector<crossdesk::DisplayInfo> layout{
+        {"Primary", 0, 0, 1440, 900}, {"Tablet", -1600, 0, 0, 1068}};
+    layout[1].session_binding = crossdesk::DisplayInfo::NewSessionBinding();
+    crossdesk::CursorState pointer{};
+    if (!Expect(crossdesk::NormalizeCursorPosition(-950, 320, layout, 0, &pointer), "session cursor visibility")) return 1;
+    if (!Expect(crossdesk::OnSessionDisplay(layout, pointer), "session cursor visibility")) return 1;
+    if (!Expect(crossdesk::MacSeparateCursorVisible(false, false, true, true), "session cursor visibility")) return 1;
+    if (!Expect(!crossdesk::MacSeparateCursorVisible(false, false, true, false), "session cursor visibility")) return 1;
+    if (!Expect(crossdesk::NormalizeCursorPosition(0, 1, layout, 1, &pointer), "session cursor visibility")) return 1;
+    if (!Expect(!crossdesk::OnSessionDisplay(layout, pointer), "session cursor visibility")) return 1;
+    if (!Expect(!crossdesk::MacSeparateCursorVisible(false, false, false, true), "session cursor visibility")) return 1;
+    if (!Expect(crossdesk::MacSeparateCursorVisible(false, true, false, false), "session cursor visibility")) return 1;
+    if (!Expect(!crossdesk::NormalizeCursorPosition(-9999, 9999, layout, -1, &pointer), "session cursor visibility")) return 1;
+    if (!Expect(!crossdesk::OnSessionDisplay(layout, pointer), "session cursor visibility")) return 1;
+  }
   int absolute_x = 0;
   int absolute_y = 0;
   const std::vector<crossdesk::DisplayInfo> edge_displays = {

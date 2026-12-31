@@ -1186,6 +1186,19 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         String loggedPhase;
         boolean relayConnecting;
         final DisplaySlots displays = new DisplaySlots();
+        // Preserve the original key across empty host-info snapshots. A
+        // second missing snapshot must not replace the pin with an empty key.
+        String missingDisplayKey = "";
+        final Runnable displayRecoveryTimeout = () -> {
+            if (current() && !missingDisplayKey.isEmpty())
+                finish("closed", "display_removed", false);
+        };
+
+        void clearDisplayRecovery() {
+            missingDisplayKey = "";
+            main.removeCallbacks(displayRecoveryTimeout);
+        }
+
         boolean supportsSuperScreen, supportsSessionVirtualDisplay, supportsPowerActions;
         boolean supportsNativeVirtualMode;
         boolean superScreenEnabled, superScreenActive, superScreenPending;
@@ -1202,6 +1215,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         };
         long nextControlRequestId = 1;
         int selectedDisplay;
+        boolean awaitingDisplay;
         final Set<Integer> heldMouseButtons = new HashSet<>();
         float pointerX = .5f, pointerY = .5f;
         double wheelRemainderX, wheelRemainderY;
@@ -1210,7 +1224,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         final PhysicalGamepads pads = new PhysicalGamepads(main);
         long gamepadTicket;
         void syncGamepads() {
-            boolean allow = current() && ready && foreground && focused && !watchOnly && !viewOnlyLocked && !accountTrustOnly && !finishing;
+            boolean allow = current() && ready && foreground && focused && !watchOnly && !viewOnlyLocked && !accountTrustOnly && !finishing && missingDisplayKey.isEmpty();
             pads.bind(allow ? session : null, allow ? gamepadTicket : 0);
         }
         boolean audioEnabled = true;
@@ -1232,6 +1246,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
         Viewer(long attempt, boolean direct, String remote, String savedDeviceId, ViewerAccess access,
                boolean viewOnly, MethodChannel.Result result) {
             accountTrustOnly = access.accountTrustOnly;
+            awaitingDisplay = accountTrustOnly;
             connectionMode = access.mode;
             password = access.password;
             remember = access.remember;
@@ -1685,6 +1700,24 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             });
         }
 
+        // An adaptive panel can report 30 Hz while the invitation is idle.
+        // Use its modes at this pixel size, never an unrelated display or
+        // a higher refresh mode available only after downscaling.
+        private int panelRefreshHz() {
+            if (activity == null) return 0;
+            android.view.Display panel = activity.getWindow().getDecorView().getDisplay();
+            if (panel == null || !panel.isValid()) return 0;
+            android.view.Display.Mode current = panel.getMode();
+            int highest = Math.round(current.getRefreshRate());
+            for (android.view.Display.Mode mode : panel.getSupportedModes()) {
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth() &&
+                        mode.getPhysicalHeight() == current.getPhysicalHeight()) {
+                    highest = Math.max(highest, Math.round(mode.getRefreshRate()));
+                }
+            }
+            return highest;
+        }
+
         private void publishConnected() {
             if (!current()) return;
             ready = true;
@@ -1692,6 +1725,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             updateClipboardMonitor();
             if (!accountTrustOnly) rememberDevice();
             Map<String, Object> connectedEvent = mapOf("status", "connected");
+            if (accountTrustOnly) connectedEvent.put("panel_refresh_hz", panelRefreshHz());
             connectedEvent.putAll(videoSettingsState());
             event(connectedEvent);
             reconcileInitialVideoSettings();
@@ -1716,7 +1750,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             finish("failed", "credential_rejected", true, reason);
         }
         @Override public void cursor(byte[] packet) {
-            if (!current() || !ready || !foreground || !displays.has(selectedDisplay)) return;
+            if (!current() || !ready || !foreground || awaitingDisplay || !missingDisplayKey.isEmpty() || !displays.has(selectedDisplay)) return;
             JSONObject source = displays.resolutions[selectedDisplay];
             if (source == null || (!source.optBoolean("is_virtual", false) &&
                     !virtual.owned.contains(source.optString("display_key", "")))) return;
@@ -1726,7 +1760,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             // A JNI event already queued on the UI thread may be from the
             // physical monitor we just replaced. Never acknowledge it as the
             // first picture of an invited wireless display.
-            if (display == selectedDisplay || (display < 0 && !accountTrustOnly))
+            if (!awaitingDisplay && missingDisplayKey.isEmpty() && (display == selectedDisplay || (display < 0 && !accountTrustOnly)))
                 videoSize(width, height, pq);
         }
         @Override public void videoSize(int width, int height, boolean pq) {
@@ -1827,17 +1861,34 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 // Slot zero is the initial placeholder until the invited viewer
                 // selects its owned output. Bounds alone can outlive a hotplug.
                 JSONObject previous = displays.has(selectedDisplay) ? displays.resolutions[selectedDisplay] : null;
-                String key = previous == null ? "" : previous.optString("display_key", "");
+                String key = missingDisplayKey.isEmpty()
+                        ? previous == null ? "" : previous.optString("display_key", "")
+                        : missingDisplayKey;
                 boolean owned = !key.isEmpty() && virtual.owned.contains(key);
+                boolean releasing = owned && virtual.pending != 0 && virtual.release.equals(key);
                 displays.update(info != null ? info : message);
-                if (accountTrustOnly && (selectedDisplay != 0 || owned)) {
-                    if (!owned || !displays.matches(selectedDisplay, key) ||
-                            Boolean.FALSE.equals(displays.resolutions[selectedDisplay].opt("is_virtual"))) {
+                if ((accountTrustOnly && !awaitingDisplay) || (owned && !releasing)) {
+                    DisplaySlots.Pin status = displays.checkPin(selectedDisplay, key, owned);
+                    if (status == DisplaySlots.Pin.REPLACED) {
                         finish("closed", "display_removed", false);
                         return;
                     }
+                    if (status == DisplaySlots.Pin.MISSING) {
+                        if (missingDisplayKey.isEmpty()) {
+                            releaseInput();
+                            missingDisplayKey = key;
+                            main.postDelayed(displayRecoveryTimeout, 10000);
+                        }
+                        return;
+                    }
+                    if (!missingDisplayKey.isEmpty()) {
+                        clearDisplayRecovery();
+                        session.control(4, selectedDisplay);
+                        syncGamepads();
+                    }
                 } else if (!accountTrustOnly && info != null && !displays.has(selectedDisplay)) {
                     selectedDisplay = 0;
+                    session.control(4, 0);
                 }
             }
             if (info != null) {
@@ -2117,7 +2168,8 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 }
                 return;
             }
-            boolean canInput = !watchOnly && !viewOnlyLocked && foreground;
+            boolean canManageDisplay = !watchOnly && !viewOnlyLocked && foreground && missingDisplayKey.isEmpty();
+            boolean canInput = canManageDisplay && !awaitingDisplay;
             if (accountTrustOnly && (action.equals("display") || action.equals("virtualDisplay")) && !interactive()) {
                 result.success(false); return;
             }
@@ -2182,12 +2234,12 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                 case "display": {
                     int index = integer(args, "index", 0, 7);
                     String requestedKey = optionalString(args, "display_key");
-                    if (!canInput || !displays.has(index) || (!requestedKey.isEmpty() &&
-                            (!virtual.owned.contains(requestedKey) || !displays.matches(index, requestedKey)))) {
+                    if (!canManageDisplay || !displays.canSelect(index, requestedKey, accountTrustOnly, virtual.owned)) {
                         result.success(false); return;
                     }
                     releaseInput();
                     selectedDisplay = index;
+                    awaitingDisplay = false;
                     session.control(4, index);
                     syncGamepads();
                     if (supportsSubscription && !videoSettings.pending) {
@@ -2351,7 +2403,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
                     return;
                 }
                 case "virtualDisplay": {
-                    if (!canInput || !supportsSessionVirtualDisplay || virtual.pending != 0) {
+                    if (!canManageDisplay || !supportsSessionVirtualDisplay || virtual.pending != 0) {
                         result.success(false); return;
                     }
                     boolean create = bool(args, "create");
@@ -2463,6 +2515,7 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!current()) return;
             main.removeCallbacks(previewTick);
             main.removeCallbacks(virtualDisplayTimeout);
+            clearDisplayRecovery();
             cancelInitialSettingsTimeout();
             finishing = true;
             main.removeCallbacks(hdrTimeout);
@@ -2536,6 +2589,22 @@ public final class FarlinkMobilePlugin implements FlutterPlugin, ActivityAware, 
             if (!d.has("right")) return !d.optString("name").isEmpty();
             return d.optInt("right") > d.optInt("left") &&
                     (!d.has("bottom") || d.optInt("bottom") > d.optInt("top"));
+        }
+
+        enum Pin { PRESENT, MISSING, REPLACED }
+
+        Pin checkPin(int slot, String key, boolean owned) {
+            if (!owned || key.isEmpty()) return Pin.REPLACED;
+            JSONObject current = has(slot) ? resolutions[slot] : null;
+            if (current == null) return Pin.MISSING;
+            if (Boolean.FALSE.equals(current.opt("is_virtual"))) return Pin.REPLACED;
+            if (current.optString("display_key", "").isEmpty()) return Pin.MISSING;
+            return matches(slot, key) ? Pin.PRESENT : Pin.REPLACED;
+        }
+
+        boolean canSelect(int slot, String key, boolean invited, List<String> owned) {
+            if (key.isEmpty()) return !invited && has(slot);
+            return checkPin(slot, key, owned.contains(key)) == Pin.PRESENT;
         }
 
         boolean matches(int slot, String key) {

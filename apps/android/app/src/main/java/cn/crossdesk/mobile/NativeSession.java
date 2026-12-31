@@ -504,11 +504,19 @@ final class NativeSession implements AutoCloseable {
                     }
                     if (status == 6) fail(L10n.tr("服务器 TLS 证书校验失败"));
                     else if (status == 2) fail(L10n.tr("服务器登录失败，请检查服务器地址和网络"));
-                    else if (status == 5 || (status >= 3 && connected)) fail(L10n.tr("信令连接中断，请重新连接"));
+                    // A signaling retry is not a media disconnect. MiniRTC
+                    // retains an established ICE session during this backoff
+                    // and reports terminal peer/transport loss separately.
+                    else if (status == 4 && connected) {
+                        android.util.Log.i("FarlinkSignal", "signaling retry, keeping live media");
+                    } else if (status == 5 || (status == 3 && connected))
+                        fail(L10n.tr("信令连接中断，请重新连接"));
                     else if (!remote.isEmpty() && (status == 0 || status == 4)) ui(() -> listener.status(L10n.tr("正在连接信令服务器…")));
                 } else if (type == 2) {
                     int status = event.getInt("status");
                     String reason = event.optString("reason", "");
+                    if (connected && status >= 3)
+                        android.util.Log.i("FarlinkSignal", "media status=" + status);
                     if (event.has("trust_reason")) {
                         String trustReason = event.optString("trust_reason", "rejected");
                         if (trustReason.equals("remote_assistance_disabled"))

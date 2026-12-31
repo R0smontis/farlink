@@ -195,6 +195,70 @@ bool VariableCapacity(unsigned count, bool tls, bool adaptive = false, bool weak
   return low > 1.2 && low < 2.2 && high > 16 && high < 22 && max_delay < (adaptive ? 130 : 190);
 }
 
+// TLS payload and RTC receipts take different paths through the OS. Bursty
+// receipt delivery is common even when a wired LAN has ample capacity.
+// A delayed batch must not set off a cascade of exponential rate cuts.
+bool GigabitWithBatchedFeedback(bool random_stalls) {
+  struct Receipt { int due, stamp; uint32_t bytes; };
+  std::deque<Receipt> receipts;
+  Pacer p;
+  constexpr int capacity = 1000, video = 18;
+  constexpr std::array<int, 9> samples{4, 10, 51, 93, 4, 3, 3, 4, 5};
+  double backlog = 0, peak_ms = 0;
+  std::optional<Pacer::Time> last;
+  uint64_t received = 0, flight = 0, steady = 0, in_second = 0, slowest = UINT64_MAX;
+  uint32_t pending = 0, seed = 1773;
+  int last_ack = -100, last_due = 0;
+  bool responsive = false;
+  for (int ms = 0; ms < 20000; ++ms) {
+    const auto now = Pacer::Time{} + ms * 1ms;
+    backlog = (std::max)(0., backlog - (capacity - video) * 125.);
+    const double queued_ms = backlog / (capacity * 125.);
+    peak_ms = (std::max)(peak_ms, queued_ms);
+    if (ms % 1000 == 0)
+      p.Observe({1, true, samples[(ms / 1000) % samples.size()] + queued_ms,
+                 video * 1000000, 0, 0, 0, 0}, now);
+    while (!receipts.empty() && receipts.front().due <= ms) {
+      const auto ack = receipts.front();
+      receipts.pop_front();
+      if (received && ack.bytes < 512 * 1024) responsive = true;
+      received += ack.bytes;
+      flight -= ack.bytes;
+      if (ms >= 4000) {
+        steady += ack.bytes;
+        in_second += ack.bytes;
+      }
+      p.Delivered(ack.bytes, Pacer::Time{} + ack.stamp * 1ms, now);
+    }
+    if (ms > 4000 && ms % 1000 == 999) {
+      slowest = (std::min)(slowest, in_second);
+      in_second = 0;
+    }
+    for (int i = 0; i < 32; ++i) {
+      const uint32_t bytes = p.Acquire(1, kFileChunkSize, flight, false, now, responsive, last);
+      if (!bytes) break;
+      last = now;
+      flight += bytes;
+      pending += bytes;
+      backlog += bytes;
+      if (pending < 512 * 1024 && ms - last_ack < 20) continue;
+      seed = seed * 1664525u + 1013904223u;
+      const int jitter = int((seed >> 8) % 8);
+      const int stall = random_stalls ? ((seed >> 16) % 8 ? 0 : int(seed % 95)) :
+                                       (ms % 1100 < 100 ? 55 : 0);
+      const int due = ms + 3 + jitter + stall + int(std::ceil(backlog / (capacity * 125.)));
+      last_due = (std::max)(last_due, due);
+      receipts.push_back({last_due, ms, pending});
+      last_ack = ms;
+      pending = 0;
+    }
+  }
+  const double speed = steady / 16e6;
+  std::cout << "Gigabit delayed receipts random=" << random_stalls << " MB/s=" << speed
+            << " slowest=" << slowest / 1e6 << " peak_queue_ms=" << peak_ms << '\n';
+  return speed > 35 && slowest > 8 * 1000000 && peak_ms < 50;
+}
+
 // Share an actual FIFO between 125 Hz video bursts and three file producers.
 // A frame keeps its enqueue time even across a link-rate change. Timestamp
 // feedback when the last byte leaves the FIFO, not when a chunk is enqueued.
@@ -324,7 +388,8 @@ bool BatchedReceiver(const std::filesystem::path& root, bool legacy) {
 }  // namespace
 
 bool TestFileTransferPacing(const std::filesystem::path& dir) {
-  return Controls() && BitmapRecovery() && TightLink(false, 0, 24, .25) &&
+  return Controls() && BitmapRecovery() && GigabitWithBatchedFeedback(false) &&
+         GigabitWithBatchedFeedback(true) && TightLink(false, 0, 24, .25) &&
          TightLink(false, 0, 70, .25) && TightLink(true, 14, 2, 2) &&
          TightLink(false, 25, 24, 2) && VariableCapacity(1, false) && VariableCapacity(3, false) &&
          VariableCapacity(1, true) && VariableCapacity(1, true, true) &&

@@ -79,8 +79,8 @@ struct MacVirtualDisplaySpec {
   bool hi_dpi = false;
   // Display name shown in System Settings > Displays. Keep short.
   std::string name = "Farlink Virtual Display";
-  // Session outputs advertise the full preset list. Local headless and
-  // HiDPI requests retain their original mode list.
+  // Session outputs advertise all refresh rates on the panel's raster.
+  // Headless displays use their original mode list independently.
   bool session_modes = false;
 };
 

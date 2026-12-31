@@ -348,7 +348,15 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
 
   std::vector<DisplayInfo> GetDisplayInfoList() override {
     std::lock_guard<std::mutex> lock(lock_);
-    return display_info_list_;
+    auto displays = display_info_list_;
+    for (auto& display : displays) {
+      if (!display.session_binding) continue;
+      const auto id = static_cast<CGDirectDisplayID>(reinterpret_cast<uintptr_t>(display.handle));
+      if (!id || !CGDisplayIsActive(id) || !CGDisplayIsOnline(id) ||
+          CGDisplayIsMain(id) || CGDisplayIsInMirrorSet(id) || CGRectIsEmpty(CGDisplayBounds(id)))
+        display = DisplayInfo("", 0, 0, 0, 0);
+    }
+    return displays;
   }
   int ResetToInitialMonitor() override;
 
@@ -429,9 +437,11 @@ class API_AVAILABLE(macos(14.0)) ScreenCapturerSckImpl : public MacSessionCaptur
         auto& info = display_info_list_[slot];
         const auto bounds = CGDisplayBounds(id);
         if (CGRectIsEmpty(bounds)) continue;
+        const auto binding = info.session_binding;
         info = DisplayInfo(info.handle, info.name, CGDisplayIsMain(id),
                            int(CGRectGetMinX(bounds)), int(CGRectGetMinY(bounds)),
                            int(CGRectGetMaxX(bounds)), int(CGRectGetMaxY(bounds)));
+        info.session_binding = binding;
       }
     }
     StartOrReconfigureCapturer();
@@ -746,6 +756,10 @@ bool ScreenCapturerSckImpl::BindSessionDisplay(uint32_t id, std::string& key) {
   const auto size = MacDisplayResolution(mode);
   if (mode) CGDisplayModeRelease(mode);
   if (!ValidDisplayResolution(size)) return false;
+  if (slot < static_cast<int>(display_info_list_.size()) &&
+      display_info_list_[slot].handle == info.handle)
+    info.session_binding = display_info_list_[slot].session_binding;
+  if (!info.session_binding) info.session_binding = DisplayInfo::NewSessionBinding();
   display_id_map_[slot] = id;
   if (slot == static_cast<int>(display_info_list_.size()))
     display_info_list_.push_back(std::move(info));

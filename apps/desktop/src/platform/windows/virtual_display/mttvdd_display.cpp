@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "../screen_capturer/display_refresh.h"
 #include "../screen_capturer/windows_display_key.h"
 #include "../service/named_pipe_deadline.h"
 #include "../service/service_host.h"
@@ -202,6 +203,7 @@ struct DeviceSlots {
   std::filesystem::path directory;
   std::string settings;
   HSWDEVICE devices[std::size(kInstanceIds)]{};
+  Mode modes[std::size(kInstanceIds)]{};
 
   ~DeviceSlots() {
     for (auto device : devices) if (device) SwDeviceClose(device);
@@ -234,11 +236,16 @@ struct DeviceSlots {
     if (command.mode == Mode{}) {
       if (device) SwDeviceClose(device);
       device = nullptr;
+      modes[command.slot] = {};
       return ERROR_SUCCESS;
     }
     if (device) return ERROR_BUSY;
     std::string xml = settings;
-    if (!super_screen_policy::RegisterMttVddMode(command.mode, &xml)) return ERROR_INVALID_PARAMETER;
+    std::vector<Mode> siblings;
+    for (size_t i = kFirstSessionSlot; i < std::size(devices); ++i)
+      if (devices[i]) siblings.push_back(modes[i]);
+    if (!super_screen_policy::RegisterMttVddMode(command.mode, &xml, siblings))
+      return ERROR_INVALID_PARAMETER;
     std::ofstream output(directory / kXml, std::ios::binary | std::ios::trunc);
     output.write(xml.data(), static_cast<std::streamsize>(xml.size()));
     output.close();
@@ -272,6 +279,7 @@ struct DeviceSlots {
       device = nullptr;
       return ERROR_NOT_READY;
     }
+    modes[command.slot] = command.mode;
     return ERROR_SUCCESS;
   }
 };
@@ -282,6 +290,9 @@ struct DesktopSource {
   DWORD width;
   DWORD height;
   bool primary;
+  DWORD refresh = 0;
+  DWORD orientation = DMDO_DEFAULT;
+  std::string key{};
 };
 
 // Capture the pre-plug layout in physical pixels. Align with the top of the
@@ -302,7 +313,7 @@ bool ReadDesktopLayout(std::vector<DesktopSource>* sources, POINTL* origin) {
     const bool primary = (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
     have_primary = have_primary || primary;
     sources->push_back({adapter.DeviceName, mode.dmPosition, mode.dmPelsWidth,
-                        mode.dmPelsHeight, primary});
+                        mode.dmPelsHeight, primary, mode.dmDisplayFrequency, mode.dmDisplayOrientation});
     const int64_t edge = static_cast<int64_t>(mode.dmPosition.x) + mode.dmPelsWidth;
     if (edge > right) {
       right = edge;
@@ -315,14 +326,74 @@ bool ReadDesktopLayout(std::vector<DesktopSource>* sources, POINTL* origin) {
   return true;
 }
 
-bool MatchesDesktopSource(const DesktopSource& source, DWORD refresh = 0) {
-  DEVMODEW current{};
-  current.dmSize = sizeof(current);
-  if (!EnumDisplaySettingsExW(source.name.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) ||
-      current.dmPosition.x != source.position.x || current.dmPosition.y != source.position.y ||
-      current.dmPelsWidth != source.width || current.dmPelsHeight != source.height ||
-      (refresh && current.dmDisplayFrequency != refresh)) return false;
-  return true;
+// Only retain modes for virtual targets still leased to this process.
+// Save what the user actually set, not the rate originally requested.
+template <typename Entries>
+std::vector<DesktopSource> SnapshotSiblings(const std::vector<DesktopSource>& desktop,
+                                             const Entries& entries, int skip = -1) {
+  std::vector<DesktopSource> result;
+  for (const auto& entry : entries) {
+    if (entry.slot == skip) continue;
+    for (const auto& source : desktop) {
+      if (source.primary || _wcsicmp(entry.device.c_str(), source.name.c_str())) continue;
+      std::string key;
+      if (!WindowsResolutionDeviceKey(source.name, key) || key != entry.key) continue;
+      result.push_back(source);
+      result.back().key = std::move(key);
+    }
+  }
+  return result;
+}
+
+// A new indirect monitor may cause CCD to choose fresh timings for *every*
+// path. Correct only the affected target after its binding stabilizes. Never
+// commit a global registry change or continuously override manual changes.
+bool ReconcileSessionModes(const std::vector<DesktopSource>& saved) {
+  if (saved.empty()) return true;
+  // The first CCD snapshot after unplug often predates the last modeset.
+  ULONGLONG stable_since = 0;
+  std::vector<ULONGLONG> retry_at(saved.size());
+  const auto check = [&] {
+    bool matched = true;
+    for (size_t i = 0; i < saved.size(); ++i) {
+      const auto& source = saved[i];
+      std::string key;
+      DEVMODEW mode{};
+      mode.dmSize = sizeof(mode);
+      if (!WindowsResolutionDeviceKey(source.name, key) || key != source.key ||
+          !IsAnyVirtualDisplayDevice(source.name) ||
+          !EnumDisplaySettingsExW(source.name.c_str(), ENUM_CURRENT_SETTINGS, &mode, 0) ||
+          (mode.dmPosition.x == 0 && mode.dmPosition.y == 0)) {
+        matched = false;
+        continue;
+      }
+      if (mode.dmPelsWidth == source.width && mode.dmPelsHeight == source.height &&
+          mode.dmDisplayOrientation == source.orientation &&
+          MatchesSessionRate(mode.dmDisplayFrequency, source.refresh)) continue;
+      matched = false;
+      if (GetTickCount64() < retry_at[i]) continue;
+      // Use the current origin. Windows may have closed a gap on unplug or
+      // the user may have repositioned the panel during the transaction.
+      mode.dmPelsWidth = source.width;
+      mode.dmPelsHeight = source.height;
+      mode.dmDisplayOrientation = source.orientation;
+      mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION | DM_DISPLAYORIENTATION;
+      if (source.refresh > 1) {
+        mode.dmDisplayFrequency = source.refresh;
+        mode.dmFields |= DM_DISPLAYFREQUENCY;
+      }
+      if (ChangeDisplaySettingsExW(source.name.c_str(), &mode, nullptr, CDS_TEST, nullptr) ==
+              DISP_CHANGE_SUCCESSFUL &&
+          WindowsResolutionDeviceKey(source.name, key) && key == source.key)
+        ChangeDisplaySettingsExW(source.name.c_str(), &mode, nullptr, 0, nullptr);
+      retry_at[i] = GetTickCount64() + 200;
+    }
+    if (!matched) stable_since = 0;
+    else if (!stable_since) stable_since = GetTickCount64();
+    return matched && GetTickCount64() - stable_since >= 500;
+  };
+  return WaitForDisplayReadiness(2500, check, [] { return false; },
+      [] { return GetTickCount64(); }, [](DWORD ms) { Sleep(ms); });
 }
 
 bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
@@ -346,7 +417,7 @@ bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
           cur.dmPelsWidth == 0 || cur.dmPelsHeight == 0 ||
           (require_size && (cur.dmPelsWidth != session.width ||
                             cur.dmPelsHeight != session.height)) ||
-          (refresh && cur.dmDisplayFrequency != refresh)) {
+          !MatchesSessionRate(cur.dmDisplayFrequency, refresh)) {
         return false;
       }
       extended = true;
@@ -363,7 +434,7 @@ bool SessionLayoutReady(const std::vector<DesktopSource>& desktop,
 }
 
 bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
-                          const DesktopSource& session, DWORD refresh,
+                          DesktopSource& session, DWORD refresh,
                           std::string* key, std::string* error) {
   // An occupied source may be driving an existing monitor in clone mode.
   // Only the new software device may be the subject of a mode change.
@@ -500,9 +571,25 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
     mode.dmDisplayFrequency = refresh;
     LONG result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
     if (result != DISP_CHANGE_SUCCESSFUL) {
-      // Preserve the panel's pixels if the driver only offers a nearby Hz.
-      mode.dmFields &= ~DM_DISPLAYFREQUENCY;
-      result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
+      std::vector<int> rates;
+      for (DWORD index = 0;; ++index) {
+        DEVMODEW available{};
+        available.dmSize = sizeof(available);
+        if (!EnumDisplaySettingsExW(session.name.c_str(), index, &available, 0)) break;
+        if (available.dmPelsWidth == session.width && available.dmPelsHeight == session.height &&
+            available.dmBitsPerPel == 32 && !(available.dmDisplayFlags & DM_INTERLACED))
+          rates.push_back(static_cast<int>(available.dmDisplayFrequency));
+      }
+      RankSessionRates(rates, static_cast<int>(refresh));
+      for (int hz : rates) {
+        mode.dmDisplayFrequency = static_cast<DWORD>(hz);
+        result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, CDS_TEST, nullptr);
+        if (result == DISP_CHANGE_SUCCESSFUL) {
+          refresh = mode.dmDisplayFrequency;
+          break;
+        }
+      }
+      mode.dmDisplayFrequency = refresh;
     }
     if (result == DISP_CHANGE_SUCCESSFUL) {
       result = ChangeDisplaySettingsExW(session.name.c_str(), &mode, nullptr, 0, nullptr);
@@ -516,14 +603,18 @@ bool ExtendSessionDisplay(const std::vector<DesktopSource>& desktop,
         result = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
       }
     }
-    if (result != DISP_CHANGE_SUCCESSFUL && !SessionLayoutReady(desktop, session, true)) {
+    if (result != DISP_CHANGE_SUCCESSFUL && !SessionLayoutReady(desktop, session, true, refresh)) {
       if (error) *error = "session_virtual_extend_failed:" + std::to_string(result);
       return false;
     }
   }
 
+  session.refresh = refresh;
   const auto ready = [&] {
-    return SessionLayoutReady(desktop, session, true) &&
+    // Obtain the identity as soon as the output is attached. Windows can
+    // acknowledge the exact test but silently apply another mode. The
+    // identity-checked reconciliation below retries the actual modeset.
+    return SessionLayoutReady(desktop, session, false) &&
            WindowsResolutionDeviceKey(session.name, *key);
   };
   if (WaitForDisplayReadiness(5000, ready, [] { return false; },
@@ -733,15 +824,32 @@ bool SessionVirtualDisplayWin::Create(std::string* out_display_device,
   }
   DesktopSource session{{}, origin, static_cast<DWORD>(mode.width),
                         static_cast<DWORD>(mode.height), false};
-  if (!display_.AddSlot(chosen_slot, mode, &session.name, out_error)) return false;
+  auto siblings = SnapshotSiblings(desktop, entries_);
+  if (siblings.size() != entries_.size()) {
+    if (out_error) *out_error = "session_virtual_topology_changing";
+    return false;
+  }
+  if (!display_.AddSlot(chosen_slot, mode, &session.name, out_error)) {
+    ReconcileSessionModes(siblings);
+    return false;
+  }
   std::string new_key;
-  if (!ExtendSessionDisplay(desktop, session, static_cast<DWORD>(mode.refresh_hz),
-                            &new_key, out_error)) {
+  bool attached = ExtendSessionDisplay(desktop, session, static_cast<DWORD>(mode.refresh_hz),
+                                       &new_key, out_error);
+  if (attached) {
+    session.key = new_key;
+    siblings.push_back(session);
+    attached = ReconcileSessionModes(siblings);
+    siblings.pop_back();
+    if (!attached && out_error) *out_error = "session_virtual_timing_unstable";
+  }
+  if (!attached) {
     std::string ignore_err;
     if (entries_.empty()) {
       display_.Close();
     } else {
       display_.Command(chosen_slot, Mode{}, nullptr, &ignore_err);
+      ReconcileSessionModes(siblings);
     }
     return false;
   }
@@ -759,6 +867,10 @@ bool SessionVirtualDisplayWin::ReleaseKey(const std::string& display_key,
                          [&](const Entry& e) { return e.key == display_key; });
   if (it == entries_.end()) return true;
   const Entry target = *it;
+  std::vector<DesktopSource> desktop;
+  POINTL origin{};
+  if (entries_.size() > 1) ReadDesktopLayout(&desktop, &origin);
+  const auto siblings = SnapshotSiblings(desktop, entries_, target.slot);
   if (entries_.size() == 1) {
     display_.Close();
   } else {
@@ -779,6 +891,9 @@ bool SessionVirtualDisplayWin::ReleaseKey(const std::string& display_key,
     return false;
   }
   entries_.erase(it);
+  // The removed lease is gone even if a sibling was unplugged concurrently.
+  if ((!ReconcileSessionModes(siblings) || siblings.size() != entries_.size()) && out_error)
+    *out_error = "session_virtual_sibling_timing_unstable";
   return true;
 }
 

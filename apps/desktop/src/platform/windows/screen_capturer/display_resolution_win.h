@@ -22,6 +22,7 @@
 
 
 #include "display_info.h"
+#include "display_refresh.h"
 #include "windows_display_key.h"
 #include "display_label.h"
 #include "../virtual_display/usbmmidd_virtual_display.h"
@@ -35,15 +36,6 @@ struct WindowsResolutionApi {
   decltype(&EnumDisplaySettingsW) enumerate = &EnumDisplaySettingsW;
   decltype(&ChangeDisplaySettingsExW) change = &ChangeDisplaySettingsExW;
 };
-
-inline int NormalizeNominalRefreshHz(int raw_hz) {
-  if (raw_hz <= 1) return 0;
-  // Windows reports 59 for 59.94Hz, 119 for 119.88Hz, 143 for 143.85Hz, 159 for 159.84Hz.
-  for (int nominal : {60, 75, 100, 120, 144, 160, 165, 180, 240, 360}) {
-    if (raw_hz == nominal - 1) return nominal;
-  }
-  return raw_hz;
-}
 
 inline std::vector<DEVMODEW>
 WindowsResolutionModes(const wchar_t *device, const DEVMODEW &current,

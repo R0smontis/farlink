@@ -77,6 +77,16 @@ struct SessionDeviceManager::AdditionalDisplay {
   }
 };
 
+#ifdef __APPLE__
+bool SessionDeviceManager::CaptureCursorEmbeddedOn(int slot) {
+  std::lock_guard selection(display_selection_mutex_);
+  if (slot < 0 || slot == owner_.selected_display_.load()) return CaptureCursorEmbedded();
+  const auto it = additional_displays_.find(slot);
+  return it != additional_displays_.end() && it->second->source &&
+         it->second->source->CaptureCursorEmbedded();
+}
+#endif
+
 int SessionDeviceManager::SwitchDisplay(const std::string& controller,
                                         int slot, const std::string* expected) {
   std::lock_guard selection(display_selection_mutex_);
@@ -117,8 +127,16 @@ int SessionDeviceManager::SwitchDisplay(const std::string& controller,
   }
   {
     std::unique_lock lock(owner_.connection_status_mutex_);
+    const auto current = display_info_list();
+    if (static_cast<size_t>(slot) >= current.size() ||
+        current[slot].session_binding != displays[slot].session_binding ||
+        (!current[slot].session_binding && current[slot].handle != displays[slot].handle) ||
+        !current[slot].handle || current[slot].width <= 0 || current[slot].height <= 0)
+      return -1;
+    // SwitchToKeyed may itself rebuild the native monitor handle. A matching
+    // nonzero binding belongs to the same verified lease, never a replacement.
     if (!owner_.incoming_sessions_.SelectDisplay(
-            controller, ticket, slot, displays[slot].handle)) return -1;
+            controller, ticket, slot, current[slot].handle, current[slot].session_binding)) return -1;
   }
   display_routes_dirty_.store(true);
   capture_chroma_dirty_.store(true);
@@ -183,6 +201,7 @@ void SessionDeviceManager::UpdateAdditionalDisplays(
   std::erase_if(additional_displays_, [&](const auto& entry) {
     const auto& [slot, output] = entry;
     if (!wanted.contains(slot) || static_cast<size_t>(slot) >= displays.size() ||
+        output->display.session_binding != displays[slot].session_binding ||
         !output->gate->live.load() || !SameOutput(output->display, displays[slot]))
       return true;
     std::string key;

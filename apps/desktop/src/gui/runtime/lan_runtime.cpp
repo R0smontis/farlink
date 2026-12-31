@@ -363,7 +363,10 @@ std::vector<std::string> GuiRuntime::ConnectedControllers(Demand demand, int dis
     ids.reserve(connection_status_.size());
     for (const auto& [id, status] : connection_status_) {
       if (status != MiniRtcConnectionStatus::MiniRtcConnectionConnected) continue;
-      if (demand == Demand::video && !incoming_sessions_.AcceptsDisplay(id, display)) continue;
+      // Keep the backend alive while a session display is being re-enumerated.
+      if (demand == Demand::video &&
+          !(display < 0 ? incoming_sessions_.WantsVideo(id)
+                        : incoming_sessions_.AcceptsDisplay(id, display))) continue;
       if (demand == Demand::audio && !incoming_sessions_.WantsAudio(id)) continue;
       ids.push_back(id);
     }

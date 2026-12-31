@@ -18,6 +18,7 @@ class MacSessionDisplays {
  public:
   struct Output {
     Display display;
+    mac_virtual_display_policy::SessionMode registered{};
     mac_virtual_display_policy::SessionMode requested{};
     bool parked = false;
     bool awaiting_offline = false;
@@ -54,22 +55,37 @@ class MacSessionDisplays {
     size_t live = 0;
     Output* reusable = nullptr;
     Output* empty = nullptr;
+    int best = 0;
+    const auto same_size = [mode](mac_virtual_display_policy::SessionMode preset) {
+      return preset.width == mode.width && preset.height == mode.height;
+    };
     for (auto& out : outputs_) {
       if (!out.display.active()) {
         if (!empty) empty = &out;
       } else if (!out.parked) {
         ++live;
-      } else if (!out.awaiting_offline &&
-                 can_resume(out.display.display_id()) &&
-                 (!reusable || out.requested == mode)) {
-        reusable = &out;
+      } else if (!out.awaiting_offline && can_resume(out.display.display_id())) {
+        // Refresh rates are registered at creation. A different raster
+        // can only use a standard preset on a compatible retained output.
+        const bool native = same_size(out.registered);
+        if (!native) {
+          if (mac_virtual_display_policy::PreferSessionHiDpi(mode) &&
+              !mac_virtual_display_policy::PreferSessionHiDpi(out.registered)) continue;
+          bool preset = false;
+          for (const auto size : mac_virtual_display_policy::kSessionResolutions)
+            if (same_size(size)) preset = true;
+          if (!preset) continue;
+        }
+        const int score = (native ? 2 : 1) + (out.requested == mode ? 2 : 0);
+        if (score > best) {
+          reusable = &out;
+          best = score;
+        }
       }
     }
     if (live >= capacity) return 0;
-    // Prefer a matching retained output. Some builds reject mode changes
-    // even when CG enumerates the requested mode, so use a fresh slot for
-    // a different initial mode when possible.
-    if (reusable && (reusable->requested == mode || !empty)) {
+    // Switching 120 -> 60 -> 120 must not consume more display slots.
+    if (reusable && (best >= 2 || !empty)) {
       if (!reusable->display.SetSessionOutputEnabled(true)) {
         error = "could not resume parked output";
         return 0;
@@ -80,13 +96,14 @@ class MacSessionDisplays {
     }
     if (!empty) return 0;
     MacVirtualDisplaySpec spec;
-    spec.width = mode.width;
-    spec.height = mode.height;
+    spec.hi_dpi = mac_virtual_display_policy::PreferSessionHiDpi(mode);
+    spec.width = mode.width / (spec.hi_dpi ? 2 : 1);
+    spec.height = mode.height / (spec.hi_dpi ? 2 : 1);
     spec.refresh_rate = mode.refresh_rate;
     spec.session_modes = true;
     spec.name += " " + std::to_string(1 + (empty - outputs_.data()));
     if (!empty->display.Create(spec, &error)) return 0;
-    empty->requested = mode;
+    empty->registered = empty->requested = mode;
     return empty->display.display_id();
   }
 

@@ -27,6 +27,21 @@ inline void ResetCursorPosition(CursorState* state) {
   state->display_id = -1;
 }
 
+inline bool OnSessionDisplay(const std::vector<DisplayInfo>& displays,
+                             const CursorState& state) {
+  return state.position_valid && state.display_id >= 0 &&
+         static_cast<size_t>(state.display_id) < displays.size() &&
+         displays[state.display_id].session_binding != 0;
+}
+
+// The legacy macOS visibility query can report false on an indirect
+// display while the compositor is still drawing the system cursor. Never
+// infer visibility for a hidden pointer on a physical game display.
+inline bool MacSeparateCursorVisible(bool visible, bool privacy_hidden,
+                                     bool on_session_display, bool drawn) {
+  return visible || privacy_hidden || (on_session_display && drawn);
+}
+
 inline bool NormalizeCursorPosition(
     double screen_x, double screen_y,
     const std::vector<DisplayInfo>& displays, int preferred_display,

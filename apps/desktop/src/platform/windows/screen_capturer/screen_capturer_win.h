@@ -156,6 +156,7 @@ class ScreenCapturerWin : public ScreenCapturer {
     int slot = -1;
     std::string name;
     std::string key;
+    uint64_t binding;
   };
   int session_virtual_slot_index_ = -1;
   int session_virtual_slot_capacity_ = 0;

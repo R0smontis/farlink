@@ -713,6 +713,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const double dx = gesture.value("dx", 0.0);
         const double dy = gesture.value("dy", 0.0);
         const int display_id = runtime->ControllerDisplay(remote_id);
+        if (display_id < 0) return;
         if (gesture.contains("display_id") && gesture["display_id"] != display_id) return;
         const auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
         if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
@@ -797,6 +798,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
             HostAnnotationStroke stroke;
             if (ReadRemoteAnnotationDisplayId(annotation, display_id) &&
                 ParseRemoteAnnotationStroke(annotation, stroke)) {
+              if (runtime->ControllerDisplay(remote_id) < 0) return;
               auto bounds = runtime->devices_.DisplayBoundsAt(display_id);
               if (bounds.right <= bounds.left ||
                   bounds.bottom <= bounds.top) {
@@ -1538,6 +1540,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   }
 
   if (remote_action.type == ControlType::mouse) {
+    if (display < 0) return InputOutcome::ignored;
     return devices_.ApplyRemoteMouse(remote_id, remote_action.m.flag,
         [this, &remote_action, display] {
           return InjectRemoteMouse(remote_action, display);

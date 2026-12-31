@@ -150,19 +150,32 @@ class SessionDisplays {
 
   bool showingVirtual(int selected) {
     final slot = received ?? selected;
-    return sources.any((s) => s.id == slot && (s.isVirtual == true ||
-        (s.key != null && (ownedVirtualKeys.contains(s.key) || s.key == ownedVirtualKey))));
+    bool owned(String? key) =>
+        key != null && key.isNotEmpty && (ownedVirtualKeys.contains(key) || key == ownedVirtualKey);
+    return sources.any((s) => s.id == slot &&
+        (s.isVirtual == true || owned(s.key) || owned(s.modeKey)));
   }
 
   // The caller removes hardware cutouts before landscape normalization.
   // Keyboard, app zoom and transient bars never affect this mode.
-  SessionVirtualMode? panelMode(int width, int height, int fps, String host) {
+  SessionVirtualMode? panelMode(int width, int height, int fps, String host, {int? panelHz}) {
     if (!nativeVirtualMode || (host != 'windows' && host != 'macos')) return null;
     final w = (width >= height ? width : height) & ~1;
     final h = (width >= height ? height : width) & ~1;
     if (w < 800 || h < 600 || w > 5120 || h > 2880 || w > 3 * h) return null;
-    var hz = fps >= 30 && fps <= 144 ? fps : 60;
-    if (host == 'macos') hz = hz >= 90 ? 120 : hz >= 45 ? 60 : 30;
+    // Automatic connection starts with the relay profile, often 30 fps.
+    // Never freeze a physical panel's timing to that temporary video cap.
+    final requested = fps >= 30 && fps <= 144 ? fps : 60;
+    final maxHz = panelHz != null && panelHz >= 30 && panelHz <= 1000
+        ? panelHz
+        : requested.clamp(60, 144);
+    // Some panels report the nominal 120 Hz mode as 119.x Hz.
+    final nominal = switch (maxHz) {
+      59 || 89 || 119 || 143 => maxHz + 1,
+      _ => maxHz,
+    };
+    var hz = nominal.clamp(60, requested > 120 ? requested : 120);
+    if (host == 'macos') hz = hz >= 90 ? 120 : 60;
     return (width: w, height: h, hz: hz);
   }
   final String? ownedVirtualKey;

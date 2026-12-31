@@ -315,17 +315,33 @@ struct CursorStateProvider::Impl {
 CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
 CursorStateProvider::~CursorStateProvider() = default;
 
-bool CursorStateProvider::SampleMotion(const std::vector<DisplayInfo>& displays, CursorState* state) {
-  if (!state) return false;
+namespace {
+bool LocateCursor(const std::vector<DisplayInfo>& displays, int preferred,
+                  CursorState* state) {
   CGEventRef event = CGEventCreate(nullptr);
-  if (!event) return false;
+  if (!event) {
+    ResetCursorPosition(state);
+    return false;
+  }
   const CGPoint location = CGEventGetLocation(event);
   CFRelease(event);
-  NormalizeCursorPosition(location.x, location.y, displays, -1, state);
+  NormalizeCursorPosition(location.x, location.y, displays, preferred, state);
+  return true;
+}
+
+bool SeparateCursorVisible(bool privacy_hidden, bool session) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  state->visible = CGCursorIsVisible() || IsMacPrivacyCursorHidden();
+  return MacSeparateCursorVisible(CGCursorIsVisible(), privacy_hidden, session,
+                                  session && CGCursorIsDrawnInFramebuffer());
 #pragma clang diagnostic pop
+}
+}  // namespace
+
+bool CursorStateProvider::SampleMotion(const std::vector<DisplayInfo>& displays, CursorState* state) {
+  if (!state || !LocateCursor(displays, -1, state)) return false;
+  state->visible = SeparateCursorVisible(IsMacPrivacyCursorHidden(),
+                                         OnSessionDisplay(displays, *state));
   return true;
 }
 
@@ -337,10 +353,9 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 
   @autoreleasepool {
     const bool privacy_hidden = IsMacPrivacyCursorHidden();
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    const bool cg_visible = CGCursorIsVisible() || privacy_hidden;
-#pragma clang diagnostic pop
+    LocateCursor(displays, preferred_display, state);
+    const bool session = OnSessionDisplay(displays, *state);
+    const bool cg_visible = SeparateCursorVisible(privacy_hidden, session);
 
     state->seq = 0;
     state->image_hash = 0;
@@ -373,7 +388,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
       NSCursor* cursor = cg_visible ? NSCursor.currentSystemCursor : nil;
-      if (!cursor && privacy_hidden) cursor = NSCursor.arrowCursor;
+      if (!cursor && cg_visible && (privacy_hidden || session)) cursor = NSCursor.arrowCursor;
 #pragma clang diagnostic pop
 
       // A failed AppKit lookup is an unavailable sample, not pointer lock.
@@ -436,22 +451,14 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
                                         : CursorRenderMode::hidden;
     state->hidden_reason = state->visible ? CursorHiddenReason::unspecified
                                           : CursorHiddenReason::system_hidden;
-    ResetCursorPosition(state);
-    CGEventRef event = CGEventCreate(nullptr);
-    if (event) {
-      const CGPoint location = CGEventGetLocation(event);
-      NormalizeCursorPosition(location.x, location.y, displays,
-                              preferred_display, state);
-      if (state->position_valid && state->visible &&
-          state->shape == RemoteCursorShape::default_cursor && !state->image_hash &&
-          state->display_id >= 0 &&
-          state->display_id < static_cast<int>(displays.size())) {
-        const double display_height =
-            std::max(displays[state->display_id].height, 1);
-        state->visual_offset_y = static_cast<float>(
-            kDefaultArrowVisualTipYOffset / display_height);
-      }
-      CFRelease(event);
+    if (state->position_valid && state->visible &&
+        state->shape == RemoteCursorShape::default_cursor && !state->image_hash &&
+        state->display_id >= 0 &&
+        state->display_id < static_cast<int>(displays.size())) {
+      const double display_height =
+          std::max(displays[state->display_id].height, 1);
+      state->visual_offset_y = static_cast<float>(
+          kDefaultArrowVisualTipYOffset / display_height);
     }
     return true;
   }

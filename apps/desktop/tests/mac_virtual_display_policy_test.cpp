@@ -267,8 +267,30 @@ void TestSessionModes() {
                            policy::SessionMode{3200, 2136, 60}}) {
     const auto mobile = policy::SessionModes(panel);
     EXPECT_TRUE(!mobile.empty() && mobile.front() == panel);
-    EXPECT_EQ(mobile.size(), defaults.size() + 1);
+    EXPECT_EQ(mobile.size(), defaults.size() + 3);
+    for (const double hz : policy::kSupportedRefreshRates) {
+      const policy::SessionMode rate{panel.width, panel.height, hz};
+      EXPECT_EQ(std::count(mobile.begin(), mobile.end(), rate), 1);
+    }
   }
+  const auto tablet = policy::SessionPointModes({3200, 2136, 120}, true);
+  EXPECT_TRUE((tablet.front() == policy::SessionMode{1600, 1068, 120}));
+  for (const double hz : policy::kSupportedRefreshRates) {
+    for (const auto size : {policy::SessionMode{3200, 2136, hz},
+                            policy::SessionMode{1280, 854, hz},
+                            policy::SessionMode{1400, 935, hz},
+                            policy::SessionMode{1600, 1068, hz},
+                            policy::SessionMode{1800, 1202, hz},
+                            policy::SessionMode{2000, 1335, hz}}) {
+      EXPECT_EQ(std::count(tablet.begin(), tablet.end(), size), 1);
+    }
+  }
+  EXPECT_TRUE((policy::SessionPointModes({3030, 1440, 60}, true).front() ==
+               policy::SessionMode{1515, 720, 60}));
+  EXPECT_TRUE((policy::SessionPointModes({1920, 1080, 60}, false) == defaults));
+  EXPECT_TRUE(policy::SessionPointModes({2556, 1179, 120}, true).empty());
+  EXPECT_TRUE(policy::SessionPointModes({0, 0, 75}, true).empty());
+  EXPECT_FALSE(policy::PreferSessionHiDpi({1920, 1080, 60}));
   EXPECT_TRUE(policy::SessionModes({2556, 1179, 120}).empty());
   EXPECT_TRUE(policy::SessionModes({1920, 1080, 75}).empty());
   EXPECT_TRUE(policy::SessionModes({3840, 1080, 60}).empty());
@@ -280,6 +302,8 @@ struct FakeDisplay {
   uint32_t id = 0;
   bool toggle_ok = true;
   bool online = false;
+  bool hi_dpi = false;
+  uint32_t width = 0, height = 0;
   std::string name;
 
   bool active() const { return id != 0; }
@@ -287,7 +311,9 @@ struct FakeDisplay {
   bool Create(const crossdesk::MacVirtualDisplaySpec& spec, std::string*) {
     EXPECT_FALSE(active());
     EXPECT_TRUE(spec.session_modes);
-    EXPECT_FALSE(spec.hi_dpi);
+    hi_dpi = spec.hi_dpi;
+    width = spec.width;
+    height = spec.height;
     name = spec.name;
     id = next_id++;
     online = true;
@@ -317,11 +343,28 @@ void TestSessionLeases() {
   EXPECT_FALSE(pool.OwnsAny());
   EXPECT_EQ(create({}, 0), 0);
   EXPECT_EQ(create({1920, 1080, 90}), 0);
+  {
+    Pool retained;
+    const auto offline = [](uint32_t) { return true; };
+    const auto tablet = retained.Create({3200, 2136, 120}, 4, offline, error);
+    EXPECT_TRUE(tablet != 0);
+    for (const auto rate : {60.0, 120.0}) {
+      EXPECT_TRUE(retained.Release(tablet, true));
+      EXPECT_TRUE(retained.ConfirmOffline(tablet));
+      EXPECT_EQ(retained.Create({3200, 2136, rate}, 4, offline, error), tablet);
+      EXPECT_EQ(retained.Find(tablet)->requested.refresh_rate, rate);
+    }
+  }
   const auto a = create();
   EXPECT_EQ(create({}, 1), 0);
   const auto b = create({2560, 1440, 120});
   const auto c = create({3840, 2160, 30});
   const auto d = create();
+  EXPECT_FALSE(pool.Find(a)->display.hi_dpi);
+  EXPECT_TRUE(pool.Find(b)->display.hi_dpi);
+  EXPECT_EQ(pool.Find(b)->display.width, 1280);
+  EXPECT_EQ(pool.Find(b)->display.height, 720);
+  EXPECT_TRUE(pool.Find(c)->display.hi_dpi);
   std::set<std::string> names;
   for (auto id : {a, b, c, d}) {
     EXPECT_TRUE(id && pool.Find(id));

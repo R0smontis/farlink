@@ -126,7 +126,7 @@ int main() {
     const auto solo = s.VideoRoutes(viewers);
     if (solo.size() != 1 || solo.at(2) != parallel.at(2)) return EXIT_FAILURE;
     s.SetMedia("phone", true, false);
-    struct Output { void* handle; int width = 1920, height = 1080; };
+    struct Output { void* handle; int width = 1920, height = 1080; uint64_t session_binding = 0; };
     std::vector<Output> displays{{&primary}, {&virtual_panel}, {&other}};
     s.ReconcileDisplays(displays);
     if (s.Display("phone") != 1 || s.Display("lan/mac") != 2) return EXIT_FAILURE;
@@ -137,6 +137,40 @@ int main() {
     if (s.PrepareVideoFrame("phone", 1) != Delivery::skip ||
         s.PrepareVideoFrame("phone", 0) != Delivery::keyframe ||
         s.PrepareVideoFrame("lan/mac", 2) != Delivery::normal) return EXIT_FAILURE;
+    // Adding a second wireless display momentarily leaves only DISPLAY1.
+    // Even a recycled OS handle must not reattach the old admission.
+    if (!s.SelectDisplay("phone", phone, 1, &virtual_panel, 17)) return EXIT_FAILURE;
+    displays[1] = {&virtual_panel, 3200, 2136, 17};
+    s.ReconcileDisplays(displays);
+    if (s.PrepareVideoFrame("phone", 1) != Delivery::keyframe) return EXIT_FAILURE;
+    auto previous = displays;
+    displays[1].width = 2560;
+    if (!s.ReconcileDisplays(displays, &previous).empty() ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::keyframe ||
+        s.PrepareVideoFrame("lan/mac", 2) != Delivery::normal) return EXIT_FAILURE;
+    displays[1].width = 0;
+    if (s.ReconcileDisplays(displays) != std::vector<std::string>{"phone"} ||
+        !s.ReconcileDisplays(displays).empty() || !s.WantsVideo("phone") ||
+        s.Display("phone") >= 0 || s.AcceptsDisplay("phone", -1) || s.AcceptsDisplay("phone", 0) ||
+        s.PrepareVideoFrame("phone", 0) != Delivery::skip ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::skip ||
+        s.VideoRoutes(viewers) != solo) return EXIT_FAILURE;
+    displays[1] = {&virtual_panel, 3200, 2136, 18};
+    s.ReconcileDisplays(displays);
+    if (s.Display("phone") >= 0 || s.VideoRoutes(viewers) != solo) return EXIT_FAILURE;
+    int replacement_handle = 0;
+    displays[1] = {&replacement_handle, 3200, 2136, 17};
+    s.ReconcileDisplays(displays);
+    if (s.Display("phone") != 1 || s.VideoRoutes(viewers) != parallel ||
+        s.PrepareVideoFrame("phone", 0) != Delivery::skip ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::keyframe ||
+        s.PrepareVideoFrame("phone", 1) != Delivery::normal ||
+        s.PrepareVideoFrame("lan/mac", 2) != Delivery::normal) return EXIT_FAILURE;
+    s.ReconcileDisplays(std::vector<Output>{{&primary}});
+    if (s.Display("phone") >= 0 || !s.SelectDisplay("phone", phone, 0, &primary))
+      return EXIT_FAILURE;
+    s.ReconcileDisplays(displays);
+    if (s.Display("phone") != 0) return EXIT_FAILURE;
     s.Remove("lan/mac");
     if (s.PrepareVideoFrame("lan/mac", 2) != Delivery::skip ||
         s.Display("lan/mac") >= 0) return EXIT_FAILURE;

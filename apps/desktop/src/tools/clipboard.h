@@ -40,6 +40,11 @@ class Clipboard {
   // win over text only when the image is the primary payload — see the
   // platform implementations for the exact type-ordering test.
   static std::optional<std::string> GetImagePng();
+  using ImageEncoder = std::function<std::optional<std::string>()>;
+#ifdef _WIN32
+  // Capture under the OS clipboard lock. Compression runs on the sender.
+  static ImageEncoder SnapshotImage(uint64_t expected);
+#endif
   // Writes compressed PNG bytes as the clipboard's primary image payload.
   // Implementations must validate the PNG signature and reject inputs above
   // clipboard_image::kMaxImageBytes.

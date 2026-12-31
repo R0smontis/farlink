@@ -7,6 +7,8 @@
 #ifndef _DISPLAY_INFO_H_
 #define _DISPLAY_INFO_H_
 
+#include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace crossdesk {
@@ -32,6 +34,13 @@ class DisplayInfo {
   }
   ~DisplayInfo() {}
 
+  // OS monitor handles and slot numbers can both be reused after hotplug.
+  // A session-created output keeps this identity until it is explicitly unbound.
+  static uint64_t NewSessionBinding() {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+  }
+  uint64_t session_binding = 0;
   void* handle = nullptr;
   std::string name = "";
   bool is_primary = false;

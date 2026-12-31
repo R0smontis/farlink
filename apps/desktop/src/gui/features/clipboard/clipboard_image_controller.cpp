@@ -254,14 +254,14 @@ void ClipboardController::ApplyPendingImage() {
 #endif
 }
 
-void ClipboardController::SendImageToPeers(std::string png) {
-  if (png.empty() || png.size() > clipboard_image::kMaxImageBytes) return;
+void ClipboardController::SendImageToPeers(Clipboard::ImageEncoder encode) {
+  if (!encode) return;
   std::vector<std::pair<std::string, std::shared_ptr<ImageSession>>> sessions;
   {
     std::lock_guard lock(image_sessions_mutex_);
     for (const auto& entry : image_sessions_) sessions.push_back(entry);
   }
-  ImageJob job{std::move(png), {}, clipboard_revision_.load(), next_image_transfer_id_++};
+  ImageJob job{std::move(encode), {}, clipboard_revision_.load(), next_image_transfer_id_++};
   if (!next_image_transfer_id_) next_image_transfer_id_ = 1;
   for (const auto& [remote, session] : sessions) {
     if (!ImageSessionActive(remote, session)) continue;
@@ -277,13 +277,7 @@ void ClipboardController::SendImageToPeers(std::string png) {
       if (!generation) continue;
     }
     if (auto pacer = owner_.transfers_.PacerFor(events.get(), remote)) {
-      auto flow = std::make_shared<clipboard_image::ImageFlow>(std::move(pacer), job.id,
-          static_cast<uint32_t>(job.png.size()), generation, session->feedback);
-      {
-        std::lock_guard lock(session->assembly_mutex);
-        session->outbound = flow;
-      }
-      job.targets.push_back({remote, session, generation, std::move(flow)});
+      job.targets.push_back({remote, session, generation, {}, std::move(pacer), {}});
     }
   }
   if (job.targets.empty()) return;
@@ -326,19 +320,58 @@ void ClipboardController::RunImageSender() {
     pending_image_send_.reset();
     lock.unlock();
     using Step = clipboard_image::ImageFlow::Step;
-    std::string frame;
+    auto png = job.encode();
+    job.encode = {};
+    if (!png || png->empty() || png->size() > clipboard_image::kMaxImageBytes ||
+        !events_enabled_ || job.revision != clipboard_revision_
+#ifdef _WIN32
+        || Clipboard::IsEchoOfRemoteImage(clipboard_image::HashPng(*png))
+#endif
+    ) {
+      if (!png) LOG_WARN("Clipboard image conversion failed or exceeded the PNG size limit");
+      lock.lock();
+      continue;
+    }
+    std::erase_if(job.targets, [&](auto& target) {
+      auto session = target.session.lock();
+      if (!session) return true;
+      target.flow = std::make_shared<clipboard_image::ImageFlow>(std::move(target.pacer),
+          job.id, static_cast<uint32_t>(png->size()), target.generation, session->feedback);
+      std::lock_guard guard(session->assembly_mutex);
+      session->outbound = target.flow;
+      return false;
+    });
     while (!job.targets.empty() && events_enabled_ && job.revision == clipboard_revision_) {
       bool progress = false;
       for (auto it = job.targets.begin(); it != job.targets.end();) {
         if (!events_enabled_ || job.revision != clipboard_revision_) break;
         auto& target = *it;
-        const auto step = target.flow->Next(job.png, frame, std::chrono::steady_clock::now());
-        if (step == Step::Wait) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < target.retry_at) {
           ++it;
           continue;
         }
-        if (step == Step::Ready && SendImageFrame(target, frame)) {
+        if (target.pending.empty()) {
+          const auto step = target.flow->Next(*png, target.pending, now);
+          if (step == Step::Wait) {
+            ++it;
+            continue;
+          }
+          if (step == Step::Finished) {
+            it = job.targets.erase(it);
+            continue;
+          }
+        }
+        // Next() reserves the sequence number and pacing budget. Retry
+        // that exact chunk on temporary backpressure, never skip a chunk.
+        // SendImageFrame rechecks the original grant on every attempt.
+        if (SendImageFrame(target, target.pending)) {
+          target.pending.clear();
+          target.retries = 0;
           progress = true;
+          ++it;
+        } else if (++target.retries <= 6) {
+          target.retry_at = now + 5ms * target.retries;
           ++it;
         } else {
           it = job.targets.erase(it);

@@ -1,4 +1,8 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "super_screen_policy.h"
+#include "platform/windows/screen_capturer/display_refresh.h"
 #include <remote_action.h>
 
 #include <cassert>
@@ -12,6 +16,12 @@ using crossdesk::super_screen_policy::State;
 namespace {
 
 void TestLiveTimingSelection() {
+  std::vector<int> rates{0, 1, 120, 30, 90, 60, 119, 60, 144};
+  crossdesk::RankSessionRates(rates, 120);
+  assert((rates == std::vector<int>{119, 144, 90, 60, 30}));
+  assert(crossdesk::MatchesSessionRate(119, 120));
+  assert(!crossdesk::MatchesSessionRate(30, 120));
+  assert(crossdesk::MatchesSessionRate(30, 30));
   using namespace crossdesk::super_screen_policy;
   assert(ValidSessionTiming({3200, 1440, 120}));
   assert(ValidSessionTiming({3200, 2136, 144}));
@@ -39,6 +49,14 @@ void TestLiveTimingSelection() {
   assert(xml.find("<g_refresh_rate>120</g_refresh_rate>") != std::string::npos);
   assert(xml.find("<g_refresh_rate>144</g_refresh_rate>") != std::string::npos);
   assert(xml.find("<width>1920</width>") != std::string::npos);
+  std::string multi = "<global><g_refresh_rate>120</g_refresh_rate></global><resolutions></resolutions>";
+  assert(RegisterMttVddMode({3030, 1440, 120}, &multi,
+                           {{3200, 2136, 60}, {3200, 2136, 60}, {}, {3030, 1440, 120}}));
+  assert(multi.find("<width>3030") < multi.find("<width>3200"));
+  assert(multi.find("<width>3200") == multi.rfind("<width>3200"));
+  assert(multi.find("<width>3030") == multi.rfind("<width>3030"));
+  assert(multi.find("<width>0") == std::string::npos);
+  assert(multi.find("<g_refresh_rate>120") == multi.rfind("<g_refresh_rate>120"));
   assert(!RegisterMttVddMode({3024, 1964, 0}, &xml));
 }
 

@@ -142,17 +142,26 @@ class DisplayStartup {
   bool _creating = false;
   String? _createdKey;
   int? _switchingTo;
+  int? _panelRefreshHz;
   bool _done = false;
 
   DisplayStep? advance(
     RemoteSessionState session,
     Map<String, dynamic> event, {
     SessionDisplaySize? panel,
+    double? viewRefreshHz,
   }) {
     if (_done ||
         session.remoteId != invite.from ||
         event['attempt'] != attempt) {
       return null;
+    }
+    // Connection and mode-list events are independent deltas. Keep the
+    // panel capability for this invitation only, even if the first event
+    // precedes the host platform. Video FPS is a separate encoder setting.
+    final refresh = event['panel_refresh_hz'];
+    if (refresh is int && refresh >= 30 && refresh <= 1000) {
+      _panelRefreshHz = refresh;
     }
     if (session.status == 'closed' ||
         session.status == 'failed' ||
@@ -178,6 +187,9 @@ class DisplayStartup {
               panel.height,
               session.targetFps,
               session.platform,
+              panelHz: _panelRefreshHz ??
+                  (viewRefreshHz != null && viewRefreshHz.isFinite && viewRefreshHz >= 30
+                      ? viewRefreshHz.round() : null),
             );
       return DisplayCommand('virtualDisplay', {
         'create': true,

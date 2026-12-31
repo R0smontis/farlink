@@ -8,6 +8,7 @@
 #define _CLIPBOARD_CONTROLLER_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <thread>
 #include <vector>
@@ -126,14 +127,18 @@ private:
     std::weak_ptr<ImageSession> session;
     uint64_t generation;
     std::shared_ptr<clipboard_image::ImageFlow> flow;
+    std::shared_ptr<file_transfer::FilePacer> pacer;
+    std::string pending;
+    unsigned retries = 0;
+    std::chrono::steady_clock::time_point retry_at{};
   };
   struct ImageJob {
-    std::string png;
+    Clipboard::ImageEncoder encode;
     std::vector<ImageTarget> targets;
     uint64_t revision;
     uint32_t id;
   };
-  void SendImageToPeers(std::string png);
+  void SendImageToPeers(Clipboard::ImageEncoder encode);
   void RunImageSender();
   void StopImageSender();
   bool SendImageFrame(const ImageTarget& target, const std::string& frame);

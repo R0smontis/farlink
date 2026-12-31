@@ -408,12 +408,18 @@ bool ClipboardController::HandleLocalUpdate(bool external_event) {
     if (change != 0 && has_last_image_change_ && change == last_image_change_) {
       return true;
     }
+#ifdef _WIN32
+    auto encode = Clipboard::SnapshotImage(change);
+    if (!encode) return false;
+#else
     auto image = Clipboard::GetImagePng();
     if (!image) return false;
+#endif
     if (change != 0) {
       last_image_change_ = change;
       has_last_image_change_ = true;
     }
+#ifndef _WIN32
     const uint64_t hash = clipboard_image::HashPng(*image);
     // A real second copy (including a retry after returning to the same
     // session) may have identical pixels. Deduplicate by OS change count
@@ -429,6 +435,10 @@ bool ClipboardController::HandleLocalUpdate(bool external_event) {
     }
     if (!changed) return true;
     last_image_hash_ = hash;
+    Clipboard::ImageEncoder encode = [png = std::move(*image)]() mutable {
+      return std::optional<std::string>{std::move(png)};
+    };
+#endif
     ++clipboard_revision_;
     last_text_.clear();
     if (!last_files_.empty()) {
@@ -436,7 +446,7 @@ bool ClipboardController::HandleLocalUpdate(bool external_event) {
       SendLocalFiles(true);
     }
     deferred_local_session_.reset();
-    SendImageToPeers(std::move(*image));
+    SendImageToPeers(std::move(encode));
     return true;
   }
   // The clipboard no longer holds an image; reset the dedupe baseline so

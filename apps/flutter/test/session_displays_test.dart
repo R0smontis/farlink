@@ -10,6 +10,19 @@ void main() {
   ];
 
   const binding = {'display_binding': 2, 'display_revision': 1};
+  test('a wireless output can be identified by its owned mode key', () {
+    final displays = SessionDisplays.parse({
+      ...binding,
+      'owned_virtual_keys': ['tablet'],
+      'display_sources': [
+        {'display_id': 0, 'name': 'Main'},
+        {'display_id': 2, 'name': 'Virtual', 'mode_key': 'tablet'},
+      ],
+    });
+    expect(displays.showingVirtual(2), isTrue);
+    expect(displays.showingVirtual(0), isFalse);
+  });
+
 
   test('mobile panel pixels are landscape, even, bounded and negotiated', () {
     final displays = SessionDisplays.parse({
@@ -21,6 +34,14 @@ void main() {
     expect(displays.panelMode(1440, 3200, 120, 'windows')?.values, [3200, 1440, 120]);
     expect(displays.panelMode(3200, 2136, 144, 'windows')?.values, [3200, 2136, 144]);
     expect(displays.panelMode(2556, 1179, 90, 'macos')?.values, [2556, 1178, 120]);
+    expect(displays.panelMode(3200, 2136, 30, 'macos', panelHz: 144)?.values, [3200, 2136, 120]);
+    expect(displays.panelMode(3200, 2136, 120, 'macos', panelHz: 60)?.hz, 60);
+    expect(displays.panelMode(3200, 2136, 30, 'macos')?.hz, 60);
+    expect(displays.panelMode(3200, 2136, 30, 'windows', panelHz: 144)?.hz, 120);
+    expect(displays.panelMode(3200, 2136, 144, 'windows', panelHz: 144)?.hz, 144);
+    expect(displays.panelMode(3200, 2136, 30, 'windows', panelHz: 119)?.hz, 120);
+    expect(displays.panelMode(3200, 2136, 30, 'windows', panelHz: 59)?.hz, 60);
+    expect(displays.panelMode(3200, 2136, 30, 'macos', panelHz: 89)?.hz, 120);
     expect(displays.panelMode(0, 0, 0, 'windows'), isNull);
     expect(displays.panelMode(8192, 4096, 120, 'windows'), isNull);
     expect(SessionDisplays.unavailable.panelMode(1440, 3200, 120, 'windows'), isNull);

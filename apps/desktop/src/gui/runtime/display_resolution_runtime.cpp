@@ -630,6 +630,27 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   if (controllers.empty()) return;
   auto current = QueryHostDisplayResolutions();
 #endif
+#if defined(_WIN32) || defined(__APPLE__)
+  // Display drivers may remove all outputs for a moment. Publishing that
+  // intermediate state makes older invited clients disconnect permanently.
+  // An explicitly released lease must still be announced immediately.
+  const bool missing = std::any_of(session_virtual_leases_.begin(), session_virtual_leases_.end(),
+      [&current](const auto& lease) {
+        return !lease.releasing && !lease.key.empty() &&
+               std::none_of(current.begin(), current.end(), [&](const auto& d) {
+                 return d.display_key == lease.key;
+               });
+      });
+  if (missing) {
+    if (!incomplete_topology_since_) incomplete_topology_since_ = now;
+    if (now - incomplete_topology_since_ < 6000) {
+      next_display_resolution_poll_ = now + 300;
+      return;
+    }
+  } else {
+    incomplete_topology_since_ = 0;
+  }
+#endif
   if (current == last_display_resolutions_)
     return;
   last_display_resolutions_ = std::move(current);

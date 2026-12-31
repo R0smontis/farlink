@@ -4895,17 +4895,18 @@ class FarlinkCoreEngine : public GuiRuntime {
       std::shared_lock lock(connection_status_mutex_);
       std::erase_if(cursor_deliveries_, [&](const auto& entry) {
         return !incoming_sessions_.Find(entry.first, entry.second.ticket) ||
-               !incoming_sessions_.WantsVideo(entry.first);
+               !incoming_sessions_.WantsVideo(entry.first) ||
+               incoming_sessions_.Display(entry.first) < 0;
       });
       for (const auto& [id, session] : incoming_sessions_.rows()) {
-        if (!session.video || id.find("web") != std::string::npos ||
+        if (!session.video || session.ActiveDisplay() < 0 || id.find("web") != std::string::npos ||
             (managed_host_frontend_ && !id.starts_with("lan/"))) continue;
         auto& delivery = cursor_deliveries_[id];
         delivery.ticket = session.ticket;
         delivery.accepts_images = cursor_image_controllers_.contains(id);
 #if defined(_WIN32) || defined(__APPLE__)
         const bool fast_motion = cursor_motion_controllers_.contains(id) &&
-            std::any_of(last_display_resolutions_.begin(), last_display_resolutions_.end(),
+            (session.display_binding || std::any_of(last_display_resolutions_.begin(), last_display_resolutions_.end(),
                 [&](const DisplayResolutionInfo& info) {
                   if (info.display_id != session.display) return false;
                   return info.is_virtual.value_or(false) ||
@@ -4914,7 +4915,7 @@ class FarlinkCoreEngine : public GuiRuntime {
                           [&](const auto& lease) {
                             return !lease.releasing && lease.key == info.display_key;
                           }));
-                });
+                }));
         if (delivery.display != session.display || delivery.motion != fast_motion) {
           delivery.display = session.display;
           delivery.motion = fast_motion;
@@ -4934,9 +4935,10 @@ class FarlinkCoreEngine : public GuiRuntime {
         motion.push_back({id, delivery.ticket, delivery.display});
     }
 #ifdef __APPLE__
-    // Only ScreenCaptureKit has a capture-wide flag. Windows samples the
-    // monitor under the pointer, independent of the primary capture.
-    if (devices_.CaptureCursorEmbedded()) motion.clear();
+    // Each ScreenCaptureKit stream independently applies showsCursor.
+    std::erase_if(motion, [this](const CursorMotion::Target& target) {
+      return devices_.CaptureCursorEmbeddedOn(target.display);
+    });
 #endif
     if (motion.empty()) {
       cursor_motion_.Pause();
@@ -4966,7 +4968,7 @@ class FarlinkCoreEngine : public GuiRuntime {
 #ifdef __APPLE__
     // ScreenCaptureKit publishes its completed showsCursor configuration.
     // Windows supplies per-frame metadata directly from the captured output.
-    if (sample.visible && devices_.CaptureCursorEmbedded()) {
+    if (sample.visible && devices_.CaptureCursorEmbeddedOn(sample.display_id)) {
       sample.render_mode = CursorRenderMode::embedded;
       sample.visible = false;
       sample.shape = RemoteCursorShape::none;

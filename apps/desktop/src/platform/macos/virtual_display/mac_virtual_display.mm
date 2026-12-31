@@ -321,9 +321,12 @@ bool MacVirtualDisplay::SelectSessionMode(
       CGDisplayModelNumber(display_id_) != mac_virtual_display_policy::kFarlinkProductID)
     return false;
 
+  const uint32_t scale = spec_.hi_dpi && mac_virtual_display_policy::PreferSessionHiDpi(requested) ? 2 : 1;
   const auto matches = [&](CGDisplayModeRef mode) {
-    if (!mode || CGDisplayModeGetWidth(mode) != requested.width ||
-        CGDisplayModeGetHeight(mode) != requested.height) return false;
+    if (!mode || CGDisplayModeGetPixelWidth(mode) != requested.width ||
+        CGDisplayModeGetPixelHeight(mode) != requested.height ||
+        CGDisplayModeGetWidth(mode) != requested.width / scale ||
+        CGDisplayModeGetHeight(mode) != requested.height / scale) return false;
     const double hz = CGDisplayModeGetRefreshRate(mode);
     // Some drivers do not report a rate. Accept that only for the default.
     return std::round(hz) == requested.refresh_rate ||
@@ -402,9 +405,19 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
 
   // Sanitize the request through policy. The caller may pass arbitrary
   // values; we clamp them into the supported envelope.
-  const auto clamped = mac_virtual_display_policy::ClampSpec(
+  auto clamped = mac_virtual_display_policy::ClampSpec(
       raw_spec.width, raw_spec.height, raw_spec.refresh_rate,
       raw_spec.hi_dpi);
+  if (raw_spec.session_modes && raw_spec.hi_dpi &&
+      raw_spec.width <= mac_virtual_display_policy::kMaxWidth / 2 &&
+      raw_spec.height <= mac_virtual_display_policy::kMaxHeight / 2 &&
+      raw_spec.width >= mac_virtual_display_policy::kMinWidth &&
+      raw_spec.height >= mac_virtual_display_policy::kMinHeight) {
+    // Align pixels, not points. A 3030px panel is exactly 1515pt wide.
+    clamped.width = raw_spec.width;
+    clamped.height = raw_spec.height;
+    clamped.adjusted = clamped.refresh_rate != raw_spec.refresh_rate;
+  }
   if (clamped.adjusted) {
     LOG_INFO(
         "MacVirtualDisplay: clamped request {}x{}@{}Hz hi_dpi={} -> "
@@ -481,12 +494,10 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     // Build the mode. CGVirtualDisplayMode's initWithWidth:height:refreshRate:
     // takes the *logical* dimensions when HiDPI is in use; macOS uses the
     // hiDPI flag in settings + maxPixels* in the descriptor to derive the
-    // backing resolution. We add BOTH a HiDPI anchor mode at the backing
-    // resolution and the logical mode when hi_dpi is true, matching the
-    // community-documented pattern. A session output starts with its
-    // requested logical mode and advertises alternatives on the same ID.
+    // backing resolution. Session outputs start with the requested
+    // logical mode. Preserve the existing headless anchor ordering.
     NSMutableArray<CGVirtualDisplayMode*>* modes = [NSMutableArray array];
-    if (clamped.hi_dpi) {
+    if (clamped.hi_dpi && !raw_spec.session_modes) {
       CGVirtualDisplayMode* anchor =
           [[vmode_cls alloc] initWithWidth:backing_w
                                     height:backing_h
@@ -503,10 +514,12 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     }
     [modes addObject:logical];
 
-    NSUInteger standard_count = modes.count;
-    if (raw_spec.session_modes && !clamped.hi_dpi) {
-      const auto presets = mac_virtual_display_policy::SessionModes(
-          {clamped.width, clamped.height, clamped.refresh_rate});
+    // If the extended list is rejected, retain all rates at the native
+    // raster, both 1x and 2x, without relying on the mode sort order.
+    NSMutableArray* panel_modes = [NSMutableArray arrayWithObject:logical];
+    if (raw_spec.session_modes) {
+      const auto presets = mac_virtual_display_policy::SessionPointModes(
+          {backing_w, backing_h, clamped.refresh_rate}, clamped.hi_dpi);
       for (size_t i = 1; i < presets.size(); ++i) {
         const auto& preset = presets[i];
         CGVirtualDisplayMode* alternative =
@@ -515,8 +528,9 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
                                  refreshRate:preset.refresh_rate];
         if (!alternative) continue;
         [modes addObject:alternative];
-        if (preset.refresh_rate == mac_virtual_display_policy::kDefaultRefreshRate)
-          standard_count = modes.count;
+        if ((preset.width == clamped.width && preset.height == clamped.height) ||
+            (preset.width == backing_w && preset.height == backing_h))
+          [panel_modes addObject:alternative];
       }
     }
 
@@ -545,11 +559,11 @@ bool MacVirtualDisplay::Create(const MacVirtualDisplaySpec& raw_spec,
     BOOL accepted = [display applySettings:settings];
     // Some OS builds may reject an optional rate or the entire mode list.
     // Retry on the same object, never create another potentially leaked ID.
-    if (!accepted && standard_count < modes.count) {
-      settings.modes = [modes subarrayWithRange:NSMakeRange(0, standard_count)];
+    if (!accepted && panel_modes.count < modes.count) {
+      settings.modes = panel_modes;
       accepted = [display applySettings:settings];
     }
-    if (!accepted && raw_spec.session_modes && !clamped.hi_dpi && standard_count > 1) {
+    if (!accepted && raw_spec.session_modes && panel_modes.count > 1) {
       settings.modes = @[logical];
       accepted = [display applySettings:settings];
     }

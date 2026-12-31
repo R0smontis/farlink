@@ -178,6 +178,8 @@ void main() {
           await session({
             'status': 'connected',
             'platform': host == 'windows' ? 'macos' : 'windows',
+            'panel_refresh_hz': 144,
+            'targetFps': 30,
             'can_create_virtual_display': true,
           });
           expect(creates, hasLength(i - 1));
@@ -196,7 +198,7 @@ void main() {
           if (i == 1) {
             expect(creates.last.arguments.containsKey('mode'), isFalse);
           } else {
-            expect(creates.last.arguments['mode'], [3200, 1440, isPositive]);
+            expect(creates.last.arguments['mode'], [3200, 1440, 120]);
           }
           expect(commands.last.arguments['action'], 'virtualDisplay');
           await session({

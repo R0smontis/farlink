@@ -93,21 +93,62 @@ inline constexpr bool ValidSessionMode(SessionMode mode) {
   return false;
 }
 
+// Session requests use the mobile panel's backing pixels. A 2x desktop
+// must keep the same wire raster, including odd point widths such as 1515.
+// Avoid forcing a tiny desktop on lower-resolution phones and 1080p presets.
+inline constexpr bool PreferSessionHiDpi(SessionMode mode) {
+  return mode.width >= 2 * kMinWidth && mode.height >= 2 * kMinHeight;
+}
+
 // The first mode is the preferred desktop. Register alternatives up front
 // so the ordinary CG mode query/switch path can use the same display ID.
 inline std::vector<SessionMode> SessionModes(SessionMode preferred) {
   if (!ValidSessionMode(preferred)) return {};
   std::vector<SessionMode> modes{preferred};
   const auto append_rate = [&](double hz) {
+    SessionMode panel{preferred.width, preferred.height, hz};
+    if (!(panel == preferred)) modes.push_back(panel);
     for (auto mode : kSessionResolutions) {
       mode.refresh_rate = hz;
-      if (!(mode == preferred)) modes.push_back(mode);
+      if (!(mode == panel)) modes.push_back(mode);
     }
   };
   append_rate(kDefaultRefreshRate);
   for (double hz : kSupportedRefreshRates)
     if (hz != kDefaultRefreshRate) append_rate(hz);
   return modes;
+}
+
+// CGVirtualDisplayMode takes points. List the preferred scale first and
+// include 1x modes for the same pixel size so System Settings can change
+// scale and refresh independently. Keep the preferred rate on a fallback.
+inline std::vector<SessionMode> SessionPointModes(SessionMode panel, bool hi_dpi) {
+  if (!ValidSessionMode(panel)) return {};
+  std::vector<SessionMode> points;
+  const auto append = [&](SessionMode value) {
+    if (std::find(points.begin(), points.end(), value) == points.end())
+      points.push_back(value);
+  };
+  for (const auto mode : SessionModes(panel)) {
+    if (hi_dpi && PreferSessionHiDpi(mode))
+      append({mode.width / 2, mode.height / 2, mode.refresh_rate});
+    append(mode);
+  }
+  // Give wide and tall mobile rasters the same range of larger-text to
+  // more-space choices. Generate points only within the 2x backing envelope.
+  // The preferred, unscaled panel raster stays first on every platform.
+  if (hi_dpi && PreferSessionHiDpi(panel)) {
+    // At 1600 points, 75% (1200) is reported as unusable for the
+    // desktop by WindowServer. Start at 80% (1280) instead.
+    for (const uint32_t fortieths : {32u, 35u, 45u, 50u}) {
+      const auto w = (panel.width * fortieths + 40) / 80;
+      const auto h = (panel.height * fortieths + 40) / 80;
+      if (w < kMinWidth || h < kMinHeight || w > kMaxWidth / 2 || h > kMaxHeight / 2)
+        continue;
+      for (const double hz : kSupportedRefreshRates) append({w, h, hz});
+    }
+  }
+  return points;
 }
 
 // Physical slots precede all session slots. Recycle holes without renaming
