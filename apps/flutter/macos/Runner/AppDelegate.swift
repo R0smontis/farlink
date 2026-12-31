@@ -51,6 +51,8 @@ class AppDelegate: FlutterAppDelegate {
   @objc private func showMainWindow() {
     guard let window = mainFlutterWindow else { return }
     if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    if let main = window as? MainFlutterWindow,
+       main.nativePlugin?.focusIndependentHome(main) == true { return }
     if NSApp.isHidden { NSApp.unhide(nil) }
     if window.isMiniaturized {
       window.deminiaturize(nil)

@@ -1124,7 +1124,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       result(nil)
     case "setSessionWindowTitle":
       if let title = args["title"] as? String {
-        sessionWindow?.title = title
+        if let win = sessionWindow { SessionDock.setTitle(title, on: win) }
         sessionDock?.update(title: title)
       }
       result(nil)
@@ -2043,7 +2043,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       : FarlinkFileWindow(contentRect: initialRect, styleMask: style, backing: .buffered, defer: false)
     win.isReleasedWhenClosed = false
     win.tabbingMode = .disallowed
-    win.title = title
     win.acceptsMouseMovedEvents = true
     // AppKit owns the traffic lights and the Window menu title. The visible
     // title and tools share the first row of the full-size Flutter content.
@@ -2057,6 +2056,11 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     win.collectionBehavior.insert(.fullScreenPrimary)
     win.delegate = self
     win.contentViewController = vc
+    if forSession {
+      SessionDock.setTitle(title, on: win)
+    } else {
+      win.title = title
+    }
     win.setFrame(initialRect, display: true)
     return (win, vc)
   }
@@ -2065,7 +2069,7 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
     title: String, width: Double, height: Double, origin: NSPoint?, independentIcon: Bool
   ) -> Int64? {
     if let win = sessionWindow, let vc = sessionViewController {
-      win.title = title
+      SessionDock.setTitle(title, on: win)
       sessionDock?.update(title: title)
       focusWindow(win)
       return vc.viewIdentifier
@@ -2086,7 +2090,6 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
         home: home, control: win, title: title,
         activate: { [weak self, weak win] in
           guard let self, let win, self.sessionWindow === win else { return }
-          if NSApp.isHidden { NSApp.unhide(nil) }
           self.focusWindow(win)
         },
         requestClose: { [weak self, weak win] in
@@ -2208,6 +2211,12 @@ final class FarlinkNativePlugin: NSObject, FlutterPlugin, NSWindowDelegate, Flut
       }
     }
     win.contentViewController = nil
+  }
+
+  func focusIndependentHome(_ main: NSWindow) -> Bool {
+    guard sessionDock?.isRunning == true, main === window else { return false }
+    focusWindow(main)
+    return true
   }
 
   @MainActor

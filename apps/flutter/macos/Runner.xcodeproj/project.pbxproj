@@ -355,11 +355,10 @@
 			inputPaths = (
 				"$(SRCROOT)/SessionDock/main.m",
 				"$(SRCROOT)/SessionDock/build.sh",
-				"$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns",
 			);
 			name = "Session Dock";
 			outputPaths = (
-				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/FarlinkControl.app",
+				"$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/FarlinkControl",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

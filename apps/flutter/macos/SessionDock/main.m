@@ -39,7 +39,6 @@ static void requestWindow(char action) {
           NSString *title = update[@"title"];
           if ([title isKindOfClass:NSString.class] && title.length) {
             self.device = title;
-            NSProcessInfo.processInfo.processName = title;
           }
           NSString *image = update[@"image"];
           if ([image isKindOfClass:NSString.class]) {
@@ -57,6 +56,10 @@ static void requestWindow(char action) {
 }
 
 - (void)raiseSession:(id)sender {
+  if (@available(macOS 14, *)) {
+    NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
+    if (owner) [NSApp yieldActivationToApplication:owner];
+  }
   requestWindow('F');
 }
 
@@ -69,12 +72,12 @@ static void requestWindow(char action) {
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
-  requestWindow('F');
+  [self raiseSession:nil];
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender
                      hasVisibleWindows:(BOOL)visible {
-  requestWindow('F');
+  [self raiseSession:nil];
   return NO;
 }
 

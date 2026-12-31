@@ -33,12 +33,23 @@ final class SessionDock: NSObject {
                        name: NSApplication.willBecomeActiveNotification, object: NSApp)
     center.addObserver(self, selector: #selector(didActivate),
                        name: NSApplication.didBecomeActiveNotification, object: NSApp)
-    center.addObserver(self, selector: #selector(clearOrder),
+    center.addObserver(self, selector: #selector(background),
                        name: NSApplication.didResignActiveNotification, object: NSApp)
+    center.addObserver(self, selector: #selector(willUnhide),
+                       name: NSApplication.willUnhideNotification, object: NSApp)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(otherActivated(_:)),
+      name: NSWorkspace.didActivateApplicationNotification, object: nil)
     for window in [home, control] {
       center.addObserver(self, selector: #selector(changedKey(_:)),
                          name: NSWindow.didBecomeKeyNotification, object: window)
     }
+  }
+
+  static func setTitle(_ title: String, on window: NSWindow) {
+    let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    window.title = name.isEmpty ? "Farlink 远控" : name
+    window.miniwindowTitle = window.title
   }
 
   // Treat a remote name as one display label, never as a path. Leave some
@@ -76,72 +87,151 @@ final class SessionDock: NSObject {
     item.update(title: title, icon: icon)
   }
 
-  // AppKit can lift the previous key window before delivering the Dock's
-  // reopen event. Preserve the position of the OTHER window across that
-  // activation, without hiding it or disturbing already side-by-side windows.
-  private var before: [Int] = []
-  private var activatedAt: TimeInterval = 0
+  // Reopening an app and selecting a window are separate events. AppKit can
+  // promote the previous key window before willBecomeActive (notably after
+  // Cmd-H) or deliver reopen much later. Keep the original covering windows
+  // until the actual selection or the first user input, not for a timeout.
+  struct Placement {
+    var home = Set<Int>()
+    var control = Set<Int>()
+    var isEmpty: Bool { home.isEmpty && control.isEmpty }
 
-  private static func numbers() -> [Int] {
-    (NSWindow.windowNumbers(options: .allApplications) ?? []).map(\.intValue)
-  }
+    mutating func remember(_ order: [Int], home m: Int, control c: Int,
+                           hidden: Bool = false) {
+      for (id, isHome) in [(m, true), (c, false)] {
+        guard let end = hidden ? order.endIndex : order.firstIndex(of: id) else { continue }
+        let above = order[..<end].filter { $0 != m && $0 != c && $0 > 0 }
+        if isHome { home.formUnion(above) } else { control.formUnion(above) }
+      }
+    }
 
-  @objc private func willActivate() {
-    before = Self.numbers()
-    activatedAt = ProcessInfo.processInfo.systemUptime
-  }
-
-  @objc private func clearOrder() { before.removeAll() }
-
-  private var activationOrder: [Int] {
-    ProcessInfo.processInfo.systemUptime - activatedAt < 0.35 ? before : []
-  }
-
-  @objc private func didActivate() {
-    if let window = NSApp.keyWindow { restoreSibling(of: window, from: before) }
-  }
-
-  @objc private func changedKey(_ event: Notification) {
-    // A click on a visible part of the other window can arrive after AppKit
-    // restored the old key window. It doesn't send a Dock reopen event.
-    if let target = event.object as? NSWindow, NSApp.isActive {
-      restoreSibling(of: target, from: activationOrder)
+    static func anchor(for other: Int, coveredBy windows: Set<Int>, after: [Int]) -> Int? {
+      guard !windows.isEmpty, let index = after.firstIndex(of: other) else { return nil }
+      return after.suffix(from: index + 1).last(where: windows.contains)
     }
   }
 
-  static func anchor(for other: Int, selecting target: Int,
-                     before: [Int], after: [Int]) -> Int? {
-    guard let old = before.firstIndex(of: other),
-          let now = after.firstIndex(of: other) else { return nil }
-    let crossed = Set(after.dropFirst(now + 1))
-    return before[..<old].last { $0 != target && $0 > 0 && crossed.contains($0) }
+  private var placement = Placement()
+  private var revision = 0
+  private var firstInput: Any?
+
+  // Read normal window IDs only, never screen pixels. In particular a menu,
+  // Dock tile or floating overlay cannot act as the ordering anchor.
+  private func remember(hidden: Bool = false) {
+    guard let home, let control else { return }
+    let rows = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+    ) as? [[String: Any]] ?? []
+    let numbers = rows.compactMap { row -> Int? in
+      guard row[kCGWindowLayer as String] as? Int == NSWindow.Level.normal.rawValue
+        else { return nil }
+      return row[kCGWindowNumber as String] as? Int
+    }
+    placement.remember(numbers, home: home.windowNumber, control: control.windowNumber,
+                       hidden: hidden)
   }
 
-  private func restoreSibling(of target: NSWindow, from order: [Int]) {
-    guard !order.isEmpty, let home, let control, target === home || target === control,
-          !NSApp.isHidden, NSApp.modalWindow == nil else { return }
+  @objc private func background() {
+    revision &+= 1
+    consume()
+    remember(hidden: NSApp.isHidden)
+  }
+
+  @objc private func otherActivated(_ notification: Notification) {
+    guard !NSApp.isActive,
+          let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey]
+            as? NSRunningApplication,
+          app.processIdentifier != getpid(), app.processIdentifier != processIdentifier
+      else { return }
+    background()
+  }
+
+  @objc private func willUnhide() { remember(hidden: true) }
+
+  @objc private func willActivate() {
+    remember()
+    if firstInput == nil {
+      firstInput = NSEvent.addLocalMonitorForEvents(
+        matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
+      ) { [weak self] event in
+        if let self {
+          if let target = event.window, target === self.home || target === self.control {
+            self.settle(target)
+          }
+          self.consume()
+        }
+        return event
+      }
+    }
+  }
+
+  private func consume() {
+    if let firstInput { NSEvent.removeMonitor(firstInput) }
+    firstInput = nil
+    placement = Placement()
+  }
+
+  deinit {
+    if let firstInput { NSEvent.removeMonitor(firstInput) }
+  }
+
+  @objc private func didActivate() {
+    if !placement.isEmpty, let window = NSApp.keyWindow { settle(window) }
+  }
+
+  @objc private func changedKey(_ event: Notification) {
+    if let target = event.object as? NSWindow, NSApp.isActive, !placement.isEmpty {
+      settle(target)
+    }
+  }
+
+  private func settle(_ target: NSWindow) {
+    guard let home, let control, target === home || target === control else { return }
     let other = target === home ? control : home
-    guard other.isVisible, other.isOnActiveSpace, !other.isMiniaturized, !other.isKeyWindow,
-          other.attachedSheet == nil, target.attachedSheet == nil,
-          other.level == .normal, target.level == .normal,
-          !other.styleMask.contains(.fullScreen), !target.styleMask.contains(.fullScreen),
-          let anchor = Self.anchor(for: other.windowNumber, selecting: target.windowNumber,
-                                   before: order, after: Self.numbers()) else { return }
-    other.order(.below, relativeTo: anchor)
+    let covering = target === home ? placement.control : placement.home
+    revision &+= 1
+    let token = revision
+    guard !covering.isEmpty else { return }
+    // The WindowServer may finish an application-wide raise after the key
+    // notification. Recheck this one selection only, never poll during video.
+    let restore = { [weak self, weak target, weak other] in
+      guard let self, self.revision == token, let target, let other,
+            NSApp.isActive, target.isKeyWindow, !NSApp.isHidden, NSApp.modalWindow == nil,
+            other.isVisible, other.isOnActiveSpace, !other.isMiniaturized, !other.isKeyWindow,
+            other.attachedSheet == nil, target.attachedSheet == nil,
+            other.level == .normal, target.level == .normal,
+            !other.styleMask.contains(.fullScreen), !target.styleMask.contains(.fullScreen)
+        else { return }
+      let order = (NSWindow.windowNumbers(options: .allApplications) ?? []).map(\.intValue)
+      if let anchor = Placement.anchor(for: other.windowNumber, coveredBy: covering, after: order) {
+        other.order(.below, relativeTo: anchor)
+      }
+    }
+    restore()
+    DispatchQueue.main.async { restore() }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { restore() }
   }
 
   func focus(_ target: NSWindow) {
-    // Reopen follows didBecomeActive. Do not reuse that stack on a later
-    // click inside the already active application.
-    let activation = activationOrder
-    let order = activation.isEmpty ? Self.numbers() : activation
-    clearOrder()
-    if NSApp.isHidden { NSApp.unhide(nil) }
+    remember(hidden: NSApp.isHidden)
+    if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     if target.isMiniaturized { target.deminiaturize(nil) }
     if target.canBecomeMain && target.attachedSheet == nil { target.makeMain() }
     target.makeKeyAndOrderFront(nil)
-    if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
-    restoreSibling(of: target, from: order)
+    if !NSApp.isActive {
+      if #available(macOS 14, *),
+         let proxy = NSRunningApplication(processIdentifier: processIdentifier), proxy.isActive {
+        if !NSRunningApplication.current.activate(from: proxy, options: []) {
+          NSApp.activate()
+        }
+      } else {
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
+    if NSApp.isActive {
+      settle(target)
+      consume()
+    }
   }
 
   /// Restore the workspace behind the shared session without giving the
@@ -150,11 +240,11 @@ final class SessionDock: NSObject {
                      fullscreen: Bool, focus: (NSWindow) -> Void) -> Bool {
     guard let session, main.attachedSheet == nil,
           NSApp.modalWindow == nil else { return false }
-    if NSApp.isHidden { NSApp.unhide(nil) }
     if separate {
       focus(main)
       return true
     }
+    if NSApp.isHidden { NSApp.unhide(nil) }
     if main.isMiniaturized { main.deminiaturize(nil) }
     if session.isMiniaturized { session.deminiaturize(nil) }
     if !session.styleMask.contains(.fullScreen) && !fullscreen {
@@ -190,12 +280,11 @@ private final class DockItem {
   }
 
   init?(name: String, activate: @escaping () -> Void, requestClose: @escaping () -> Void) {
-    let helper = Bundle.main.bundleURL
-      .appendingPathComponent("Contents/Helpers/FarlinkControl.app")
-    guard let executable = Bundle(url: helper)?.executableURL else { return nil }
-    // LaunchServices registers a Dock name *before* the first pipe update.
-    // A private, device-named link points to the original signed executable.
-    // No modification, copying or re-signing of the installed app is needed.
+    // A link to an executable inside a .app still resolves to that bundle
+    // in the Dock, even if NSRunningApplication.localizedName looks right.
+    // Use the same name for the signed file and LaunchServices record.
+    let executable = Bundle.main.bundleURL
+      .appendingPathComponent("Contents/Helpers/FarlinkControl")
     let files = FileManager.default
     let directory = files.temporaryDirectory.appendingPathComponent(
       "cn.farlink.dock-" + UUID().uuidString, isDirectory: true)
@@ -203,14 +292,14 @@ private final class DockItem {
       try files.createDirectory(at: directory, withIntermediateDirectories: false,
                                 attributes: [.posixPermissions: 0o700])
     } catch { return nil }
-    let link = directory.appendingPathComponent(name, isDirectory: false)
+    let copy = directory.appendingPathComponent(name, isDirectory: false)
     do {
-      try files.createSymbolicLink(at: link, withDestinationURL: executable)
+      try files.copyItem(at: executable, to: copy)
     } catch {
       try? files.removeItem(at: directory)
       return nil
     }
-    process.executableURL = link
+    process.executableURL = copy
     process.terminationHandler = { _ in try? files.removeItem(at: directory) }
     process.arguments = ["--session-dock"]
     process.standardInput = lifetime
